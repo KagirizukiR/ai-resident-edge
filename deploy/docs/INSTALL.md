@@ -1,0 +1,88 @@
+# 顧客VM導入手順（Edge側・雛形）
+
+対象は Customer Edge（顧客VM）。現段階は常駐入口・健全性確認・
+heartbeatまでの雛形であり、Discord実接続は未実装。実接続が
+入るまではこの手順で「起動・停止・異常検知・復旧」の訓練を行う。
+
+## 前提
+
+- Linux + systemd、Python 3.11以上（標準ライブラリのみ）。
+- 専用ユーザー `ai-resident` を作る。rootで常駐させない。
+- 配置先は `/opt/ai-resident`、設定は `/etc/ai-resident`、
+  データは `/var/lib/ai-resident`、ログは journald を使う。
+- 秘密情報は設定ファイルへ直書きしない。設定には
+  `env:変数名` の参照だけを書き、実値は環境変数ファイル
+  （権限600）へ置く。
+- 署名秘密鍵は顧客VMへ置かない。Edge側envへ入れるのは
+  検証用公開鍵（`AI_RESIDENT_VERIFY_PUBLIC_KEY`）だけである。
+
+## 手順
+
+1. 配置する。ai-resident-edge一式とai-resident-shared一式を
+   同じリリースとして統合して置く。
+
+   ```bash
+   sudo useradd --system --home /var/lib/ai-resident ai-resident
+   sudo mkdir -p /opt/ai-resident /etc/ai-resident \
+     /var/lib/ai-resident /var/log/ai-resident
+   sudo cp -r <edge一式とshared一式を統合したリリース> /opt/ai-resident/
+   sudo chown -R ai-resident:ai-resident /var/lib/ai-resident /var/log/ai-resident
+   ```
+
+2. 設定ファイルを作る。`examples/edge-config.example.toml` を
+   `/etc/ai-resident/edge-config.toml` へ写し、tenant_id、
+   DBパス（`/var/lib/ai-resident/edge.db` 等）、同意ロールID、
+   対象チャンネルを実値へ置き換える。秘密参照はそのまま残す。
+   Core用設定は顧客VMへ置かない。
+
+3. 環境変数ファイルを作る。
+
+   ```bash
+   sudo install -m 600 -o ai-resident -g ai-resident \
+     deploy/env/edge.env.example /etc/ai-resident/edge.env
+   # /etc/ai-resident/edge.env へ実値を記入する（雛形自体へは書かない）
+   ```
+
+   顧客トークンと検証用公開鍵は提供者から安全な経路で受け取る。
+   公開鍵は指紋を帯域外で照合してから記入する。
+
+4. 起動前チェックを通す。秘密の実値は表示されない。
+   出力の `signing_public_key_fingerprints` が提供者側の指紋と
+   一致することを確認する。
+
+   ```bash
+   cd /opt/ai-resident
+   sudo -u ai-resident env $(cat /etc/ai-resident/edge.env | xargs) \
+     python3 -m tools.run_service --role edge \
+     --config /etc/ai-resident/edge-config.toml --check
+   ```
+
+5. systemd unitを入れて起動する。
+
+   ```bash
+   sudo cp deploy/systemd/ai-resident-edge.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now ai-resident-edge
+   sudo systemctl status ai-resident-edge
+   journalctl -u ai-resident-edge -n 50
+   ```
+
+6. heartbeatファイルが更新されることを確認する。
+
+   ```bash
+   cat /var/lib/ai-resident/edge-heartbeat.json
+   ```
+
+## 導入完了の判定
+
+- `--check` が `ok: true` を返し、公開鍵指紋が一致する。
+- unitが active で、再起動しても自動復帰する。
+- heartbeatの `at` が更新され続ける。
+
+## やらないこと
+
+- 秘密情報を設定ファイル、git、チャット、ログへ書くこと。
+- 署名秘密鍵を顧客VMへ置くこと（Edgeは公開鍵で検証だけを行う）。
+- root常駐、権限を緩めたenvファイル。
+- 平文HTTPを外部へ出すこと。本番通信はTLS終端
+  （証明書検証付きHTTPS／mTLS）を用意してから接続する。

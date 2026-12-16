@@ -1,0 +1,378 @@
+"""Edge雛形とゲートウェイを接続する統合アダプタ（配布対象）。
+
+依存は edge/ と shared.wire の配線契約だけであり、サーバ側実装は
+importしない。ゲートウェイへの到達は注入されたクライアント
+（client.http_client 等）の向こう側にある。変換点は次の3つである。
+
+1. 文脈: EdgeのContextPacket（鮮度階層付き項目）を、Coreが受ける
+   最小文脈文字列へ畳む。候補本文も文脈の一部として渡す。
+2. 信号: Edge候補の種別・優先度を、CoreのSignals（数値・真偽のみ）へ写す。
+3. 指示と署名: CoreのInstructionをEdgeのInstructionへ写す。
+   署名方式は shared.signing の共通正規化表現で統一されており、
+   Coreが付けた署名をそのまま引き継ぐ。アダプタは署名を付け直さない。
+   配送行動（post/reply/note）と返信先は、Core要求時に渡して
+   署名対象へ含めるため、変換で未署名の字段が生まれない。
+
+署名について: Edge側で verify_signature によりCore署名を直接検証し、
+合格した場合だけguard再検証とegressへ進む。egressでも再検証する。
+
+Core停止時: 投稿は一切行わず、候補を上限付きpendingへ退避する。
+再試行は retry_pending(now) を外部ワーカーが時刻駆動で回す形にし、
+backoff・試行上限・dead letterで暴走を防ぐ。ackは ack_sink 経由で
+ack outboxへ渡し、ワーカーがCoreへ実返却する（integration.worker）。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable, Protocol
+
+from edge.candidate import CandidateExtractor
+from edge.consent import ConsentStore
+from edge.contracts import Ack, Candidate, ContextPacket
+from edge.contracts import Instruction as EdgeInstruction
+from edge.contracts import verify_signature
+from edge.egress import Egress
+from edge.guard import Guard
+from edge.memory import MemoryStore
+from shared.wire import Action, GatewayError, GenerationKind, Signals
+from shared.wire import WireInstruction as CoreInstruction
+
+
+class GatewayClient(Protocol):
+    """ゲートウェイ到達面。HTTPクライアントがこの顔を持つ。
+
+    同一プロセス検証ではサーバ側オブジェクトも同じ顔を持つため
+    そのまま注入できるが、アダプタ自身はサーバ側をimportしない。
+    """
+
+    def handle_decide(self, *, tenant_id: str, token: str,
+                      request_id: str, kind: GenerationKind, context: str,
+                      signals: Signals, destination: str,
+                      now: float | None = None,
+                      reply_to: str | None = None,
+                      delivery_action: str = "post") -> CoreInstruction: ...
+
+VOICE_CONSENT_SCOPE = "voice_transcription"
+
+
+class CoreUnavailable(Exception):
+    """Coreへ到達できない（停止・通信失敗）ことを表す。"""
+
+
+@dataclass(frozen=True)
+class Prepared:
+    """Edge側の事前判定を通り、Core要求の準備ができた候補。"""
+
+    candidate: Candidate
+    context: ContextPacket
+    consent_ok: bool
+
+
+@dataclass(frozen=True)
+class Result:
+    """1イベント処理の結果。ackはegress配送結果（未配送時はNone）。"""
+
+    status: str  # delivered|silence|defer|rejected|core_unavailable|duplicate|ignored
+    reason: str = ""
+    ack: Ack | None = None
+    edge_instruction: EdgeInstruction | None = None
+    core_action: str = ""
+
+
+@dataclass
+class _AckRecord:
+    """Coreへ返すackの控え。メタデータのみで本文を持たない。"""
+
+    request_id: str
+    ok: bool
+    status: str
+    attempts: int = 0
+
+
+@dataclass
+class _PendingEntry:
+    prepared: Prepared
+    attempts: int = 0
+    next_attempt_at: float = 0.0
+
+
+# ackをack outboxへ渡す受け口。(request_id, ok, status, attempts, now)
+AckSink = Callable[[str, bool, str, int, float], None]
+
+
+class IntegrationAdapter:
+    """イベント入力からackまでを1周させる接続役。
+
+    Edge各モジュールとゲートウェイクライアントは注入される。アダプタ自身が持つ
+    stateは、連続投稿数の写し、Core停止時のpending、ack控えだけである。
+    """
+
+    def __init__(
+        self,
+        *,
+        extractor: CandidateExtractor,
+        memory: MemoryStore,
+        consent: ConsentStore,
+        guard: Guard,
+        egress: Egress,
+        core: GatewayClient | None,
+        verify_public_key: bytes | str,
+        tenant_id: str,
+        token: str,
+        self_author_id: str = "self",
+        max_pending: int = 100,
+        ack_sink: AckSink | None = None,
+        pending_max_attempts: int = 5,
+        pending_backoff_base_seconds: float = 30.0,
+    ) -> None:
+        self._extractor = extractor
+        self._memory = memory
+        self._consent = consent
+        self._guard = guard
+        self._egress = egress
+        self._core = core
+        self._verify_public_key = verify_public_key
+        self._tenant_id = tenant_id
+        self._token = token
+        self._self_author_id = self_author_id
+        self._max_pending = max_pending
+        self._ack_sink = ack_sink
+        self._pending_max_attempts = pending_max_attempts
+        self._pending_backoff_base = pending_backoff_base_seconds
+        self._consecutive: dict[str, int] = {}
+        self._pending: list[_PendingEntry] = []
+        self._pending_ids: set[str] = set()
+        self._pending_dead: list[dict] = []
+        self._ack_log: list[_AckRecord] = []
+
+    # -- 観測用 ---------------------------------------------------------
+    @property
+    def pending_count(self) -> int:
+        return len(self._pending)
+
+    def pending_dead_letters(self) -> list[dict]:
+        """試行上限を超えて放棄したpending。メタデータのみ。"""
+        return list(self._pending_dead)
+
+    @property
+    def ack_log(self) -> list[dict]:
+        return [
+            {"request_id": r.request_id, "ok": r.ok, "status": r.status}
+            for r in self._ack_log
+        ]
+
+    # -- 段階1: Edge候補抽出・事前判定・最小文脈 ----------------------
+    def prepare(self, event: dict, now: float) -> Prepared | Result:
+        candidates = self._extractor.extract(event)
+        if not candidates:
+            return Result("ignored", "no_candidate")
+        candidate = candidates[0]
+
+        # 人間の発言で連続投稿カウントを戻す（Edge guardと写しを同期）。
+        self._guard.note_human_activity(candidate.channel_id)
+        self._consecutive[candidate.channel_id] = 0
+
+        consent_ok = self._consent_ok(candidate)
+        if not consent_ok:
+            self._extractor.mark_processed(candidate.event_id)
+            return Result("rejected", "consent_missing")
+
+        verdict = self._guard.precheck(candidate, now)
+        if not verdict.allowed:
+            self._extractor.mark_processed(candidate.event_id)
+            return Result("rejected", verdict.reason)
+
+        # イベントをSQL記憶へ記録してから、鮮度階層予算内で文脈を引く。
+        self._memory.record(candidate.channel_id, candidate.author_id,
+                            candidate.text, candidate.created_at)
+        context = self._memory.context_for(candidate, now)
+        return Prepared(candidate=candidate, context=context,
+                        consent_ok=consent_ok)
+
+    def _consent_ok(self, candidate: Candidate) -> bool:
+        if candidate.kind == "voice_transcript":
+            return self._consent.is_consented(candidate.author_id,
+                                              VOICE_CONSENT_SCOPE)
+        return True
+
+    # -- 段階2: Core判断・生成 ------------------------------------------
+    def request_core(self, prepared: Prepared, now: float,
+                     kind: GenerationKind = GenerationKind.REPLY
+                     ) -> CoreInstruction:
+        if self._core is None:
+            raise CoreUnavailable("core not configured")
+        candidate = prepared.candidate
+        context_text = self._context_text(prepared)
+        signals = Signals(
+            mentioned=candidate.kind == "mention",
+            is_reply=candidate.kind == "reply",
+            consecutive_posts=self._consecutive.get(candidate.channel_id, 0),
+            importance=max(0.0, min(1.0, candidate.priority / 100.0)),
+        )
+        try:
+            return self._core.handle_decide(
+                tenant_id=self._tenant_id,
+                token=self._token,
+                request_id=candidate.event_id,
+                kind=kind,
+                context=context_text,
+                signals=signals,
+                destination=candidate.channel_id,
+                now=now,
+                reply_to=candidate.reply_to,
+                delivery_action="reply" if candidate.reply_to else "post",
+            )
+        except GatewayError:
+            raise
+        except Exception as exc:  # 通信失敗相当はCore停止として扱う
+            raise CoreUnavailable(type(exc).__name__) from exc
+
+    @staticmethod
+    def _context_text(prepared: Prepared) -> str:
+        lines = [
+            f"[{item.tier}] {item.author_id}: {item.text}"
+            for item in prepared.context.items
+        ]
+        candidate = prepared.candidate
+        lines.append(f"[candidate:{candidate.kind}] "
+                     f"{candidate.author_id}: {candidate.text}")
+        return "\n".join(lines)
+
+    # -- 段階3: 署名検証・変換・guard再検証・egress・ack ---------------
+    def deliver(self, prepared: Prepared, core_instruction: CoreInstruction,
+                now: float) -> Result:
+        candidate = prepared.candidate
+        edge_instruction = self._translate(prepared, core_instruction)
+        # Core署名をEdge側で直接検証する。付け直しはしない。
+        if not verify_signature(edge_instruction, self._verify_public_key):
+            self._extractor.mark_processed(candidate.event_id)
+            return Result("rejected", "core_bad_signature",
+                          edge_instruction=edge_instruction,
+                          core_action=core_instruction.action.value)
+
+        # 同意は配送直前に再照会する（生成中の撤回を捕まえるため）。
+        consent_ok = self._consent_ok(candidate)
+        verdict = self._guard.verify(edge_instruction, now,
+                                     consent_ok=consent_ok)
+        if not verdict.allowed:
+            self._extractor.mark_processed(candidate.event_id)
+            return Result("rejected", verdict.reason,
+                          edge_instruction=edge_instruction,
+                          core_action=core_instruction.action.value)
+
+        ack = self._egress.deliver(edge_instruction, now)
+        self._ack_log.append(_AckRecord(candidate.event_id, ack.ok,
+                                        ack.status, ack.attempts))
+        if self._ack_sink is not None:
+            # ack outboxへ預ける。Coreへの実返却はワーカーが行う。
+            self._ack_sink(candidate.event_id, ack.ok, ack.status,
+                           ack.attempts, now)
+        self._extractor.mark_processed(candidate.event_id)
+
+        if ack.ok and ack.status == "delivered" \
+                and edge_instruction.action != "silence":
+            self._guard.note_posted(candidate.channel_id, now)
+            self._consecutive[candidate.channel_id] = \
+                self._consecutive.get(candidate.channel_id, 0) + 1
+            self._memory.record(candidate.channel_id, self._self_author_id,
+                                edge_instruction.text, now)
+
+        if core_instruction.action is Action.SILENCE:
+            status = "silence"
+        elif core_instruction.action is Action.DEFER:
+            status = "defer"
+        elif ack.status == "duplicate":
+            status = "duplicate"
+        elif ack.ok:
+            status = "delivered"
+        else:
+            status = "rejected"
+        return Result(status, ack.detail, ack=ack,
+                      edge_instruction=edge_instruction,
+                      core_action=core_instruction.action.value)
+
+    def _translate(self, prepared: Prepared,
+                   core_instruction: CoreInstruction) -> EdgeInstruction:
+        """署名対象字段をすべてそのまま写し、署名も引き継ぐ。"""
+        return EdgeInstruction(
+            instruction_id=core_instruction.instruction_id,
+            idempotency_key=core_instruction.idempotency_key,
+            action=core_instruction.delivery_action,
+            channel_id=core_instruction.destination,
+            text=core_instruction.text,
+            expires_at=core_instruction.expires_at,
+            reply_to=core_instruction.reply_to,
+            tenant_id=core_instruction.tenant_id,
+            core_action=core_instruction.action.value,
+            model=core_instruction.model,
+            estimated_yen=core_instruction.estimated_yen,
+            signature=core_instruction.signature,
+        )
+
+    # -- 全体: 1イベントを1周させる --------------------------------------
+    def process_event(self, event: dict, now: float,
+                      kind: GenerationKind = GenerationKind.REPLY) -> Result:
+        prepared = self.prepare(event, now)
+        if isinstance(prepared, Result):
+            return prepared
+        try:
+            core_instruction = self.request_core(prepared, now, kind=kind)
+        except CoreUnavailable:
+            self._stash_pending(prepared, now)
+            return Result("core_unavailable", "pending")
+        except GatewayError as exc:
+            # 上限到達・認証・緊急停止など。投稿せず沈黙として閉じる。
+            self._extractor.mark_processed(prepared.candidate.event_id)
+            return Result("rejected", type(exc).__name__)
+        return self.deliver(prepared, core_instruction, now)
+
+    def _stash_pending(self, prepared: Prepared, now: float,
+                       attempts: int = 0) -> None:
+        event_id = prepared.candidate.event_id
+        if event_id in self._pending_ids:
+            return
+        if len(self._pending) >= self._max_pending:
+            # 上限超過分は放棄する（無制限に溜めて暴走しない）。
+            self._extractor.mark_processed(event_id)
+            return
+        next_at = now + self._pending_backoff_base * (2 ** attempts)
+        self._pending.append(_PendingEntry(prepared, attempts, next_at))
+        self._pending_ids.add(event_id)
+
+    def retry_pending(self, now: float,
+                      kind: GenerationKind = GenerationKind.REPLY
+                      ) -> list[Result]:
+        """期限が来たpendingだけを再試行する。外部ワーカーが回す。
+
+        Coreへ到達できなければbackoffして次回へ回し、試行上限を
+        超えたらdead letterへ移して放棄する。期限前のものには触らない。
+        """
+        due = [e for e in self._pending if e.next_attempt_at <= now]
+        results: list[Result] = []
+        for entry in due:
+            self._pending.remove(entry)
+            self._pending_ids.discard(entry.prepared.candidate.event_id)
+            try:
+                instruction = self.request_core(entry.prepared, now,
+                                                kind=kind)
+            except CoreUnavailable:
+                attempts = entry.attempts + 1
+                if attempts >= self._pending_max_attempts:
+                    event_id = entry.prepared.candidate.event_id
+                    self._extractor.mark_processed(event_id)
+                    self._pending_dead.append({
+                        "event_id": event_id, "attempts": attempts,
+                        "reason": "core_unavailable", "at": now})
+                    results.append(Result("rejected",
+                                          "pending_dead_letter"))
+                else:
+                    self._stash_pending(entry.prepared, now, attempts)
+                    results.append(Result("core_unavailable", "pending"))
+                continue
+            except GatewayError as exc:
+                self._extractor.mark_processed(
+                    entry.prepared.candidate.event_id)
+                results.append(Result("rejected", type(exc).__name__))
+                continue
+            results.append(self.deliver(entry.prepared, instruction, now))
+        return results

@@ -1,0 +1,21 @@
+# AI住人システム Edge設定の雛形（顧客VMへ配布する側）。
+# 秘密情報は直書きせず env:変数名 の参照だけを書く。
+# サーバ側の設定は含めない。
+tenant_id = "tenant-example"
+
+[edge]
+db_path = "data/edge.db"
+consent_role_id = "000000000000000000"
+# 顧客トークンは環境変数から読む（実値をここへ書かない）。
+tenant_token = "env:AI_RESIDENT_TENANT_TOKEN"
+# Core指示の検証用公開鍵（64hex）。秘密情報ではないが、改竄されると
+# 偽Coreの指示を受けるため、指紋を帯域外で照合してから入れる。
+verify_public_key = "env:AI_RESIDENT_VERIFY_PUBLIC_KEY"
+
+[[edge.channels]]
+channel_id = "111111111111111111"
+kind = "text"
+
+[[edge.channels]]
+channel_id = "222222222222222222"
+kind = "voice"

@@ -1,0 +1,27 @@
+[Unit]
+Description=AI Resident Customer Edge (prototype skeleton)
+Documentation=file:/opt/ai-resident/deploy/docs/INSTALL.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ai-resident
+Group=ai-resident
+WorkingDirectory=/opt/ai-resident
+EnvironmentFile=/etc/ai-resident/edge.env
+ExecStartPre=/usr/bin/python3 -m tools.run_service --role edge --config /etc/ai-resident/edge-config.toml --check
+ExecStart=/usr/bin/python3 -m tools.run_service --role edge --config /etc/ai-resident/edge-config.toml --heartbeat-file /var/lib/ai-resident/edge-heartbeat.json
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+KillSignal=SIGTERM
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/ai-resident /var/log/ai-resident
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,121 @@
+"""外部送信検査。
+
+単一egress境界として指定されたモジュール以外が、外部送信能力
+（socket/http/urllib等の直接利用）を持たないことをAST走査で機械検査する。
+許可リストは明示し、各項目に理由を持つ。新しい送信経路が必要になったら、
+既存境界へ寄せるか、理由付きで許可リストへ追加すること。
+"""
+from __future__ import annotations
+
+import ast
+from dataclasses import dataclass
+from pathlib import Path
+
+# ネットワーク送信能力を持つimportのルート名。
+NETWORK_IMPORT_ROOTS = frozenset({
+    "socket", "urllib", "http", "ssl",
+    "requests", "httpx", "aiohttp", "websocket", "websockets",
+    "smtplib", "ftplib", "poplib", "imaplib", "telnetlib",
+})
+# 送信検査を迂回できる能力。境界モジュールでも許可しない。
+BYPASS_IMPORT_ROOTS = frozenset({"subprocess", "importlib", "ctypes"})
+BYPASS_CALLS = frozenset({"__import__", "eval", "exec"})
+BYPASS_ATTRS = frozenset({("os", "system"), ("os", "popen")})
+
+# 許可リスト: 相対パス -> (許可するimportルート, 理由)。
+# "network" は NETWORK_IMPORT_ROOTS 全体を意味する。
+ALLOWLIST: dict[str, tuple[frozenset[str], str]] = {
+    "edge/egress.py": (frozenset({"network"}),
+                       "Edgeの単一egress。Discord実送信はここにだけ実装する"),
+    "edge/discord_adapter.py": (frozenset({"network"}),
+                                "Discord接続境界。送信transportはここにだけ置く"),
+    "client/http_client.py": (frozenset({"http"}),
+                              "Edge側HTTPクライアント境界（配布対象）。"
+                              "loopback限定をコードで強制し、http以外は許可しない"),
+    "checks/run_all.py": (frozenset({"subprocess"}),
+                          "CI入口。固定argvでローカルテストを実行するだけで、"
+                          "shellもネットワークも使わない"),
+}
+
+
+@dataclass(frozen=True)
+class Violation:
+    path: str
+    line: int
+    kind: str
+    detail: str
+
+    def __str__(self) -> str:
+        return f"{self.path}:{self.line}: [{self.kind}] {self.detail}"
+
+
+def _allowed_roots(relpath: str) -> frozenset[str]:
+    entry = ALLOWLIST.get(relpath)
+    if entry is None:
+        return frozenset()
+    roots = set(entry[0])
+    if "network" in roots:
+        roots.discard("network")
+        roots |= NETWORK_IMPORT_ROOTS
+    return frozenset(roots)
+
+
+def scan_source(relpath: str, source: str) -> list[Violation]:
+    """1ファイル分のソースを検査する。"""
+    allowed = _allowed_roots(relpath)
+    violations: list[Violation] = []
+    tree = ast.parse(source, filename=relpath)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            names = [node.module] if node.module else []
+        else:
+            names = []
+        for name in names:
+            root = name.split(".")[0]
+            if root in NETWORK_IMPORT_ROOTS and root not in allowed:
+                violations.append(Violation(
+                    relpath, node.lineno, "network-import",
+                    f"{name} は単一egress境界以外でimportできない"))
+            elif root in BYPASS_IMPORT_ROOTS and root not in allowed:
+                violations.append(Violation(
+                    relpath, node.lineno, "bypass-import",
+                    f"{name} は送信検査を迂回できるため許可リスト以外で使えない"))
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name) and func.id in BYPASS_CALLS:
+                violations.append(Violation(
+                    relpath, node.lineno, "bypass-call",
+                    f"{func.id}() は動的実行で送信検査を迂回できる"))
+            elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+                if (func.value.id, func.attr) in BYPASS_ATTRS:
+                    violations.append(Violation(
+                        relpath, node.lineno, "bypass-call",
+                        f"{func.value.id}.{func.attr}() は外部コマンド実行で"
+                        "送信検査を迂回できる"))
+    return violations
+
+
+def scan_tree(root: Path) -> list[Violation]:
+    """このツリーの.pyファイルを検査する（依存ツリーは除く）。"""
+    violations: list[Violation] = []
+    for path in sorted(root.rglob("*.py")):
+        if {"__pycache__", "_deps", ".git"} & set(path.parts):
+            continue
+        relpath = path.relative_to(root).as_posix()
+        violations.extend(scan_source(relpath, path.read_text(encoding="utf-8")))
+    return violations
+
+
+def main() -> int:
+    root = Path(__file__).resolve().parent.parent
+    violations = scan_tree(root)
+    for violation in violations:
+        print(violation)
+    print(f"egress scan: {len(violations)} violation(s)")
+    return 1 if violations else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

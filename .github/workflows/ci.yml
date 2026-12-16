@@ -1,0 +1,27 @@
+name: ci
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: KagirizukiR/ai-resident-shared
+          path: _deps/ai-resident-shared
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run all checks
+        run: python3 -m checks.run_all
+      - name: Secret scan
+        run: |
+          ! grep -RInE --exclude-dir=.git --exclude-dir=_deps --exclude-dir=__pycache__ \
+            '(sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16})' .
+      - name: Core contamination scan
+        run: |
+          ! grep -RInE --exclude-dir=.git --exclude-dir=_deps --exclude-dir=__pycache__ \
+            '(freewill|model_router|persona_params|generation_contract|llm_adapter|CoreGateway|AuthModule|QuotaModule)' \
+            edge client integration tools examples deploy
