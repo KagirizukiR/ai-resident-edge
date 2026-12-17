@@ -43,7 +43,9 @@ from typing import Protocol
 
 from edge.update import UpdateManager
 from edge.update_apply import VERSION_MARKER, load_package, save_package
-from tools.update_restart import ServiceProcess, apply_update_and_restart
+from tools.update_restart import (DEFAULT_HEALTH_TIMEOUT_SECONDS,
+                                  ServiceProcess,
+                                  apply_update_and_restart)
 
 MAX_PACKAGE_FILES = 4096
 MAX_PACKAGE_BYTES = 64 * 1024 * 1024
@@ -251,7 +253,7 @@ class DistributionUpdater:
                  verify_public_key: bytes | str,
                  current_version_fallback: str = "",
                  heartbeat_file: str = "",
-                 health_timeout_seconds: float = 15.0,
+                 health_timeout_seconds: float = DEFAULT_HEALTH_TIMEOUT_SECONDS,
                  stop_timeout_seconds: float = 10.0, log=None) -> None:
         self.service = service
         self.install_dir = install_dir
@@ -365,7 +367,7 @@ def updater_from_env(service: ServiceProcess, install_dir: str, *,
                      current_version_fallback: str = "",
                      verify_public_key_env: str = "",
                      heartbeat_file: str = "",
-                     health_timeout_seconds: float = 15.0,
+                     health_timeout_seconds: float = DEFAULT_HEALTH_TIMEOUT_SECONDS,
                      stop_timeout_seconds: float = 10.0,
                      log=None) -> DistributionUpdater | None:
     """設定（引数優先・環境変数次点）から DistributionUpdater を作る。

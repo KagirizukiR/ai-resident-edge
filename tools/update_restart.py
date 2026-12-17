@@ -58,6 +58,14 @@ from edge.update_apply import apply_package, load_package
 
 LogFn = object  # Callable[[dict], None]（型注釈の簡略化）
 
+# health確認の既定待ち時間（秒）。顧客VM導入通し実測（B246）で
+# 冷間起動のheartbeatまで24.6〜31.9秒、子kill復帰32.6〜38.0秒を
+# 観測した。旧既定15秒では遅いVMで正常な新版がhealth失敗扱いになり
+# 署名付き更新がロールバック＋already_attemptedで詰まるため、
+# 実測上限の約3倍の120秒を既定とする。systemd unit雛形にも
+# --health-timeout-seconds 120 を明記し、両方で一致させる。
+DEFAULT_HEALTH_TIMEOUT_SECONDS = 120.0
+
 
 def _stdout_log(payload: dict) -> None:
     print(json.dumps(payload, ensure_ascii=False), flush=True)
@@ -197,7 +205,8 @@ def apply_update_and_restart(
         service: ServiceProcess, install_dir: str, *,
         tenant_id: str, canary_tenants: Iterable[str], manifest: dict,
         files: dict[str, bytes], manager: UpdateManager, now: float,
-        heartbeat_file: str = "", health_timeout_seconds: float = 15.0,
+        heartbeat_file: str = "",
+        health_timeout_seconds: float = DEFAULT_HEALTH_TIMEOUT_SECONDS,
         stop_timeout_seconds: float = 10.0) -> dict:
     """更新適用と実プロセス再起動を一連で実行する。
 
@@ -317,7 +326,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--verify-public-key-env", default="",
                         help="検証用公開鍵を持つ環境変数名（値は出さない）")
     parser.add_argument("--heartbeat-file", default="")
-    parser.add_argument("--health-timeout-seconds", type=float, default=15.0)
+    parser.add_argument(
+        "--health-timeout-seconds", type=float,
+        default=DEFAULT_HEALTH_TIMEOUT_SECONDS,
+        help="新版子プロセスのheartbeat health確認待ち（秒）。"
+             "既定120秒（冷間起動実測24.6〜31.9秒のため、"
+             "短くすると遅いVMで正常な更新がロールバックする）")
     parser.add_argument("--stop-timeout-seconds", type=float, default=10.0)
     parser.add_argument("--once", action="store_true",
                         help="更新フロー後に子プロセスを止めて結果を出す")

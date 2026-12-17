@@ -28,7 +28,14 @@ ExecStartPre=/opt/ai-resident/.venv/bin/python -m tools.run_service --role edge 
 #     取得→staging→検証→カナリア適用→再起動する
 # tenant・カナリア・検証公開鍵の環境変数名は deploy/env/edge.env.example
 # を参照。設定が欠けたまま配布元だけ設定すると起動時に可視失敗する。
-ExecStart=/opt/ai-resident/.venv/bin/python -m tools.update_restart --config /etc/ai-resident/edge-config.toml --install-dir /opt/ai-resident --heartbeat-file /var/lib/ai-resident/edge-heartbeat.json
+# --health-timeout-seconds 120: 新版子プロセスのheartbeat確認待ち。
+# 冷間起動実測はheartbeatまで24.6〜31.9秒（子kill復帰32.6〜38.0秒）
+# で、旧既定15秒では遅いVMで正常な署名付き更新がhealth失敗扱いで
+# ロールバックし、already_attemptedで再試行もされず詰まった。
+# コード既定（tools.update_restart.DEFAULT_HEALTH_TIMEOUT_SECONDS）
+# も120秒であり、unitを使わない直接起動でも同じ値になる。
+# 短くしないこと。
+ExecStart=/opt/ai-resident/.venv/bin/python -m tools.update_restart --config /etc/ai-resident/edge-config.toml --install-dir /opt/ai-resident --heartbeat-file /var/lib/ai-resident/edge-heartbeat.json --health-timeout-seconds 120
 Restart=on-failure
 RestartSec=5
 # 停止は監督入口へ SIGTERM を送り、監督入口が子プロセスを安全停止

@@ -34,7 +34,13 @@
   比例する（3世代なら12か月定常約885MB）。大規模DBの
   バックアップ作成／復元はメモリピークがDBの約4.1倍
   （12か月相当で約405〜414MiB）になるため、常駐停止中か
-  閑散時刻に実行する。
+  閑散時刻に実行する。導入通し実測（B246）でも設置先
+  466,743,430 bytes（うち `.venv` 466,042,284 bytes）、
+  依存束展開先362,506,022 bytes、導入直後VM総量
+  829,249,452 bytes（約791MiB）、依存束tar自体
+  359,760,107 bytesを別に置く導入中ピーク約1.19GBであり、
+  旧「空き1GB以上」では導入中ピーク＋運用定常を賄えない。
+  空き最低1.5GB／推奨2GBが実測に一致する要件である。
 - 専用ユーザー `ai-resident` を作る。rootで常駐させない。
 - 配置先は `/opt/ai-resident`、設定は `/etc/ai-resident`、
   データは `/var/lib/ai-resident`、ログは journald を使う。
@@ -128,6 +134,13 @@
    journalctl -u ai-resident-edge -n 50
    ```
 
+   unit雛形の `ExecStart` には `--health-timeout-seconds 120`
+   が明記されている（コード既定も120秒）。冷間起動の実測は
+   heartbeatまで24.6〜31.9秒であり、旧既定15秒では遅いVMで
+   正常な署名付き更新がhealth失敗扱いでロールバックし、
+   再試行もされず詰まった。120秒より短くしないこと。
+   heartbeatが出るまで最大で分単位かかるのは異常ではない。
+
 6. heartbeatファイルが更新されることを確認する。
 
    ```bash
@@ -153,6 +166,58 @@
 - `--check` が `ok: true` を返し、公開鍵指紋が一致する。
 - unitが active で、再起動しても自動復帰する。
 - heartbeatの `at` が更新され続ける。
+
+## アンインストール
+
+契約終了・VM返却時は次の順序で行う（導入通し実測で
+unit inactive・プロセス消失・ポート閉鎖・ツリー削除まで
+確認済みの手順）。
+
+```bash
+# 1. 停止（配送を止めるのが先）
+sudo systemctl stop ai-resident-edge
+sudo systemctl disable ai-resident-edge
+# 2. 必要なら最終バックアップ（公式CLI。鍵はenv参照のみで渡し、
+#    バックアップ保管先と鍵は削除対象外の別場所へ移す。
+#    詳細は deploy/docs/UPDATE_ROLLBACK.md のバックアップ節）
+cd /opt/ai-resident
+# 鍵はargvへ書かず環境変数でだけ渡す（ps露出を避ける）
+export AI_RESIDENT_BACKUP_KEY=<32バイト鍵の64hex>
+sudo -u ai-resident --preserve-env=AI_RESIDENT_BACKUP_KEY \
+  .venv/bin/python -m tools.backup_generations \
+  --root <削除対象外の保管先> \
+  --key-env AI_RESIDENT_BACKUP_KEY --max-generations 7 \
+  create --db /var/lib/ai-resident/edge.db --label edge
+# 3. unit削除
+sudo rm /etc/systemd/system/ai-resident-edge.service
+sudo systemctl daemon-reload
+sudo systemctl reset-failed ai-resident-edge 2>/dev/null || true
+# 4. 配置・設定・データ削除（設定/envは世代バックアップ対象外
+#    のため、残す場合は先に秘密値の保管規則に従って別途保管。
+#    envには秘密値が含まれる）
+sudo rm -rf /opt/ai-resident /opt/ai-resident-deps \
+  /etc/ai-resident /var/lib/ai-resident
+# 5. 専用ユーザー削除（ホームが /var/lib/ai-resident の場合）
+sudo userdel ai-resident
+# 6. 確認: プロセス・残存パスが無いこと
+pgrep -af ai-resident || true
+ls /opt/ai-resident /etc/ai-resident /var/lib/ai-resident 2>&1
+```
+
+注意:
+
+- 同意記録・記憶はDB内にあるため、手順4で消える。契約終了時の
+  データ返却・消去証明が必要な場合は、手順2の世代バックアップを
+  保持して返却するか、消去記録のみを運用記録へ残すかを
+  事前に決める。
+- 更新配布元（`AI_RESIDENT_UPDATE_SOURCE_DIR`）・staging
+  （`AI_RESIDENT_UPDATE_STAGING_DIR`、省略時は設置先の隣
+  `update-staging`）を既定外へ置いた場合はそのパスも削除する。
+  バックアップ保管先は手順2で移した先を除き、残すかどうかを
+  契約条件に従って決める。
+- Discord Botトークンは顧客側で失効（再発行）する。顧客トークンは
+  提供者側で失効させる。envファイル削除だけではトークンは
+  失効しない。
 
 ## やらないこと
 

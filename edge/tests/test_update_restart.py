@@ -5,6 +5,7 @@
 鍵はテスト専用ダミーだけを使う。外部送信は一切しない。
 """
 import hashlib
+import inspect
 import json
 import os
 import sys
@@ -16,7 +17,10 @@ from pathlib import Path
 from edge.update import UpdateManager
 from edge.update_package import VERSION_MARKER, build_package
 from shared.signing import derive_public_key
-from tools.update_restart import (ServiceProcess,
+from tools.update_distribution import (DistributionUpdater,
+                                       updater_from_env)
+from tools.update_restart import (DEFAULT_HEALTH_TIMEOUT_SECONDS,
+                                  ServiceProcess,
                                   apply_update_and_restart,
                                   child_environ,
                                   supervisor_exit_code)
@@ -253,6 +257,50 @@ class TestSupervisorExitCode(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertEqual(service.last_exit_code, 3)
         self.assertEqual(supervisor_exit_code(code), 3)
+
+
+class TestHealthTimeoutDefault(unittest.TestCase):
+    """health timeout既定120秒の回帰（B246実欠陥・B247是正）。
+
+    冷間起動実測はheartbeatまで24.6〜31.9秒で、旧既定15秒では
+    遅いVMで正常な署名付き更新がhealth失敗扱いでロールバックし
+    already_attemptedで詰まった。コード既定とunit雛形の両方が
+    120秒であることを固定する。30秒超の冷間起動で実際に
+    appliedになることは実測スクリプトで確認済み（遅い実走を
+    通常テストへ入れない）。
+    """
+
+    def test_code_defaults_are_120_seconds(self):
+        self.assertEqual(DEFAULT_HEALTH_TIMEOUT_SECONDS, 120.0)
+        # 実測上限31.9秒（子kill復帰38.0秒）より十分長いこと
+        self.assertGreater(DEFAULT_HEALTH_TIMEOUT_SECONDS, 38.0)
+        for fn in (apply_update_and_restart,
+                   DistributionUpdater.__init__, updater_from_env):
+            default = inspect.signature(fn).parameters[
+                "health_timeout_seconds"].default
+            self.assertEqual(default, 120.0, fn)
+
+    def test_unit_template_and_docs_state_120_and_uninstall(self):
+        root = Path(__file__).resolve().parents[2]
+        unit = (root / "deploy/systemd/ai-resident-edge.service"
+                ).read_text(encoding="utf-8")
+        self.assertIn("--health-timeout-seconds 120", unit)
+        install = (root / "deploy/docs/INSTALL.md").read_text(
+            encoding="utf-8")
+        self.assertIn("## アンインストール", install)
+        self.assertIn("systemctl stop ai-resident-edge", install)
+        self.assertIn("ディスク空き最低1.5GB／推奨2GB", install)
+        self.assertNotIn("空き1GB以上", install.replace(
+            "旧「空き1GB以上」では", ""))
+        update = (root / "deploy/docs/UPDATE_ROLLBACK.md").read_text(
+            encoding="utf-8")
+        # 実配線に無い手作業手順（releases/currentリンク・
+        # 配布物に無いテスト実行）を指示しない
+        self.assertNotIn("releases/<", update)
+        self.assertNotIn("unittest discover", update)
+        self.assertNotIn("checks.run_all", update)
+        self.assertIn("already_attempted", update)
+        self.assertIn("大きい新しい版としてpublish", update)
 
 
 if __name__ == "__main__":
