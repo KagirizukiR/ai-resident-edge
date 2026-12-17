@@ -245,34 +245,56 @@ class IntegrationAdapter:
         return "\n".join(lines)
 
     # -- 段階3: 署名検証・変換・guard再検証・egress・ack ---------------
+    def _record_ack(self, request_id: str, ok: bool, status: str,
+                    attempts: int, now: float) -> None:
+        self._ack_log.append(_AckRecord(request_id, ok, status, attempts))
+        if self._ack_sink is not None:
+            # ack outboxへ預ける。Coreへの実返却はワーカーが行う。
+            self._ack_sink(request_id, ok, status, attempts, now)
+
+    def _reject_after_decide(self, prepared: Prepared,
+                             core_instruction: CoreInstruction,
+                             edge_instruction: EdgeInstruction,
+                             reason: str, now: float) -> Result:
+        """Core判断後に配送を止めた場合もnackをCoreへ返す。
+
+        decideが成立した時点でCore側に冪等記録が残るため、ackを
+        返さないとCore側では配送結果不明のまま滞留する。理由は
+        機械判定用コードだけを status へ入れる（本文は含めない）。
+        """
+        candidate = prepared.candidate
+        self._record_ack(candidate.event_id, False,
+                         f"rejected:{reason}", 0, now)
+        self._extractor.mark_processed(candidate.event_id, at=now)
+        return Result("rejected", reason,
+                      edge_instruction=edge_instruction,
+                      core_action=core_instruction.action.value)
+
     def deliver(self, prepared: Prepared, core_instruction: CoreInstruction,
                 now: float) -> Result:
         candidate = prepared.candidate
         edge_instruction = self._translate(prepared, core_instruction)
         # Core署名をEdge側で直接検証する。付け直しはしない。
         if not verify_signature(edge_instruction, self._verify_public_key):
-            self._extractor.mark_processed(candidate.event_id, at=now)
-            return Result("rejected", "core_bad_signature",
-                          edge_instruction=edge_instruction,
-                          core_action=core_instruction.action.value)
+            return self._reject_after_decide(
+                prepared, core_instruction, edge_instruction,
+                "core_bad_signature", now)
 
         # 同意は配送直前に再照会する（生成中の撤回を捕まえるため）。
+        # 宛先あり（メンション／返信）は連続制限の対象外であり、
+        # guard側の契約に合わせて候補種別を渡す。
         consent_ok = self._consent_ok(candidate)
-        verdict = self._guard.verify(edge_instruction, now,
-                                     consent_ok=consent_ok)
+        verdict = self._guard.verify(
+            edge_instruction, now, consent_ok=consent_ok,
+            addressed=candidate.kind in ("mention", "reply"))
         if not verdict.allowed:
-            self._extractor.mark_processed(candidate.event_id, at=now)
-            return Result("rejected", verdict.reason,
-                          edge_instruction=edge_instruction,
-                          core_action=core_instruction.action.value)
+            return self._reject_after_decide(
+                prepared, core_instruction, edge_instruction,
+                verdict.reason, now)
 
         ack = self._egress.deliver(edge_instruction, now)
-        self._ack_log.append(_AckRecord(candidate.event_id, ack.ok,
-                                        ack.status, ack.attempts))
-        if self._ack_sink is not None:
-            # ack outboxへ預ける。Coreへの実返却はワーカーが行う。
-            self._ack_sink(candidate.event_id, ack.ok, ack.status,
-                           ack.attempts, now)
+        self._record_ack(candidate.event_id, ack.ok, ack.status,
+                         ack.attempts, now)
         self._extractor.mark_processed(candidate.event_id, at=now)
 
         if ack.ok and ack.status == "delivered" \

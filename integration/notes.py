@@ -229,13 +229,21 @@ class PeriodicGenerator:
             model=instruction.model,
             estimated_yen=instruction.estimated_yen,
             signature=instruction.signature)
+        # decide成立後はCore側に冪等記録が残るため、配送直前で
+        # 止めた場合もnackを返し、配送結果不明の滞留を作らない。
         if not verify_signature(edge_instruction, self._verify_public_key):
+            if self._ack_sink is not None:
+                self._ack_sink(request_id, False,
+                               "rejected:core_bad_signature", 0, now)
             self._record(request_id, kind, channel_id, "rejected", now)
             return PeriodicResult("rejected", kind.value, channel_id,
                                   "core_bad_signature", request_id)
         verdict = self._guard.verify(edge_instruction, now,
                                      consent_ok=True)
         if not verdict.allowed:
+            if self._ack_sink is not None:
+                self._ack_sink(request_id, False,
+                               f"rejected:{verdict.reason}", 0, now)
             self._record(request_id, kind, channel_id, "rejected", now)
             return PeriodicResult("rejected", kind.value, channel_id,
                                   verdict.reason, request_id)

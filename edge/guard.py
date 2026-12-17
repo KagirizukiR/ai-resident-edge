@@ -7,6 +7,15 @@
 公開API: precheck(candidate, now) / verify(instruction, now, consent_ok)
          / note_human_activity(channel_id) / note_posted(channel_id, now)
          / set_kill_switch(on) / is_stopped()
+
+連続制限の契約: 宛先あり（メンション／自分への返信への応答）は
+連続制限の対象にしない。Core側の自由意志・沈黙一次判定が宛先ありを
+連続上限で沈黙させないのと同一契約である。検知（prepare）が生成・
+配送より先行するパイプラインでは、人間の発言によるリセットが投稿
+より前にまとめて起きるため、配送直前再検証で連続数だけを見ると
+宛先あり応答の可否が到着タイミングで変わってしまう。宛先なしの
+自走投稿だけを連続制限で止め、宛先ありも含む全投稿は頻度上限
+（max_posts_per_hour）とkill switchで止める。
 """
 from __future__ import annotations
 
@@ -52,7 +61,8 @@ class Guard:
                 self._consecutive.get(channel_id, 0) + 1
 
     # --- 判定 ---------------------------------------------------------
-    def _channel_verdict(self, channel_id: str, now: float) -> GuardVerdict:
+    def _channel_verdict(self, channel_id: str, now: float,
+                         addressed: bool = False) -> GuardVerdict:
         if self._stopped:
             return GuardVerdict(False, "kill_switch")
         if channel_id not in self._allowed:
@@ -62,17 +72,25 @@ class Guard:
             times.popleft()
         if len(times) >= self._max_per_hour:
             return GuardVerdict(False, "frequency_limit")
-        if self._consecutive.get(channel_id, 0) >= self._max_consecutive:
+        if not addressed and \
+                self._consecutive.get(channel_id, 0) >= self._max_consecutive:
             return GuardVerdict(False, "consecutive_limit")
         return GuardVerdict(True)
 
     def precheck(self, candidate: Candidate, now: float) -> GuardVerdict:
         with self._lock:
-            return self._channel_verdict(candidate.channel_id, now)
+            return self._channel_verdict(
+                candidate.channel_id, now,
+                addressed=candidate.kind in ("mention", "reply"))
 
     def verify(self, instruction: Instruction, now: float,
-               consent_ok: bool = True) -> GuardVerdict:
-        """Core指示の投稿前再検証。silence は常に許可する。"""
+               consent_ok: bool = True,
+               addressed: bool = False) -> GuardVerdict:
+        """Core指示の投稿前再検証。silence は常に許可する。
+
+        addressed=True（メンション／返信への応答）は連続制限の
+        対象外。kill switch・頻度上限・期限・同意は通常どおり閉じる。
+        """
         if instruction.action == "silence":
             return GuardVerdict(True)
         if instruction.action not in ("post", "reply", "note"):
@@ -86,7 +104,8 @@ class Guard:
         if not consent_ok:
             return GuardVerdict(False, "consent_missing")
         with self._lock:
-            return self._channel_verdict(instruction.channel_id, now)
+            return self._channel_verdict(instruction.channel_id, now,
+                                         addressed=addressed)
 
     def verify_mechanical(self, instruction: Instruction, now: float,
                           consent_ok: bool = True) -> GuardVerdict:
