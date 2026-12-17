@@ -85,6 +85,20 @@
    cat /var/lib/ai-resident/edge-heartbeat.json
    ```
 
+## Core接続のTLS設定
+
+生成済み設定の `[edge.core_connection]` を使う。別ホスト間は
+`use_tls = true` 必須で、平文はloopback限定（コードが拒否）。
+
+- 公開CA方式: host/port/use_tlsのみ。追加ファイルなし。
+- 自己署名＋指紋ピン留め方式: 提供者から受け取った証明書
+  ファイルを `ca_file` の場所へ権限644で置き、
+  `pinned_cert_sha256` が別経路で伝えられた指紋と一致する
+  ことを確認する。TLS秘密鍵・署名秘密鍵は受け取らない。
+- `--check` 出力の `core_use_tls` / `core_tls_ca_file_set` /
+  `core_tls_pin_set` で読み取りを確認する。期限切れ・指紋
+  不一致は可視失敗になり、平文へフォールバックしない。
+
 ## 導入完了の判定
 
 - `--check` が `ok: true` を返し、公開鍵指紋が一致する。

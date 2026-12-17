@@ -24,12 +24,17 @@ channel_id = "222222222222222222"
 kind = "voice"
 
 # Core接続。別ホスト間はTLS必須（平文はloopback限定でコードが拒否する）。
-# 公開CA証明書前提のため、渡すのはホスト名とポートだけである。
+# 方式A（公開ドメイン確定時）: 公開CA証明書。渡すのはホスト名と
+# ポートだけ。ca_file/pinned_cert_sha256は不要。
+# 方式B（ドメイン未確定時）: 自己署名＋指紋ピン留め。提供者から
+# 受け取った証明書ファイルを ca_file へ置き、指紋を帯域外で照合
+# して pinned_cert_sha256 へ入れる（秘密鍵は受け取らない）。
 [edge.core_connection]
 host = "core.example.jp"
 port = 8443
 use_tls = true
-# ca_file = "/etc/ai-resident/tls/ca.pem"  # 私有CAの場合だけ
+# ca_file = "/etc/ai-resident/tls/core-ca.pem"  # 方式B/私有CAの場合
+# pinned_cert_sha256 = "<帯域外で照合した64hex指紋>"  # 方式Bの場合
 
 # Discord実接続（tools/run_service.py / run_verification.py が読む）。IDは検証用
 # サーバーの実物に差し替える。Botトークンは環境変数参照だけを書く。

@@ -4,10 +4,13 @@ TLS境界・必読（顧客VM前提で確定した方式）:
 Edgeは顧客VM上で常駐し、接続は常にEdge→Coreの外向きだけである。
 顧客VM側に待ち受けポートもサーバー証明書も置かない。TLS終端は
 Core側（core.http_server）が行い、Edgeは証明書検証付きHTTPSで
-接続する（use_tls=True）。証明書はCoreの公開ドメインに対する
-公開CA証明書を前提とし、EdgeはOS標準の信頼ストアで検証する
-（私有CAを使う場合だけ ca_file で明示する。mTLSは任意の追加層で、
-client_cert_file/client_key_file を渡した場合だけ有効になる）。
+接続する（use_tls=True）。証明書は公開CA（ドメイン確定時、OS標準の信頼ストアで検証）か、
+ドメイン未確定時の自己署名＋指紋ピン留め（ca_file に自己署名
+証明書そのものを置き、pinned_cert_sha256 で帯域外照合した
+指紋と一致する証明書だけを受ける）のどちらかである。
+mTLSは任意の追加層で、client_cert_file/client_key_file を
+渡した場合だけ有効になる。ピン留めは検証の置換ではなく追加層
+であり、証明書検証・ホスト名検証は常時有効のままである。
 
 fail-closed: loopback以外への平文接続はコードで拒否する。
 TLS接続が失敗しても平文へフォールバックしない。証明書検証失敗は
@@ -34,6 +37,7 @@ TransportError(code="tls_certificate_invalid", retryable=False) と
 """
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import secrets
@@ -71,8 +75,9 @@ class TransportError(Exception):
 
     status: HTTPステータス（接続失敗時は0）。
     error: サーバーが返したエラー種別名（あれば）。
-    code: 機械判定用コード（tls_certificate_invalid / tls_failed /
-          connect_failed / timeout / http_error）。
+    code: 機械判定用コード（tls_certificate_invalid /
+          tls_pin_mismatch / tls_failed / connect_failed /
+          timeout / http_error）。
     retryable: 再試行で直りうるか。証明書検証失敗は設定・証明書側の
           問題であり、再試行しても直らないためFalse。
     """
@@ -93,6 +98,22 @@ def _require_loopback(host: str) -> None:
             "平文HTTPはlocalhost限定である。"
             f"loopback以外の平文宛先は拒否する: {host!r}。"
             "別ホスト間はuse_tls=True（証明書検証付きHTTPS）を使うこと。")
+
+
+def normalize_cert_pin(value: str | None) -> str:
+    """証明書指紋（SHA-256）の表記を正規化する。空なら空文字。
+
+    コロン区切り・空白・大文字を許し、64hexでなければ拒否する
+    （誤った指紋を黙って無効化しない）。
+    """
+    if not value:
+        return ""
+    pin = "".join(str(value).replace(":", "").split()).lower()
+    if len(pin) != 64 or any(c not in "0123456789abcdef" for c in pin):
+        raise ValueError(
+            "pinned_cert_sha256 must be a SHA-256 fingerprint "
+            "(64 hex chars, colons optional)")
+    return pin
 
 
 def build_client_ssl_context(*, ca_file: str | None = None,
@@ -152,16 +173,20 @@ class HttpCoreClient:
                  nonce_fn: Callable[[], str] | None = None,
                  use_tls: bool = False,
                  ca_file: str | None = None,
+                 pinned_cert_sha256: str | None = None,
                  client_cert_file: str | None = None,
                  client_key_file: str | None = None,
                  on_transport_failure: Callable[[dict], None] | None = None
                  ) -> None:
         if not use_tls:
             _require_loopback(host)
-            if ca_file or client_cert_file or client_key_file:
+            if (ca_file or client_cert_file or client_key_file
+                    or pinned_cert_sha256):
                 raise ValueError(
                     "TLS options require use_tls=True")
         self._use_tls = bool(use_tls)
+        self._pinned_cert_sha256 = normalize_cert_pin(
+            pinned_cert_sha256)
         self._ssl_context = (
             build_client_ssl_context(
                 ca_file=ca_file, client_cert_file=client_cert_file,
@@ -312,6 +337,10 @@ class HttpCoreClient:
     def use_tls(self) -> bool:
         return self._use_tls
 
+    @property
+    def pinned_cert_sha256(self) -> str:
+        return self._pinned_cert_sha256
+
     def _record_failure(self, code: str, retryable: bool) -> None:
         if self._on_transport_failure is None:
             return
@@ -361,6 +390,19 @@ class HttpCoreClient:
             conn = http.client.HTTPConnection(
                 self._host, self._port, timeout=self._timeout)
         try:
+            if self._use_tls:
+                # ハンドシェイクを先に完了させ、指紋ピン留めを
+                # トークン・本文を送る前に判定する。
+                conn.connect()
+                if self._pinned_cert_sha256:
+                    der = conn.sock.getpeercert(binary_form=True)
+                    actual = hashlib.sha256(der or b"").hexdigest()
+                    if actual != self._pinned_cert_sha256:
+                        self._record_failure("tls_pin_mismatch", False)
+                        raise TransportError(
+                            "gateway TLS certificate fingerprint "
+                            "does not match the pinned value",
+                            code="tls_pin_mismatch", retryable=False)
             conn.request(method, path, body=body, headers=all_headers)
             response = conn.getresponse()
             raw = response.read()
@@ -392,4 +434,5 @@ class HttpCoreClient:
 
 
 __all__ = ["HttpCoreClient", "LOOPBACK_HOSTS", "TransportError",
-           "build_client_ssl_context", "instruction_from_dict"]
+           "build_client_ssl_context", "instruction_from_dict",
+           "normalize_cert_pin"]

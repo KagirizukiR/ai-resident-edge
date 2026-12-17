@@ -498,7 +498,13 @@ def check_service(role: str, config: dict,
     consent_guide = _consent_settings(config, voice)
     status_cfg = _status_settings(config)
     notes = _notes_settings(config, _text_channels(config))
+    conn_cfg = (config.get("edge") or {}).get("core_connection") or {}
     result = {
+        "core_host": str(conn_cfg.get("host", DEFAULT_CORE_HOST)),
+        "core_port": int(conn_cfg.get("port", DEFAULT_CORE_PORT)),
+        "core_use_tls": bool(conn_cfg.get("use_tls", False)),
+        "core_tls_ca_file_set": bool(conn_cfg.get("ca_file")),
+        "core_tls_pin_set": bool(conn_cfg.get("pinned_cert_sha256")),
         "role": "edge",
         "tenant_id": tenant_id,
         "secret_env": secret_ref[4:],
@@ -706,6 +712,8 @@ class EdgeService:
             timeout_seconds=float(conn_cfg.get("timeout_seconds", 10.0)),
             use_tls=bool(conn_cfg.get("use_tls", False)),
             ca_file=conn_cfg.get("ca_file") or None,
+            pinned_cert_sha256=(
+                conn_cfg.get("pinned_cert_sha256") or None),
             client_cert_file=conn_cfg.get("client_cert_file") or None,
             client_key_file=conn_cfg.get("client_key_file") or None)
 
