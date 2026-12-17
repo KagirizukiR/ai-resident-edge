@@ -154,6 +154,7 @@ def instruction_from_dict(data: dict) -> WireInstruction:
         idempotency_key=str(data.get("idempotency_key", "")),
         delivery_action=str(data.get("delivery_action", "silence")),
         reply_to=data.get("reply_to"),
+        decision_reason=str(data.get("decision_reason", "") or ""),
     )
 
 
@@ -248,12 +249,17 @@ class HttpCoreClient:
 
     def handle_ack(self, *, tenant_id: str, token: str, request_id: str,
                    ok: bool, status: str, attempts: int = 0,
-                   now: float | None = None) -> dict:
-        return self._post("/v1/ack", tenant_id, token, {
+                   now: float | None = None,
+                   metadata: dict | None = None) -> dict:
+        payload = {
             "request_id": request_id, "ok": bool(ok), "status": status,
             "attempts": int(attempts),
             "now": float(self._now_fn() if now is None else now),
-        })
+        }
+        if metadata is not None:
+            # 影武者判断報告のメタデータだけ（本文・宛先・回答者なし）。
+            payload["metadata"] = dict(metadata)
+        return self._post("/v1/ack", tenant_id, token, payload)
 
     def send_ack(self, payload: dict) -> dict:
         """ack outboxのtransport面（client.ack.AckTransport）。"""
@@ -262,7 +268,8 @@ class HttpCoreClient:
             request_id=str(payload["request_id"]), ok=bool(payload["ok"]),
             status=str(payload["status"]),
             attempts=int(payload.get("attempts", 0)),
-            now=payload.get("now"))
+            now=payload.get("now"),
+            metadata=payload.get("metadata"))
 
     def send_heartbeat(self, payload: dict) -> dict:
         """edge.observe.HeartbeatSenderのsenderとして渡せる形。"""

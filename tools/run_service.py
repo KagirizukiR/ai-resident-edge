@@ -693,6 +693,14 @@ class EdgeService:
             edge.get("kill_switch_file", "") or db_dir / "KILL_SWITCH")
         self._heartbeat_file = heartbeat_file or str(
             db_dir / "edge-heartbeat.json")
+        # Edge判断台帳（第266波）。verification_runner と同じ
+        # verification-ledger.jsonl 形式で decision 行だけを残し、
+        # supplement生成器の沈黙理由集計・Edge/Core判断件数突合の
+        # 入力にする。本文・宛先・回答者は書かない。
+        self.decision_ledger_path = str(
+            db_dir / "verification-ledger.jsonl")
+        self._decision_ledger_lock = threading.Lock()
+        self.decision_ledger_failures = 0
         self._interval = float(interval_seconds)
         worker_cfg = edge.get("worker") or {}
         self._pending_interval = float(
@@ -784,7 +792,8 @@ class EdgeService:
             self_author_id=str(edge.get("self_author_id", "") or "self"),
             ack_sink=self.ack_outbox.enqueue,
             activity_store=self.activity_state,
-            activity_log=self._log)
+            activity_log=self._log,
+            decision_report_sink=self.ack_outbox.enqueue_shadow_decision)
         self.pipeline = EventPipeline(
             self.adapter, on_result=self._on_result)
         self._pipeline = self.pipeline
@@ -803,6 +812,8 @@ class EdgeService:
                 retry_cooldown_seconds=self.notes_settings[
                     "retry_cooldown_seconds"],
                 ack_sink=self.ack_outbox.enqueue,
+                decision_report_sink=(
+                    self.ack_outbox.enqueue_shadow_decision),
                 activity_store=self.activity_state,
                 consent_checker=self._notes_consent_ok,
                 self_author_id=str(
@@ -893,7 +904,8 @@ class EdgeService:
             revoke_command=self.consent_settings["revoke_command"])
         self.pending_worker = PendingWorker(
             adapter=self.adapter, egress=self.egress,
-            ack_outbox=self.ack_outbox, ack_transport=self.core_client)
+            ack_outbox=self.ack_outbox, ack_transport=self.core_client,
+            on_pending_result=self._on_pending_result)
         self.heartbeat_sender = HeartbeatSender(
             self.tenant_id, sender=self.core_client.send_heartbeat,
             interval_seconds=self._heartbeat_interval,
@@ -964,6 +976,13 @@ class EdgeService:
             "voice": self.voice_status(),
             "consent_flow": self.consent_flow.stats()
             if self.consent_flow is not None else {},
+            "decision_ledger_failures":
+                self.decision_ledger_failures,
+            "shadow_decision_report_failures": (
+                self.adapter.shadow_decision_report_failures
+                + (self.periodic_generator
+                   .shadow_decision_report_failures
+                   if self.periodic_generator is not None else 0)),
             "pinned": {**self._pinned_counts,
                        "queue": len(self._pinned_queue),
                        # 照合報告ackの預け入れ失敗（確定は止めない）。
@@ -1578,7 +1597,47 @@ class EdgeService:
                 self._transcription_inflight.pop(
                     segment.segment_id, None)
 
+    def _record_decision_ledger(self, *, status: str, reason: str,
+                                core_action: str, event_id: str,
+                                event_at: float, detected_at: float,
+                                ack_status: str | None) -> None:
+        """最終判断をEdge台帳へ1行残す（メタデータのみ）。
+
+        ignored（候補なし）と core_unavailable（pending再試行で
+        最終判断が後から確定する）は書かない。at は判断の帰属日
+        （event_at）とし、Core台帳の event_at 日集計と一致させる。
+        書込み失敗で判断・配送は止めず、件数で可視化する。
+        """
+        if status in ("ignored", "core_unavailable"):
+            return
+        row = {
+            "type": "decision",
+            "at": float(event_at or detected_at),
+            "decision": status, "reason": reason,
+            "core_action": core_action, "event_id": event_id,
+            "channel_id": "", "author_id": "",
+            "event_at": float(event_at or 0.0),
+            "detected_at": float(detected_at or 0.0),
+            "ack_status": ack_status,
+        }
+        try:
+            with self._decision_ledger_lock:
+                with open(self.decision_ledger_path, "a",
+                          encoding="utf-8") as fh:
+                    fh.write(json.dumps(
+                        row, ensure_ascii=False, sort_keys=True) + "\n")
+        except Exception:
+            self.decision_ledger_failures += 1
+
     def _on_result(self, event: dict, detected_at: float, result) -> None:
+        self._record_decision_ledger(
+            status=result.status, reason=result.reason,
+            core_action=result.core_action,
+            event_id=str(event.get("event_id", "")),
+            event_at=float(event.get("created_at") or 0.0)
+            or result.event_at,
+            detected_at=float(detected_at),
+            ack_status=result.ack.status if result.ack else None)
         self._log({
             "event": "edge.event.result",
             "event_id": str(event.get("event_id", "")),
@@ -1587,6 +1646,23 @@ class EdgeService:
             "ack_status": result.ack.status if result.ack else "",
             "ack_ok": bool(result.ack.ok) if result.ack else False,
             "at": time.time()})
+
+    def _on_pending_result(self, result, now: float) -> None:
+        self._record_decision_ledger(
+            status=result.status, reason=result.reason,
+            core_action=result.core_action,
+            event_id=result.event_id, event_at=result.event_at,
+            detected_at=result.detected_at or float(now),
+            ack_status=result.ack.status if result.ack else None)
+        self._log({
+            "event": "edge.event.result",
+            "event_id": result.event_id,
+            "status": result.status, "reason": result.reason,
+            "core_action": result.core_action,
+            "ack_status": result.ack.status if result.ack else "",
+            "ack_ok": bool(result.ack.ok) if result.ack else False,
+            "pending_retry": True,
+            "at": float(now)})
 
     def _on_discord_event(self, event: dict) -> None:
         self._route_event(event)
@@ -1638,6 +1714,18 @@ class EdgeService:
                 "kind": result.kind, "channel_id": result.channel_id,
                 "status": result.status, "reason": result.reason,
                 "request_id": result.request_id})
+            if not result.status.startswith("skipped"):
+                # 定期生成の判断もEdge台帳へ残し、Core台帳の
+                # schedule起動条件集計と件数を一致させる。
+                self._record_decision_ledger(
+                    status=result.status, reason=result.reason,
+                    core_action={
+                        "delivered": "speak", "silence": "silence",
+                        "defer": "defer",
+                        "core_unavailable": "defer"}.get(
+                            result.status, ""),
+                    event_id=result.request_id, event_at=float(now),
+                    detected_at=float(now), ack_status=None)
         self._log({"event": "edge.notes.tick", "results": payload,
                    "at": now})
         return {"results": payload}

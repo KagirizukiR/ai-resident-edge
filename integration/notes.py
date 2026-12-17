@@ -29,6 +29,8 @@ from shared.storage import connect, migrate
 from shared.wire import (GatewayError, GenerationKind,
                          PinnedFactsBudgetExceededError, Signals)
 
+from .adapter import gateway_error_reason, normalize_reason
+
 DAY = 86400.0
 
 # kind -> (期間内の最大配送回数, 期間秒)
@@ -82,6 +84,7 @@ class PeriodicGenerator:
                  | None = None,
                  ack_sink=None,
                  budget_alert_sink=None,
+                 decision_report_sink=None,
                  activity_store=None,
                  consent_checker: Callable[[str, float], bool]
                  | None = None,
@@ -101,6 +104,13 @@ class PeriodicGenerator:
             context_char_limits or DEFAULT_CONTEXT_CHAR_LIMITS)
         self._ack_sink = ack_sink
         self._budget_alert_sink = budget_alert_sink
+        # 影武者判断報告（ack outbox.enqueue_shadow_decision）。
+        # Core判断へ到達した定期生成だけを summary/long_note の
+        # 起動条件として報告する。skipped_*（頻度・クールダウン・
+        # 素材なし・guard事前停止）はtickごとの未試行であり判断
+        # として数えない。預け入れ失敗で生成・配送は止めない。
+        self._decision_report_sink = decision_report_sink
+        self.shadow_decision_report_failures = 0
         # 頻度上限投稿時刻の計上マーク正本（任意）。接続時は配送前に
         # pendingを残し、配送直後落下でもoutbox照合で投稿時刻を
         # 1回だけ補正する。未接続でもguard sink配線済みなら投稿時刻
@@ -227,6 +237,25 @@ class PeriodicGenerator:
         except Exception:
             return False  # 判定不能は同意なしとして閉じる
 
+    def _report_decision(self, result: PeriodicResult,
+                         now: float) -> PeriodicResult:
+        if self._decision_report_sink is None or not result.request_id:
+            return result
+        if result.status.startswith("skipped"):
+            return result
+        try:
+            self._decision_report_sink(result.request_id, {
+                "kind": result.kind,
+                "status": result.status,
+                "reason_code": normalize_reason(result.reason),
+                "event_at": float(now),
+                "detected_at": float(now),
+                "guard_passed": result.status != "rejected",
+            }, float(now))
+        except Exception:
+            self.shadow_decision_report_failures += 1
+        return result
+
     # -- 生成1回 ------------------------------------------------------------
     def generate_once(self, kind: GenerationKind, channel_id: str,
                       now: float) -> PeriodicResult:
@@ -281,14 +310,15 @@ class PeriodicGenerator:
                 except Exception:
                     pass  # 通知失敗で拒否の閉じ方を変えない
             self._record(request_id, kind, channel_id, "rejected", now)
-            return PeriodicResult("rejected", kind.value, channel_id,
-                                  type(exc).__name__, request_id)
+            return self._report_decision(PeriodicResult(
+                "rejected", kind.value, channel_id,
+                gateway_error_reason(exc), request_id), now)
         except Exception as exc:  # 通信失敗相当。次回クールダウン後に再試行
             self._record(request_id, kind, channel_id,
                          "core_unavailable", now)
-            return PeriodicResult("core_unavailable", kind.value,
-                                  channel_id, type(exc).__name__,
-                                  request_id)
+            return self._report_decision(PeriodicResult(
+                "core_unavailable", kind.value, channel_id,
+                "core_unavailable", request_id), now)
 
         edge_instruction = EdgeInstruction(
             instruction_id=instruction.instruction_id,
@@ -310,8 +340,9 @@ class PeriodicGenerator:
                 self._ack_sink(request_id, False,
                                "rejected:core_bad_signature", 0, now)
             self._record(request_id, kind, channel_id, "rejected", now)
-            return PeriodicResult("rejected", kind.value, channel_id,
-                                  "core_bad_signature", request_id)
+            return self._report_decision(PeriodicResult(
+                "rejected", kind.value, channel_id,
+                "core_bad_signature", request_id), now)
         # 同意は配送直前にも再照会する（生成中の撤回を捕まえる）。
         verdict = self._guard.verify(
             edge_instruction, now,
@@ -321,8 +352,11 @@ class PeriodicGenerator:
                 self._ack_sink(request_id, False,
                                f"rejected:{verdict.reason}", 0, now)
             self._record(request_id, kind, channel_id, "rejected", now)
-            return PeriodicResult("rejected", kind.value, channel_id,
-                                  verdict.reason, request_id)
+            return self._report_decision(PeriodicResult(
+                "rejected", kind.value, channel_id,
+                normalize_reason(verdict.reason,
+                                 fallback="gateway_rejected"),
+                request_id), now)
 
         # 配送前に計上マークを残す（接続時のみ）。残せない配送は
         # 頻度上限へ数え漏らすため、配送せず閉じてnackを返す。
@@ -339,9 +373,9 @@ class PeriodicGenerator:
                         "rejected:activity_state_save_failed", 0, now)
                 self._record(request_id, kind, channel_id,
                              "rejected", now)
-                return PeriodicResult(
+                return self._report_decision(PeriodicResult(
                     "rejected", kind.value, channel_id,
-                    "activity_state_save_failed", request_id)
+                    "activity_state_save_failed", request_id), now)
         ack = self._egress.deliver(edge_instruction, now)
         if self._ack_sink is not None:
             self._ack_sink(request_id, ack.ok, ack.status,
@@ -382,8 +416,19 @@ class PeriodicGenerator:
                 except Exception:
                     pass
         self._record(request_id, kind, channel_id, status, now)
-        return PeriodicResult(status, kind.value, channel_id,
-                              ack.detail, request_id)
+        core_reason = normalize_reason(
+            getattr(instruction, "decision_reason", ""))
+        if status in ("silence", "defer"):
+            reason = core_reason or normalize_reason(
+                ack.detail, fallback="silence_no_post"
+                if status == "silence" else "core_unavailable")
+        elif status == "rejected":
+            reason = normalize_reason(
+                ack.detail, fallback="delivery_failed")
+        else:
+            reason = core_reason
+        return self._report_decision(PeriodicResult(
+            status, kind.value, channel_id, reason, request_id), now)
 
     def tick(self, now: float) -> list[PeriodicResult]:
         """設定済みチャンネル分を1回ずつ判定・生成する。常駐ワーカー用。"""

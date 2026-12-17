@@ -23,7 +23,7 @@ ack outboxへ渡し、ワーカーがCoreへ実返却する（integration.worker
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Protocol
 
 from edge.activity_state import ActivityStateStore
@@ -36,7 +36,8 @@ from edge.egress import Egress
 from edge.guard import Guard
 from edge.memory import MemoryStore
 from shared.wire import (Action, GatewayError, GenerationKind,
-                         PinnedFactsBudgetExceededError, Signals)
+                         PinnedFactsBudgetExceededError,
+                         SHADOW_REASON_CODES, Signals)
 from shared.wire import WireInstruction as CoreInstruction
 
 
@@ -81,13 +82,51 @@ class Prepared:
 
 @dataclass(frozen=True)
 class Result:
-    """1イベント処理の結果。ackはegress配送結果（未配送時はNone）。"""
+    """1イベント処理の結果。ackはegress配送結果（未配送時はNone）。
+
+    reason は機械判定の理由コード（shared.wire.SHADOW_REASON_CODES
+    の語彙）。自由意志・沈黙一次判定の理由はCore指示の
+    decision_reason から引き継ぎ、guard・同意・配送の理由は
+    Edge側の判定コードを使う。本文は含まない。
+    candidate_kind / event_id / event_at / guard_passed は影武者
+    判断報告（ack outbox経由でCore台帳へ）のメタデータである。
+    """
 
     status: str  # delivered|silence|defer|rejected|core_unavailable|duplicate|ignored
     reason: str = ""
     ack: Ack | None = None
     edge_instruction: EdgeInstruction | None = None
     core_action: str = ""
+    candidate_kind: str = ""
+    event_id: str = ""
+    event_at: float = 0.0
+    detected_at: float = 0.0
+    guard_passed: bool = False
+
+
+# GatewayError型名 -> 理由コード。例外の自由文は台帳へ持ち込まない。
+_GATEWAY_ERROR_REASONS = {
+    "QuotaExceededError": "quota_exceeded",
+    "FreeTierExhaustedError": "free_tier_exhausted",
+    "AuthenticationError": "authentication_failed",
+    "ContractInactiveError": "contract_inactive",
+    "EmergencyStopError": "emergency_stopped",
+    "ContextBudgetExceededError": "context_budget_exceeded",
+    "PinnedFactsBudgetExceededError":
+        "pinned_facts_budget_exceeded",
+    "OutputValidationError": "output_validation_failed",
+}
+
+
+def gateway_error_reason(exc: Exception) -> str:
+    return _GATEWAY_ERROR_REASONS.get(
+        type(exc).__name__, "gateway_rejected")
+
+
+def normalize_reason(reason: str, *, fallback: str = "") -> str:
+    """語彙内の理由コードだけを通し、それ以外はfallbackへ倒す。"""
+    code = str(reason or "")
+    return code if code in SHADOW_REASON_CODES else fallback
 
 
 @dataclass
@@ -147,6 +186,7 @@ class IntegrationAdapter:
         budget_alert_sink=None,
         activity_store: ActivityStateStore | None = None,
         activity_log: ActivityLog | None = None,
+        decision_report_sink=None,
     ) -> None:
         self._extractor = extractor
         self._memory = memory
@@ -166,6 +206,12 @@ class IntegrationAdapter:
         # メタデータ dict だけを渡す（本文なし）。未配線なら通知なしで
         # 従来どおり rejected として閉じる。実配送は注入先（ops側）。
         self._budget_alert_sink = budget_alert_sink
+        # 影武者判断報告の受け口（ack outbox.enqueue_shadow_decision）。
+        # 最終判断ごとにメタデータだけを預け、記録可否はCore側の
+        # 単一設定が決める。預け入れ失敗で判断・配送は止めず、
+        # 件数で可視化する（budget_alert_sinkと同じ既存契約）。
+        self._decision_report_sink = decision_report_sink
+        self.shadow_decision_report_failures = 0
         self._consecutive: dict[str, int] = {}
         # チャンネルごとの最終活動時刻（人間の発言・自分の配送）。
         # hours_since_activity の実測元であり、本文は持たない。
@@ -410,6 +456,61 @@ class IntegrationAdapter:
             for r in self._ack_log
         ]
 
+    # -- 影武者判断報告 -------------------------------------------------
+    def _report_decision(self, result: Result, *, kind: str,
+                         detected_at: float, now: float) -> Result:
+        """最終判断をack outboxへ預ける（sink注入時のみ）。
+
+        core_unavailable（pending再試行で最終判断が後から確定する）
+        と ignored（候補なし）は判断として数えないため報告しない。
+        本文・宛先・回答者は渡さない。
+        """
+        result = replace(
+            result,
+            detected_at=float(detected_at if detected_at > 0 else now))
+        if self._decision_report_sink is None:
+            return result
+        if result.status in ("ignored", "core_unavailable"):
+            return result
+        if not result.event_id or not kind:
+            return result
+        event_at = result.event_at if result.event_at > 0 else now
+        try:
+            self._decision_report_sink(result.event_id, {
+                "kind": kind,
+                "status": result.status,
+                "reason_code": normalize_reason(result.reason),
+                "event_at": float(event_at),
+                "detected_at": float(
+                    detected_at if detected_at > 0 else now),
+                "guard_passed": bool(result.guard_passed),
+            }, float(now))
+        except Exception:
+            self.shadow_decision_report_failures += 1
+        return result
+
+    @staticmethod
+    def _report_kind(candidate_kind: str,
+                     generation_kind: GenerationKind | None) -> str:
+        # 定期生成は生成kindを起動条件とし、候補判断はcandidate.kind。
+        if generation_kind is not None and generation_kind.value in (
+                "summary", "long_note", "persona_post"):
+            return generation_kind.value
+        return candidate_kind
+
+    def report_queue_full(self, prepared: Prepared,
+                          detected_at: float, now: float) -> Result:
+        """生成キュー溢れのdefer判断を報告してResultを返す。"""
+        candidate = prepared.candidate
+        result = Result(
+            "defer", "queue_full", candidate_kind=candidate.kind,
+            event_id=candidate.event_id,
+            event_at=prepared.activity_at or candidate.created_at,
+            guard_passed=True)
+        return self._report_decision(
+            result, kind=candidate.kind,
+            detected_at=detected_at, now=now)
+
     # -- 段階1: Edge候補抽出・事前判定・最小文脈 ----------------------
     def prepare(self, event: dict, now: float) -> Prepared | Result:
         candidates = self._extractor.extract(event)
@@ -421,7 +522,12 @@ class IntegrationAdapter:
         # 補正できない間は新しい遷移を閉じる（候補は処理済みに
         # しないので再配送で再試行できる）。
         if not self._reconcile_pending_deliveries(now):
-            return Result("rejected", "activity_state_save_failed")
+            return self._report_decision(Result(
+                "rejected", "activity_state_save_failed",
+                candidate_kind=candidate.kind,
+                event_id=candidate.event_id,
+                event_at=candidate.created_at),
+                kind=candidate.kind, detected_at=now, now=now)
 
         # 活動間隔の実測: 前回活動からこの発言までの空白を時間で測る。
         # 発言時刻が使える範囲ならそれを、無ければ検知時刻を使う。
@@ -471,17 +577,30 @@ class IntegrationAdapter:
                     previous_consecutive
             self._guard.restore_consecutive(
                 {candidate.channel_id: previous_consecutive or 0})
-            return Result("rejected", "activity_state_save_failed")
+            return self._report_decision(Result(
+                "rejected", "activity_state_save_failed",
+                candidate_kind=candidate.kind,
+                event_id=candidate.event_id, event_at=event_at),
+                kind=candidate.kind, detected_at=now, now=now)
 
         consent_ok = self._consent_ok(candidate)
         if not consent_ok:
             self._extractor.mark_processed(candidate.event_id, at=now)
-            return Result("rejected", "consent_missing")
+            return self._report_decision(Result(
+                "rejected", "consent_missing",
+                candidate_kind=candidate.kind,
+                event_id=candidate.event_id, event_at=event_at),
+                kind=candidate.kind, detected_at=now, now=now)
 
         verdict = self._guard.precheck(candidate, now)
         if not verdict.allowed:
             self._extractor.mark_processed(candidate.event_id, at=now)
-            return Result("rejected", verdict.reason)
+            return self._report_decision(Result(
+                "rejected", normalize_reason(
+                    verdict.reason, fallback="gateway_rejected"),
+                candidate_kind=candidate.kind,
+                event_id=candidate.event_id, event_at=event_at),
+                kind=candidate.kind, detected_at=now, now=now)
 
         # イベントをSQL記憶へ記録してから、鮮度階層予算内で文脈を引く。
         self._memory.record(candidate.channel_id, candidate.author_id,
@@ -553,7 +672,9 @@ class IntegrationAdapter:
     def _reject_after_decide(self, prepared: Prepared,
                              core_instruction: CoreInstruction,
                              edge_instruction: EdgeInstruction,
-                             reason: str, now: float) -> Result:
+                             reason: str, now: float,
+                             generation_kind: GenerationKind | None = None
+                             ) -> Result:
         """Core判断後に配送を止めた場合もnackをCoreへ返す。
 
         decideが成立した時点でCore側に冪等記録が残るため、ackを
@@ -564,19 +685,31 @@ class IntegrationAdapter:
         self._record_ack(candidate.event_id, False,
                          f"rejected:{reason}", 0, now)
         self._extractor.mark_processed(candidate.event_id, at=now)
-        return Result("rejected", reason,
-                      edge_instruction=edge_instruction,
-                      core_action=core_instruction.action.value)
+        result = Result(
+            "rejected",
+            normalize_reason(reason, fallback="gateway_rejected"),
+            edge_instruction=edge_instruction,
+            core_action=core_instruction.action.value,
+            candidate_kind=candidate.kind,
+            event_id=candidate.event_id,
+            event_at=prepared.activity_at or candidate.created_at,
+            guard_passed=False)
+        return self._report_decision(
+            result,
+            kind=self._report_kind(candidate.kind, generation_kind),
+            detected_at=prepared.prepared_at or now, now=now)
 
     def deliver(self, prepared: Prepared, core_instruction: CoreInstruction,
-                now: float) -> Result:
+                now: float,
+                generation_kind: GenerationKind | None = None) -> Result:
         candidate = prepared.candidate
         edge_instruction = self._translate(prepared, core_instruction)
         # Core署名をEdge側で直接検証する。付け直しはしない。
         if not verify_signature(edge_instruction, self._verify_public_key):
             return self._reject_after_decide(
                 prepared, core_instruction, edge_instruction,
-                "core_bad_signature", now)
+                "core_bad_signature", now,
+                generation_kind=generation_kind)
 
         # 同意は配送直前に再照会する（生成中の撤回を捕まえるため）。
         # 宛先あり（メンション／返信）は連続制限の対象外であり、
@@ -588,13 +721,14 @@ class IntegrationAdapter:
         if not verdict.allowed:
             return self._reject_after_decide(
                 prepared, core_instruction, edge_instruction,
-                verdict.reason, now)
+                verdict.reason, now, generation_kind=generation_kind)
 
         # 未計上配送の補正が済むまで新しい配送を閉じる。
         if not self._reconcile_pending_deliveries(now):
             return self._reject_after_decide(
                 prepared, core_instruction, edge_instruction,
-                "activity_state_save_failed", now)
+                "activity_state_save_failed", now,
+                generation_kind=generation_kind)
 
         # 自分の配送も活動として記録し、次の候補までの空白を測る。
         if prepared.activity_at > 0.0:
@@ -622,7 +756,8 @@ class IntegrationAdapter:
                     "reason": type(error).__name__})
                 return self._reject_after_decide(
                     prepared, core_instruction, edge_instruction,
-                    "activity_state_save_failed", now)
+                    "activity_state_save_failed", now,
+                    generation_kind=generation_kind)
 
         ack = self._egress.deliver(edge_instruction, now)
         self._record_ack(candidate.event_id, ack.ok, ack.status,
@@ -687,9 +822,35 @@ class IntegrationAdapter:
             status = "delivered"
         else:
             status = "rejected"
-        return Result(status, ack.detail, ack=ack,
-                      edge_instruction=edge_instruction,
-                      core_action=core_instruction.action.value)
+        # 理由コード: Core判断理由（自由意志・一次判定・生成結果）を
+        # 正とし、配送側で確定した理由（重複・配送失敗・旧Coreの
+        # silence_no_post）だけをack detailから補う。例外型名等の
+        # 自由文は語彙外として delivery_failed へ倒す。
+        core_reason = normalize_reason(
+            getattr(core_instruction, "decision_reason", ""))
+        if status in ("silence", "defer"):
+            reason = core_reason or normalize_reason(
+                ack.detail, fallback="silence_no_post"
+                if status == "silence" else "core_unavailable")
+        elif status == "duplicate":
+            reason = "already_delivered"
+        elif status == "rejected":
+            reason = normalize_reason(
+                ack.detail, fallback="delivery_failed")
+        else:
+            reason = core_reason
+        result = Result(
+            status, reason, ack=ack,
+            edge_instruction=edge_instruction,
+            core_action=core_instruction.action.value,
+            candidate_kind=candidate.kind,
+            event_id=candidate.event_id,
+            event_at=prepared.activity_at or candidate.created_at,
+            guard_passed=True)
+        return self._report_decision(
+            result,
+            kind=self._report_kind(candidate.kind, generation_kind),
+            detected_at=prepared.prepared_at or now, now=now)
 
     def _translate(self, prepared: Prepared,
                    core_instruction: CoreInstruction) -> EdgeInstruction:
@@ -722,14 +883,31 @@ class IntegrationAdapter:
             core_instruction = self.request_core(prepared, now, kind=kind)
         except CoreUnavailable:
             self._stash_pending(prepared, now)
-            return Result("core_unavailable", "pending")
+            return Result(
+                "core_unavailable", "pending",
+                candidate_kind=prepared.candidate.kind,
+                event_id=prepared.candidate.event_id,
+                event_at=prepared.activity_at
+                or prepared.candidate.created_at,
+                guard_passed=True)
         except GatewayError as exc:
             # 上限到達・認証・緊急停止など。投稿せず沈黙として閉じる。
             # 固定事実の予算超過だけは運用通知へ配線する。
             self._alert_pinned_budget(exc, now)
             self._extractor.mark_processed(prepared.candidate.event_id, at=now)
-            return Result("rejected", type(exc).__name__)
-        return self.deliver(prepared, core_instruction, now)
+            result = Result(
+                "rejected", gateway_error_reason(exc),
+                candidate_kind=prepared.candidate.kind,
+                event_id=prepared.candidate.event_id,
+                event_at=prepared.activity_at
+                or prepared.candidate.created_at,
+                guard_passed=True)
+            return self._report_decision(
+                result,
+                kind=self._report_kind(prepared.candidate.kind, kind),
+                detected_at=prepared.prepared_at or now, now=now)
+        return self.deliver(prepared, core_instruction, now,
+                            generation_kind=kind)
 
     def _alert_pinned_budget(self, exc: Exception, now: float) -> None:
         if self._budget_alert_sink is None or not isinstance(
@@ -784,17 +962,47 @@ class IntegrationAdapter:
                     self._pending_dead.append({
                         "event_id": event_id, "attempts": attempts,
                         "reason": "core_unavailable", "at": now})
-                    results.append(Result("rejected",
-                                          "pending_dead_letter"))
+                    dead = Result(
+                        "rejected", "pending_dead_letter",
+                        candidate_kind=entry.prepared.candidate.kind,
+                        event_id=event_id,
+                        event_at=entry.prepared.activity_at
+                        or entry.prepared.candidate.created_at,
+                        guard_passed=True)
+                    results.append(self._report_decision(
+                        dead,
+                        kind=self._report_kind(
+                            entry.prepared.candidate.kind, kind),
+                        detected_at=entry.prepared.prepared_at or now,
+                        now=now))
                 else:
                     self._stash_pending(entry.prepared, now, attempts)
-                    results.append(Result("core_unavailable", "pending"))
+                    results.append(Result(
+                        "core_unavailable", "pending",
+                        candidate_kind=entry.prepared.candidate.kind,
+                        event_id=entry.prepared.candidate.event_id,
+                        event_at=entry.prepared.activity_at
+                        or entry.prepared.candidate.created_at,
+                        guard_passed=True))
                 continue
             except GatewayError as exc:
                 self._alert_pinned_budget(exc, now)
                 self._extractor.mark_processed(
                     entry.prepared.candidate.event_id, at=now)
-                results.append(Result("rejected", type(exc).__name__))
+                rejected = Result(
+                    "rejected", gateway_error_reason(exc),
+                    candidate_kind=entry.prepared.candidate.kind,
+                    event_id=entry.prepared.candidate.event_id,
+                    event_at=entry.prepared.activity_at
+                    or entry.prepared.candidate.created_at,
+                    guard_passed=True)
+                results.append(self._report_decision(
+                    rejected,
+                    kind=self._report_kind(
+                        entry.prepared.candidate.kind, kind),
+                    detected_at=entry.prepared.prepared_at or now,
+                    now=now))
                 continue
-            results.append(self.deliver(entry.prepared, instruction, now))
+            results.append(self.deliver(
+                entry.prepared, instruction, now, generation_kind=kind))
         return results

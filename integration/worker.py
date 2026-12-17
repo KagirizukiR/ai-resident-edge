@@ -14,11 +14,13 @@ HTTPクライアントは client.http_client が持つ。サーバ側へ直接�
 """
 from __future__ import annotations
 
+import json
 import threading
 from dataclasses import dataclass
 
 from client.ack import AckTransport, MockAckTransport
 from shared.storage import connect, migrate
+from shared.wire import SHADOW_DECISION_ACK_STATUS
 
 __all__ = ["AckFlushResult", "AckOutbox", "AckTransport",
            "MockAckTransport", "PendingWorker"]
@@ -49,6 +51,12 @@ class AckOutbox:
                 " next_attempt_at REAL NOT NULL DEFAULT 0,"
                 " state TEXT NOT NULL DEFAULT 'pending',"
                 " last_error TEXT NOT NULL DEFAULT '')",
+            ]), (2, [
+                # 影武者判断報告のメタデータ（第266波）。kind /
+                # status / reason_code / 時刻 / guard_passed だけを
+                # JSONで持ち、本文・宛先・回答者は入れない。
+                "ALTER TABLE ack_outbox ADD COLUMN"
+                " metadata_json TEXT NOT NULL DEFAULT ''",
             ])], namespace="integration.ack_outbox")
 
     def enqueue(self, request_id: str, ok: bool, status: str,
@@ -60,6 +68,32 @@ class AckOutbox:
                 "(request_id, ok, status, attempts, next_attempt_at)"
                 " VALUES (?, ?, ?, ?, ?)",
                 (request_id, int(ok), status, int(attempts), float(now)))
+            self._conn.commit()
+
+    def enqueue_shadow_decision(self, decision_id: str,
+                                metadata: dict, now: float) -> None:
+        """影武者判断報告を預ける。重複enqueueは無視（冪等）。
+
+        request_id は "shadow-decision:<判断ID>" とし、配送ackと
+        主キーで衝突させない。記録するか否かはCore側の単一設定
+        （core.shadow_probe.enabled）が決める。
+        """
+        clean = {
+            "kind": str(metadata.get("kind", "")),
+            "status": str(metadata.get("status", "")),
+            "reason_code": str(metadata.get("reason_code", "") or ""),
+            "event_at": float(metadata.get("event_at", 0.0)),
+            "detected_at": float(metadata.get("detected_at", 0.0)),
+            "guard_passed": bool(metadata.get("guard_passed", False)),
+        }
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO ack_outbox"
+                "(request_id, ok, status, attempts, next_attempt_at,"
+                " metadata_json) VALUES (?, 1, ?, 0, ?, ?)",
+                (f"shadow-decision:{decision_id}",
+                 SHADOW_DECISION_ACK_STATUS, float(now),
+                 json.dumps(clean, ensure_ascii=False, sort_keys=True)))
             self._conn.commit()
 
     def pending_count(self) -> int:
@@ -82,15 +116,22 @@ class AckOutbox:
         """期限が来たackを送る。失敗はbackoff、上限でdead letter。"""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT request_id, ok, status, attempts, send_attempts"
+                "SELECT request_id, ok, status, attempts, send_attempts,"
+                " metadata_json"
                 " FROM ack_outbox WHERE state = 'pending'"
                 " AND next_attempt_at <= ? ORDER BY next_attempt_at",
                 (float(now),)).fetchall()
         sent = retried = dead = 0
-        for request_id, ok, status, attempts, send_attempts in rows:
+        for (request_id, ok, status, attempts, send_attempts,
+             metadata_json) in rows:
             payload = {"request_id": request_id, "ok": bool(ok),
                        "status": status, "attempts": int(attempts),
                        "now": float(now)}
+            if metadata_json:
+                try:
+                    payload["metadata"] = json.loads(metadata_json)
+                except ValueError:
+                    payload["metadata"] = {}
             try:
                 transport.send_ack(payload)
             except Exception as exc:
@@ -137,14 +178,25 @@ class PendingWorker:
     """adapter pending、egress pending、ack outboxを時刻駆動で回す。"""
 
     def __init__(self, adapter, egress, ack_outbox: AckOutbox,
-                 ack_transport: AckTransport) -> None:
+                 ack_transport: AckTransport,
+                 on_pending_result=None) -> None:
         self._adapter = adapter
         self._egress = egress
         self._ack_outbox = ack_outbox
         self._ack_transport = ack_transport
+        # pending再試行で確定した最終判断の通知先（Edge台帳・ログ）。
+        # core_unavailable の再退避も含めて渡し、記録可否は
+        # 受け側が決める（判断台帳へは最終判断だけを書く）。
+        self._on_pending_result = on_pending_result
 
     def run_once(self, now: float) -> dict:
         pending_results = self._adapter.retry_pending(now)
+        if self._on_pending_result is not None:
+            for result in pending_results:
+                try:
+                    self._on_pending_result(result, now)
+                except Exception:
+                    pass  # 記録失敗で再送手順を止めない
         egress_results = self._egress.retry_pending(now)
         # egress再送で配送成立した分はadapterの活動計上へ照合する
         # （配送直後落下・再送成立のどちらも1回だけ数える）。

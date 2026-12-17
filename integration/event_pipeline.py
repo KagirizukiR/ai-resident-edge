@@ -99,6 +99,11 @@ class EventPipeline:
         try:
             self._queue.put_nowait((event, detected_at, prepared, kind))
         except queue.Full:
+            # 検知済み候補のdefer判断として確定させる。影武者判断
+            # 報告（adapter経由）と on_result の両方へ1回だけ出す。
+            result = self._adapter.report_queue_full(
+                prepared, detected_at, now)
+            self._emit_result(event, detected_at, result)
             return "queue_full"
         return "queued"
 

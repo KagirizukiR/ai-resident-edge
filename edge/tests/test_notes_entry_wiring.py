@@ -177,7 +177,8 @@ class TestNotesEntryDelivery(unittest.TestCase):
                 query(tmp, "SELECT COUNT(*) FROM edge_post_times"),
                 [(2,)])
             # ackは通常経路と同じack outboxへ預けられている。
-            self.assertEqual(service.ack_outbox.pending_count(), 2)
+            # 配送ack2件＋影武者判断報告2件（第266波）。
+            self.assertEqual(service.ack_outbox.pending_count(), 4)
             service.stop()
 
             # 再起動: 種別上限（ノート1日1回・要約週2回最小間隔）

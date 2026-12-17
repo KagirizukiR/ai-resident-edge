@@ -361,7 +361,8 @@ class VerificationRunner:
                 token=self._env.get(cfg.tenant_token_env, ""),
                 self_author_id=self._bot_id or "self",
                 ack_sink=ack_outbox.enqueue,
-                activity_store=ActivityStateStore(cfg.db_path))
+                activity_store=ActivityStateStore(cfg.db_path),
+                decision_report_sink=ack_outbox.enqueue_shadow_decision)
             self._integration = adapter
             self._ack_outbox = ack_outbox
             self._pipeline = EventPipeline(
@@ -371,7 +372,8 @@ class VerificationRunner:
                 adapter=adapter, egress=self._egress,
                 ack_outbox=ack_outbox,
                 ack_transport=core if hasattr(core, "send_ack")
-                else MockAckTransport())
+                else MockAckTransport(),
+                on_pending_result=self._on_pending_result)
             transcriber = self._build_transcriber()
             self.transcriber = transcriber
             if cfg.consent_role_id and cfg.voice_channel_id:
@@ -466,22 +468,34 @@ class VerificationRunner:
             blocked = channel_id in self._blocked_channels
         if blocked:
             # 権限不足チャンネルへは投入しない。投稿は増えず、
-            # 判断だけが台帳へ残る（実証3の機械判定）。
-            self._record("decision", now, decision="rejected",
+            # 判断だけが台帳へ残る（実証3の機械判定）。影武者判断
+            # 報告も同じ内容でack outboxへ預け、Edge/Core台帳の
+            # 判断件数を一致させる。
+            event_at = float(event.get("created_at") or 0.0) or now
+            kind = str(event.get("kind") or (
+                "mention" if event.get("mentions_self") else
+                "reply" if event.get("reply_to_self") else "message"))
+            event_id = str(event.get("event_id") or "")
+            self._record("decision", event_at, decision="rejected",
                          reason="permission_missing",
-                         event_id=str(event.get("event_id") or ""),
+                         event_id=event_id,
                          channel_id=channel_id,
-                         event_at=float(event.get("created_at") or 0.0),
+                         event_at=event_at,
                          detected_at=now)
+            if event_id:
+                try:
+                    self._ack_outbox.enqueue_shadow_decision(
+                        event_id, {
+                            "kind": kind, "status": "rejected",
+                            "reason_code": "permission_missing",
+                            "event_at": event_at, "detected_at": now,
+                            "guard_passed": False}, now)
+                except Exception:
+                    pass  # 報告失敗で閉じ方を変えない
             return
-        status = self._pipeline.submit(event, now)
-        if status == "queue_full":
-            self._record("decision", now, decision="defer",
-                         reason="queue_full",
-                         event_id=str(event.get("event_id") or ""),
-                         channel_id=channel_id,
-                         event_at=float(event.get("created_at") or 0.0),
-                         detected_at=now)
+        # queue_full のdefer判断は pipeline が on_result へ出し、
+        # _on_result が台帳へ1回だけ記録する（ここでは記録しない）。
+        self._pipeline.submit(event, now)
 
     def _on_detected(self, event: dict, detected_at: float) -> None:
         with self._lock:
@@ -494,14 +508,42 @@ class VerificationRunner:
             results[result.status] = results.get(result.status, 0) + 1
             if result.status == "delivered":
                 self._counts["posted"] += 1
+        if result.status in ("ignored", "core_unavailable"):
+            # ignoredは候補なし、core_unavailableはpending再試行で
+            # 最終判断が後から確定する。どちらも判断台帳へは
+            # 書かない（Core影武者台帳への報告と同じ契約）。
+            return
+        event_at = float(event.get("created_at") or 0.0)
+        # 台帳の at は判断の帰属日（event_at）とする。Core台帳の
+        # event_at 日集計とEdge台帳の at 日集計を一致させるためで、
+        # 結果確定時刻は detected_at 以降の情報として別に残る。
         self._record(
-            "decision", float(self.now_fn()), decision=result.status,
+            "decision", event_at or float(self.now_fn()),
+            decision=result.status,
             reason=result.reason, core_action=result.core_action,
             event_id=str(event.get("event_id") or ""),
             channel_id=str(event.get("channel_id") or ""),
             author_id=str(event.get("author_id") or ""),
-            event_at=float(event.get("created_at") or 0.0),
+            event_at=event_at,
             detected_at=float(detected_at),
+            ack_status=result.ack.status if result.ack else None)
+
+    def _on_pending_result(self, result: Result, now: float) -> None:
+        """pending再試行で確定した最終判断をEdge台帳へ残す。"""
+        with self._lock:
+            results = self._counts["results"]
+            results[result.status] = results.get(result.status, 0) + 1
+            if result.status == "delivered":
+                self._counts["posted"] += 1
+        if result.status in ("ignored", "core_unavailable"):
+            return
+        self._record(
+            "decision", result.event_at or float(now),
+            decision=result.status, reason=result.reason,
+            core_action=result.core_action,
+            event_id=result.event_id, channel_id="", author_id="",
+            event_at=result.event_at,
+            detected_at=result.detected_at or float(now),
             ack_status=result.ack.status if result.ack else None)
 
     def submit_event(self, event: dict, now: float | None = None) -> None:
