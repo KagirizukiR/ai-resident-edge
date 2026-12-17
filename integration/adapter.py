@@ -180,12 +180,12 @@ class IntegrationAdapter:
 
         consent_ok = self._consent_ok(candidate)
         if not consent_ok:
-            self._extractor.mark_processed(candidate.event_id)
+            self._extractor.mark_processed(candidate.event_id, at=now)
             return Result("rejected", "consent_missing")
 
         verdict = self._guard.precheck(candidate, now)
         if not verdict.allowed:
-            self._extractor.mark_processed(candidate.event_id)
+            self._extractor.mark_processed(candidate.event_id, at=now)
             return Result("rejected", verdict.reason)
 
         # イベントをSQL記憶へ記録してから、鮮度階層予算内で文脈を引く。
@@ -251,7 +251,7 @@ class IntegrationAdapter:
         edge_instruction = self._translate(prepared, core_instruction)
         # Core署名をEdge側で直接検証する。付け直しはしない。
         if not verify_signature(edge_instruction, self._verify_public_key):
-            self._extractor.mark_processed(candidate.event_id)
+            self._extractor.mark_processed(candidate.event_id, at=now)
             return Result("rejected", "core_bad_signature",
                           edge_instruction=edge_instruction,
                           core_action=core_instruction.action.value)
@@ -261,7 +261,7 @@ class IntegrationAdapter:
         verdict = self._guard.verify(edge_instruction, now,
                                      consent_ok=consent_ok)
         if not verdict.allowed:
-            self._extractor.mark_processed(candidate.event_id)
+            self._extractor.mark_processed(candidate.event_id, at=now)
             return Result("rejected", verdict.reason,
                           edge_instruction=edge_instruction,
                           core_action=core_instruction.action.value)
@@ -273,7 +273,7 @@ class IntegrationAdapter:
             # ack outboxへ預ける。Coreへの実返却はワーカーが行う。
             self._ack_sink(candidate.event_id, ack.ok, ack.status,
                            ack.attempts, now)
-        self._extractor.mark_processed(candidate.event_id)
+        self._extractor.mark_processed(candidate.event_id, at=now)
 
         if ack.ok and ack.status == "delivered" \
                 and edge_instruction.action != "silence":
@@ -333,7 +333,7 @@ class IntegrationAdapter:
             # 上限到達・認証・緊急停止など。投稿せず沈黙として閉じる。
             # 固定事実の予算超過だけは運用通知へ配線する。
             self._alert_pinned_budget(exc, now)
-            self._extractor.mark_processed(prepared.candidate.event_id)
+            self._extractor.mark_processed(prepared.candidate.event_id, at=now)
             return Result("rejected", type(exc).__name__)
         return self.deliver(prepared, core_instruction, now)
 
@@ -360,7 +360,7 @@ class IntegrationAdapter:
             return
         if len(self._pending) >= self._max_pending:
             # 上限超過分は放棄する（無制限に溜めて暴走しない）。
-            self._extractor.mark_processed(event_id)
+            self._extractor.mark_processed(event_id, at=now)
             return
         next_at = now + self._pending_backoff_base * (2 ** attempts)
         self._pending.append(_PendingEntry(prepared, attempts, next_at))
@@ -386,7 +386,7 @@ class IntegrationAdapter:
                 attempts = entry.attempts + 1
                 if attempts >= self._pending_max_attempts:
                     event_id = entry.prepared.candidate.event_id
-                    self._extractor.mark_processed(event_id)
+                    self._extractor.mark_processed(event_id, at=now)
                     self._pending_dead.append({
                         "event_id": event_id, "attempts": attempts,
                         "reason": "core_unavailable", "at": now})
@@ -399,7 +399,7 @@ class IntegrationAdapter:
             except GatewayError as exc:
                 self._alert_pinned_budget(exc, now)
                 self._extractor.mark_processed(
-                    entry.prepared.candidate.event_id)
+                    entry.prepared.candidate.event_id, at=now)
                 results.append(Result("rejected", type(exc).__name__))
                 continue
             results.append(self.deliver(entry.prepared, instruction, now))

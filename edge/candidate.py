@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import threading
+import time
 
 from shared.storage import connect, migrate
 
@@ -77,14 +78,15 @@ class CandidateExtractor:
             reply_to=event.get("reply_to"),
         )]
 
-    def mark_processed(self, event_id: str, at: float = 0.0) -> None:
+    def mark_processed(self, event_id: str,
+                       at: float | None = None) -> None:
         with self._lock:
             self._processed.add(str(event_id))
             if self._conn is not None:
                 self._conn.execute(
                     "INSERT OR IGNORE INTO processed_events"
                     "(event_id, processed_at) VALUES (?, ?)",
-                    (str(event_id), float(at)))
+                    (str(event_id), float(time.time() if at is None else at)))
                 self._conn.commit()
 
     def close(self) -> None:

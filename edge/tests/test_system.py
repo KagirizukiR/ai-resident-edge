@@ -1,4 +1,5 @@
 import hashlib
+import sqlite3
 import pathlib
 import tempfile
 import unittest
@@ -74,6 +75,19 @@ class TestEdgePersistence(unittest.TestCase):
             self.assertEqual(
                 [i.idempotency_key for i in egress2.dead_letters()], ["k2"])
             egress2.close()
+
+    def test_mark_processed_records_real_timestamp(self):
+        # at省略時はepoch 0でなく実時刻、指定時はその時刻を記録する。
+        with tempfile.TemporaryDirectory() as tmp:
+            db = str(pathlib.Path(tmp) / "edge.db")
+            extractor = CandidateExtractor({"c1"}, db_path=db)
+            extractor.mark_processed("e-default")
+            extractor.mark_processed("e-fixed", NOW)
+            extractor.close()
+            rows = dict(sqlite3.connect(db).execute(
+                "SELECT event_id, processed_at FROM processed_events"))
+            self.assertGreater(rows["e-default"], NOW)
+            self.assertEqual(rows["e-fixed"], NOW)
 
     def test_pending_outbox_survives_and_retries(self):
         with tempfile.TemporaryDirectory() as tmp:
