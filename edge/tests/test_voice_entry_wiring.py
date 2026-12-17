@@ -116,6 +116,21 @@ class TestVoiceEntryBranches(unittest.TestCase):
             make_config(tmp), environ=ENV, log=logs.append,
             transcriber=LocalTranscriber(FakeVad(), asr),
             member_info=member_info_factory(members))
+        # 事前予約のCore経路はスタブで通す（実Core往復は
+        # test_transcription_reservation_wiring とcore側で固定）。
+        service.core_client.reserve_transcription = lambda **kw: {
+            "accepted": True, "status": "reserved",
+            "reserved_transcribe_minutes": kw["estimated_minutes"],
+            "remaining_transcribe_minutes": 60.0}
+        service.core_client.settle_transcription = lambda **kw: {
+            "accepted": True, "status": "settled",
+            "transcribe_minutes": kw["minutes"],
+            "reserved_transcribe_minutes": 0.0,
+            "remaining_transcribe_minutes": 60.0}
+        service.core_client.release_transcription = lambda **kw: {
+            "accepted": True, "status": "released",
+            "reserved_transcribe_minutes": 0.0,
+            "remaining_transcribe_minutes": 60.0}
         return service, asr
 
     def test_start_logs_voice_disabled_when_token_unset(self):

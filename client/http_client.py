@@ -240,11 +240,43 @@ class HttpCoreClient:
 
     def report_transcription(self, *, request_id: str,
                              minutes: float) -> dict:
-        """ローカル文字起こし1区間分の分数をCoreへ冪等に報告する。"""
+        """旧経路: 完了後計上。現行入口は事前予約3経路を使う。"""
         return self._post("/v1/transcription-usage",
                           self._tenant_id, self._token, {
                               "request_id": str(request_id),
                               "minutes": float(minutes),
+                          })
+
+    def reserve_transcription(self, *, request_id: str,
+                              estimated_minutes: float) -> dict:
+        """文字起こし開始前に推定分数で上限を予約する（冪等）。
+
+        上限超過は QuotaExceededError（HTTP 429）で開始前に拒否され
+        る。同じ request_id の再予約は二重予約にならず現在状態が
+        返る。分数だけを送り、音声・本文は送らない。
+        """
+        return self._post("/v1/transcription-reserve",
+                          self._tenant_id, self._token, {
+                              "request_id": str(request_id),
+                              "estimated_minutes": float(estimated_minutes),
+                          })
+
+    def settle_transcription(self, *, request_id: str,
+                             minutes: float) -> dict:
+        """完了時に実分数で精算する（差分返却・追加計上、冪等）。"""
+        return self._post("/v1/transcription-settle",
+                          self._tenant_id, self._token, {
+                              "request_id": str(request_id),
+                              "minutes": float(minutes),
+                          })
+
+    def release_transcription(self, *, request_id: str,
+                              reason: str = "") -> dict:
+        """失敗・撤回時に予約を解放する（計上なし、冪等）。"""
+        return self._post("/v1/transcription-release",
+                          self._tenant_id, self._token, {
+                              "request_id": str(request_id),
+                              "reason": str(reason)[:64],
                           })
 
     def health(self) -> bool:

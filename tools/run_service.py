@@ -57,8 +57,14 @@ LocalTranscriber（Silero VAD＋faster-whisper、ローカル実行・
 顧客向け状態表示（``edge.status``）は loopback 限定のローカル
 HTTP/JSON（GET /status.json）で、稼働状態・使用量（生成回数／
 文字起こし分、Coreの /v1/usage から取得）・上限残・kill switch
-状態を本文・秘密値・内部原価なしで返す。文字起こし完了時は分数
-だけを Core へ冪等に報告し、使用量表示へ反映する。
+状態を本文・秘密値・内部原価なしで返す。文字起こしは開始前に
+音声長（発話分数の上限）を推定分数として Core へ予約し、上限
+超過は開始前に拒否して音声を破棄する（Core到達不可時も上限を
+確認できないため隔離・破棄する fail-closed。音声を保持して
+延期はしない）。完了時は実発話分数で精算し（差分返却・追加
+計上）、失敗・同意撤回時は予約を解放して結果を破棄する。
+予約・精算・解放は request_id 冪等であり、状態表示の
+used/reserved/remaining へそのまま反映される。
 
 Edgeが持つ秘密は顧客トークンとBotトークンだけであり、署名秘密鍵は
 持たない。秘密は設定へ直書きさせず env:NAME 参照だけを許可し
@@ -110,6 +116,7 @@ from integration.resident_worker import ResidentWorker
 from integration.worker import AckOutbox, PendingWorker
 from shared.config import ConfigError, load_config, require
 from shared.signing import key_fingerprint, normalize_public_keys
+from shared.wire import QuotaExceededError
 
 LogFn = Callable[[dict], None]
 
@@ -658,7 +665,16 @@ class EdgeService:
         # 接続と受信sink取り付けだけを行わない。
         self._voice_counts = {"transcribed": 0, "quarantined": 0,
                               "submitted": 0, "metering_reported": 0,
-                              "metering_failed": 0}
+                              "metering_failed": 0,
+                              "metering_reserved": 0,
+                              "metering_settled": 0,
+                              "metering_released": 0,
+                              "metering_rejected": 0}
+        # 予約済みで文字起こし中の区間 (request_id -> speaker_id)。
+        # 同意撤回時にこの話者の予約を即解放するための台帳であり、
+        # 音声・本文は持たない。
+        self._transcription_inflight: dict[str, str] = {}
+        self._transcription_inflight_lock = threading.Lock()
         self.transcriber = self._build_transcriber()
         self.voice_pipeline: VoicePipeline | None = None
         self.voice_buffer: ConsentVoiceBuffer | None = None
@@ -695,9 +711,7 @@ class EdgeService:
             consent=self.consent,
             member_info=self._member_info_for_event,
             role_egress=role_egress,
-            drop_voice=(self.voice_buffer.drop_user
-                        if self.voice_buffer is not None
-                        else lambda user_id: False),
+            drop_voice=self._drop_voice_and_release,
             log=self._log, db_path=self.db_path,
             self_author_id=str(edge.get("self_author_id", "") or ""),
             grant_custom_id=self.consent_settings["grant_custom_id"],
@@ -819,11 +833,69 @@ class EdgeService:
         """撤回をSQLへ記録し、溜まっている音声も即座に消す。"""
         at = time.time() if now is None else float(now)
         self.consent.revoke(str(user_id), VOICE_CONSENT_SCOPE, at)
-        dropped = self.voice_buffer.drop_user(str(user_id)) \
-            if self.voice_buffer is not None else False
+        dropped = self._drop_voice_and_release(str(user_id))
         self._log({"event": "edge.voice.consent_revoke",
                    "user_id": str(user_id), "scope": VOICE_CONSENT_SCOPE,
                    "buffer_dropped": bool(dropped), "at": at})
+
+
+    def _invalidate_usage_cache(self) -> None:
+        with self._usage_cache_lock:
+            self._usage_cache = None
+
+    def _drop_voice_and_release(self, user_id: str) -> bool:
+        """同意撤回時: 溜まった音声を消し、進行中予約も解放する。
+
+        解放が先に確定すれば、文字起こし完了側の精算は解放済みと
+        して返り、結果は破棄される（撤回と完了の競合は先勝ち）。
+        戻り値はバッファ消去の有無（同意導線の buffer_dropped）。
+        """
+        dropped = self.voice_buffer.drop_user(str(user_id)) \
+            if self.voice_buffer is not None else False
+        with self._transcription_inflight_lock:
+            request_ids = [rid for rid, speaker in
+                           self._transcription_inflight.items()
+                           if speaker == str(user_id)]
+        for request_id in request_ids:
+            self._release_transcription_reservation(
+                request_id, reason="consent_revoked",
+                speaker_id=str(user_id))
+        return bool(dropped)
+
+    def _release_transcription_reservation(self, request_id: str, *,
+                                           reason: str,
+                                           speaker_id: str = "") -> bool:
+        """予約解放をCoreへ要求し、結果を件数・ログへ残す。"""
+        now = time.time()
+        try:
+            result = self.core_client.release_transcription(
+                request_id=request_id, reason=reason)
+        except Exception as exc:
+            self._voice_counts["metering_failed"] += 1
+            self._log({"event": "edge.voice.metering",
+                       "segment_id": request_id,
+                       "speaker_id": speaker_id,
+                       "status": "release_failed",
+                       "reason": reason,
+                       "error": type(exc).__name__, "at": now})
+            return False
+        status = str(result.get("status", ""))
+        if status == "released" and not result.get("duplicate"):
+            self._voice_counts["metering_released"] += 1
+        self._invalidate_usage_cache()
+        self._log({"event": "edge.voice.metering",
+                   "segment_id": request_id,
+                   "speaker_id": speaker_id,
+                   "status": "released" if status == "released"
+                   else f"release_{status or 'unknown'}",
+                   "reason": reason,
+                   "duplicate": bool(result.get("duplicate")),
+                   "reserved_minutes": round(float(result.get(
+                       "reserved_transcribe_minutes", 0.0)), 6),
+                   "remaining_minutes": round(float(result.get(
+                       "remaining_transcribe_minutes", 0.0)), 6),
+                   "at": now})
+        return status == "released"
 
     def is_voice_consented(self, user_id: str) -> bool:
         return self.consent.is_consented(str(user_id), VOICE_CONSENT_SCOPE)
@@ -946,6 +1018,14 @@ class EdgeService:
                     self.voice_settings["disabled_reason"],
                 "voice_transcribed": self._voice_counts["transcribed"],
                 "voice_quarantined": self._voice_counts["quarantined"],
+                "voice_metering_reserved":
+                    self._voice_counts["metering_reserved"],
+                "voice_metering_settled":
+                    self._voice_counts["metering_settled"],
+                "voice_metering_released":
+                    self._voice_counts["metering_released"],
+                "voice_metering_rejected":
+                    self._voice_counts["metering_rejected"],
             },
             kill_switch_stopped=self.guard.is_stopped(),
             usage=usage, usage_error=usage_error,
@@ -1014,53 +1094,210 @@ class EdgeService:
                        "speaker_id": segment.speaker_id,
                        "reason": "transcriber_unavailable", "at": now})
             return
-        transcript = self.transcriber.transcribe_request(result.request)
-        self._voice_counts["transcribed"] += 1
-        # 本文はログへ出さない。文字数と発話秒数だけを残す。
-        self._log({"event": "edge.voice.transcribed",
+        # 開始前予約: 推定分数は音声長そのもの（発話分数の上限）。
+        # 変換後PCMは16kHz mono PCM16で32000 bytes/秒。区間メタ
+        # データのdurationと実バイト長の大きい方を取り、推定が
+        # 実発話分を下回らないようにする。
+        estimated_minutes = max(
+            float(segment.duration_seconds),
+            len(converted) / 32000.0) / 60.0
+        try:
+            reservation = self.core_client.reserve_transcription(
+                request_id=segment.segment_id,
+                estimated_minutes=estimated_minutes)
+        except QuotaExceededError:
+            # 上限超過は開始前に拒否する。文字起こしは実行しない。
+            result.request.discard()
+            self._voice_counts["quarantined"] += 1
+            self._voice_counts["metering_rejected"] += 1
+            self._invalidate_usage_cache()
+            self._log({"event": "edge.voice.quarantined",
+                       "segment_id": segment.segment_id,
+                       "speaker_id": segment.speaker_id,
+                       "reason": "transcription_quota_exceeded",
+                       "at": now})
+            self._log({"event": "edge.voice.metering",
+                       "segment_id": segment.segment_id,
+                       "speaker_id": segment.speaker_id,
+                       "status": "rejected_quota",
+                       "estimated_minutes": round(estimated_minutes, 6),
+                       "at": now})
+            return
+        except Exception as exc:
+            # Core到達不可・認証失敗等は上限を確認できないため
+            # fail-closedで隔離・破棄する。音声を保持して延期は
+            # しない（同意・保存の契約に反するため）。
+            result.request.discard()
+            self._voice_counts["quarantined"] += 1
+            self._voice_counts["metering_failed"] += 1
+            self._log({"event": "edge.voice.quarantined",
+                       "segment_id": segment.segment_id,
+                       "speaker_id": segment.speaker_id,
+                       "reason":
+                           "transcription_reservation_unavailable",
+                       "at": now})
+            self._log({"event": "edge.voice.metering",
+                       "segment_id": segment.segment_id,
+                       "speaker_id": segment.speaker_id,
+                       "status": "reserve_failed",
+                       "error": type(exc).__name__,
+                       "estimated_minutes": round(estimated_minutes, 6),
+                       "at": now})
+            return
+        if not reservation.get("accepted") or \
+                reservation.get("status") != "reserved":
+            # 精算済み／解放済みの再配送。二重文字起こし・二重計上
+            # をせず破棄する。
+            result.request.discard()
+            self._voice_counts["quarantined"] += 1
+            self._log({"event": "edge.voice.quarantined",
+                       "segment_id": segment.segment_id,
+                       "speaker_id": segment.speaker_id,
+                       "reason": "transcription_already_"
+                       + str(reservation.get("status", "unknown")),
+                       "at": now})
+            self._log({"event": "edge.voice.metering",
+                       "segment_id": segment.segment_id,
+                       "speaker_id": segment.speaker_id,
+                       "status": "duplicate",
+                       "reservation_status": str(
+                           reservation.get("status", "")),
+                       "estimated_minutes": round(estimated_minutes, 6),
+                       "at": now})
+            return
+        self._voice_counts["metering_reserved"] += 1
+        self._invalidate_usage_cache()
+        self._log({"event": "edge.voice.metering",
                    "segment_id": segment.segment_id,
                    "speaker_id": segment.speaker_id,
-                   "text_chars": len(transcript.text),
-                   "speech_seconds": transcript.speech_seconds,
+                   "status": "reserved",
+                   "estimated_minutes": round(estimated_minutes, 6),
+                   "reserved_minutes": round(float(reservation.get(
+                       "reserved_transcribe_minutes", 0.0)), 6),
+                   "remaining_minutes": round(float(reservation.get(
+                       "remaining_transcribe_minutes", 0.0)), 6),
                    "at": now})
-        # 文字起こし分を使用量へ計上する（分数のみ・冪等）。
-        # 失敗は可視化するが、文字起こし結果の投入は止めない。
-        if transcript.speech_seconds > 0:
+        with self._transcription_inflight_lock:
+            self._transcription_inflight[segment.segment_id] = \
+                segment.speaker_id
+        try:
             try:
-                self.core_client.report_transcription(
+                transcript = self.transcriber.transcribe_request(
+                    result.request)
+            except Exception as exc:
+                # 失敗時は予約を解放し、計上しない。
+                self._release_transcription_reservation(
+                    segment.segment_id, reason="transcription_failed",
+                    speaker_id=segment.speaker_id)
+                self._voice_counts["quarantined"] += 1
+                self._log({"event": "edge.voice.quarantined",
+                           "segment_id": segment.segment_id,
+                           "speaker_id": segment.speaker_id,
+                           "reason": "transcription_failed",
+                           "error": type(exc).__name__, "at": now})
+                return
+            # 処理中に撤回されていたら、精算も投入もせず破棄する。
+            # 撤回側が先に予約解放していれば精算でも捕まるが、
+            # 同意記録・同意ロールをここでも再照会する。
+            roles, _adult = self._member_info(segment.speaker_id)
+            consent_role = self.voice_settings["consent_role_id"]
+            if not self.is_voice_consented(segment.speaker_id) or \
+                    (consent_role and consent_role not in roles):
+                self._release_transcription_reservation(
+                    segment.segment_id, reason="consent_revoked",
+                    speaker_id=segment.speaker_id)
+                self._voice_counts["quarantined"] += 1
+                self._log({"event": "edge.voice.quarantined",
+                           "segment_id": segment.segment_id,
+                           "speaker_id": segment.speaker_id,
+                           "reason":
+                               "consent_revoked_during_transcription",
+                           "at": now})
+                return
+            # 完了時に実発話分数で精算する（差分返却・追加計上）。
+            try:
+                settled = self.core_client.settle_transcription(
                     request_id=transcript.request_id,
                     minutes=transcript.speech_minutes)
-                self._voice_counts["metering_reported"] += 1
-                self._log({"event": "edge.voice.metering",
-                           "segment_id": segment.segment_id,
-                           "status": "reported",
-                           "speech_minutes": round(
-                               transcript.speech_minutes, 6),
-                           "at": now})
             except Exception as exc:
+                # 精算できない結果は投入しない。予約を解放して
+                # 上限残を圧迫し続けないようにする。
+                self._release_transcription_reservation(
+                    segment.segment_id, reason="settle_failed",
+                    speaker_id=segment.speaker_id)
+                self._voice_counts["quarantined"] += 1
                 self._voice_counts["metering_failed"] += 1
+                self._log({"event": "edge.voice.quarantined",
+                           "segment_id": segment.segment_id,
+                           "speaker_id": segment.speaker_id,
+                           "reason": "transcription_settle_failed",
+                           "error": type(exc).__name__, "at": now})
+                return
+            if not settled.get("accepted") or \
+                    settled.get("status") != "settled":
+                # 撤回・期限切れで解放が先に確定した。計上されて
+                # いないため結果は破棄する。
+                self._voice_counts["quarantined"] += 1
+                self._log({"event": "edge.voice.quarantined",
+                           "segment_id": segment.segment_id,
+                           "speaker_id": segment.speaker_id,
+                           "reason":
+                               "transcription_reservation_released",
+                           "at": now})
                 self._log({"event": "edge.voice.metering",
                            "segment_id": segment.segment_id,
-                           "status": "failed",
-                           "error": type(exc).__name__,
+                           "speaker_id": segment.speaker_id,
+                           "status": "settle_" + str(
+                               settled.get("status", "unknown")),
                            "speech_minutes": round(
                                transcript.speech_minutes, 6),
                            "at": now})
-        if not transcript.text.strip():
-            return
-        event = {
-            "event_id": transcript.request_id,
-            "channel_id": self.voice_settings["response_channel_id"],
-            "author_id": transcript.speaker_id,
-            "text": transcript.text,
-            "created_at": segment.started_at,
-            "kind": "voice_transcript",
-        }
-        outcome = self.pipeline.submit(event, now=now)
-        self._voice_counts["submitted"] += 1
-        self._log({"event": "edge.voice.submitted",
-                   "segment_id": segment.segment_id,
-                   "outcome": outcome, "at": now})
+                return
+            self._voice_counts["transcribed"] += 1
+            self._voice_counts["metering_settled"] += 1
+            self._voice_counts["metering_reported"] += 1
+            self._invalidate_usage_cache()
+            # 本文はログへ出さない。文字数と発話秒数だけを残す。
+            self._log({"event": "edge.voice.transcribed",
+                       "segment_id": segment.segment_id,
+                       "speaker_id": segment.speaker_id,
+                       "text_chars": len(transcript.text),
+                       "speech_seconds": transcript.speech_seconds,
+                       "at": now})
+            self._log({"event": "edge.voice.metering",
+                       "segment_id": segment.segment_id,
+                       "speaker_id": segment.speaker_id,
+                       "status": "settled",
+                       "estimated_minutes": round(estimated_minutes, 6),
+                       "speech_minutes": round(
+                           transcript.speech_minutes, 6),
+                       "used_minutes": round(float(settled.get(
+                           "transcribe_minutes", 0.0)), 6),
+                       "reserved_minutes": round(float(settled.get(
+                           "reserved_transcribe_minutes", 0.0)), 6),
+                       "remaining_minutes": round(float(settled.get(
+                           "remaining_transcribe_minutes", 0.0)), 6),
+                       "at": now})
+            if not transcript.text.strip():
+                return
+            event = {
+                "event_id": transcript.request_id,
+                "channel_id": self.voice_settings[
+                    "response_channel_id"],
+                "author_id": transcript.speaker_id,
+                "text": transcript.text,
+                "created_at": segment.started_at,
+                "kind": "voice_transcript",
+            }
+            outcome = self.pipeline.submit(event, now=now)
+            self._voice_counts["submitted"] += 1
+            self._log({"event": "edge.voice.submitted",
+                       "segment_id": segment.segment_id,
+                       "outcome": outcome, "at": now})
+        finally:
+            with self._transcription_inflight_lock:
+                self._transcription_inflight.pop(
+                    segment.segment_id, None)
 
     def _on_result(self, event: dict, detected_at: float, result) -> None:
         self._log({

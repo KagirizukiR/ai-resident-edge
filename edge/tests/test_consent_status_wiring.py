@@ -266,8 +266,25 @@ class TestEntryWiring(unittest.TestCase):
             }
             service, asr = self._build(tmp, logs, members)
             metering = []
-            service.core_client.report_transcription = \
-                lambda **kw: metering.append(kw) or {"accepted": True}
+
+            def _reserve(**kw):
+                metering.append(("reserve", kw))
+                return {"accepted": True, "status": "reserved",
+                        "reserved_transcribe_minutes":
+                            kw["estimated_minutes"],
+                        "remaining_transcribe_minutes": 60.0}
+
+            def _settle(**kw):
+                metering.append(("settle", kw))
+                return {"accepted": True, "status": "settled",
+                        "transcribe_minutes": kw["minutes"],
+                        "reserved_transcribe_minutes": 0.0,
+                        "remaining_transcribe_minutes": 60.0}
+
+            service.core_client.reserve_transcription = _reserve
+            service.core_client.settle_transcription = _settle
+            service.core_client.release_transcription = \
+                lambda **kw: {"accepted": True, "status": "released"}
             service.start()
             try:
                 events = [e["event"] for e in logs]
@@ -328,12 +345,18 @@ class TestEntryWiring(unittest.TestCase):
                 self.assertEqual(again["status"], "duplicate_event")
                 self.assertEqual(service.consent.count_user("user-1"), 1)
 
-                # 同意後の発話: 文字起こし＋分数計上報告。
+                # 同意後の発話: 開始前予約→文字起こし→実分数精算。
                 service.submit_voice_pcm("user-1", PCM, now=BASE + 10)
                 self.assertEqual(service.flush_voice(BASE + 15), 1)
                 self.assertEqual(asr.calls, 1)
-                self.assertEqual(len(metering), 1)
-                self.assertGreater(metering[0]["minutes"], 0)
+                self.assertEqual([kind for kind, _kw in metering],
+                                 ["reserve", "settle"])
+                self.assertGreater(
+                    metering[0][1]["estimated_minutes"], 0)
+                self.assertGreater(metering[1][1]["minutes"], 0)
+                self.assertEqual(
+                    metering[0][1]["request_id"],
+                    metering[1][1]["request_id"])
 
                 # 状態表示: 使用量スタブあり。本文・秘密・内部原価なし。
                 service.core_client.health = lambda: True

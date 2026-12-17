@@ -110,6 +110,16 @@ def build_customer_status_payload(*, tenant_id: str, at: float,
                 operating.get("voice_transcribed", 0)),
             "voice_quarantined": int(
                 operating.get("voice_quarantined", 0)),
+            # 文字起こし事前予約の件数（予約・精算・解放・上限拒否）。
+            # 使用量のused/reserved/remainingはusage側が正本である。
+            "voice_metering_reserved": int(
+                operating.get("voice_metering_reserved", 0)),
+            "voice_metering_settled": int(
+                operating.get("voice_metering_settled", 0)),
+            "voice_metering_released": int(
+                operating.get("voice_metering_released", 0)),
+            "voice_metering_rejected": int(
+                operating.get("voice_metering_rejected", 0)),
         },
         "kill_switch": {"stopped": bool(kill_switch_stopped)},
         "usage": usage_payload,
