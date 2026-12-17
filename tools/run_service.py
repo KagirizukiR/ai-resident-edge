@@ -826,6 +826,8 @@ class EdgeService:
         self.rest_polling_enabled = bool(
             self.rest_polling_settings["enabled"])
         self.rest_poller: RestPollingIngestor | None = None
+        # polling異常escalationの初回状態同期済みkind（第285波）。
+        self._rest_polling_escalation_primed: set[str] = set()
         self._injected_rest_transport = rest_transport
         self._gateway_ingest_suppressed = 0
         self.periodic_generator: PeriodicGenerator | None = None
@@ -1930,19 +1932,54 @@ class EdgeService:
         self._route_event(event)
 
     def _rest_polling_tick(self, now: float) -> dict:
-        """polling1周期。権限不足はescalation報告へ接続する。
+        """polling1周期。異常の状態遷移をescalation報告へ接続する。
 
+        対象（第285波）: 429即停止（rest_polling_rate_limited、
+        retry_after経過後の周期で解消）、401/@me403停止
+        （rest_polling_auth_failed、再開はトークン差し替え後の
+        再起動だけ）、検知遅れ上限超過（rest_polling_degraded、
+        上限超の無い取得周期で解消）、権限不足（既存
+        permission_missing再利用で二重追跡しない）。
         報告はkind・理由コード・時刻だけであり、チャンネルID・
-        本文はCoreへ渡さない（既存escalation契約のまま）。
+        本文・件数はCoreへ渡さない（既存escalation契約のまま）。
+        記録可否はCore側単一設定 core.shadow_probe.enabled
+        （既定false）が決める。
+
+        初回観測は遷移でなく現在状態を1回報告する（report_state）。
+        認証失敗は再起動でしか解消せず、reporterのメモリ状態も
+        再起動で消えるため、遷移だけではCore側の未解消が残る。
+        未追跡の解消報告はCoreがduplicateとして捨てる。
+        権限不足・検知遅れは実際に取得できた周期（status=ok）
+        だけを観測し、429/認証停止中の未観測を解消として
+        誤報告しない。検知遅れは取得を試みたチャンネルがある
+        周期だけを観測する（全チャンネル再確認待ちの周期では
+        遅れを測っていない）。
         """
         if self.rest_poller is None:
             return {"status": "disabled"}
         summary = self.rest_poller.poll_once(now)
-        missing = self.rest_poller.status(now)[
-            "permission_missing_channels"]
-        self.escalation_reporter.observe(
-            "permission_missing", bool(missing),
-            "permission_missing", now)
+        status = self.rest_poller.status(now)
+        reporter = self.escalation_reporter
+
+        def report(kind: str, active: bool, reason: str) -> None:
+            if kind in self._rest_polling_escalation_primed:
+                reporter.observe(kind, active, reason, now)
+            elif reporter.report_state(kind, active, reason, now):
+                self._rest_polling_escalation_primed.add(kind)
+
+        report("rest_polling_rate_limited",
+               bool(status["rate_limited"]), "rate_limited")
+        report("rest_polling_auth_failed",
+               bool(status["auth_failed"]),
+               status.get("auth_failed_reason") or "unauthorized")
+        if summary.get("status") == "ok":
+            report("permission_missing",
+                   bool(status["permission_missing_channels"]),
+                   "permission_missing")
+            if int(summary.get("polled_channels") or 0) > 0:
+                report("rest_polling_degraded",
+                       int(summary.get("over_limit") or 0) > 0,
+                       "detection_delay_over_limit")
         return summary
 
     def rest_polling_status(self, now: float | None = None) -> dict:

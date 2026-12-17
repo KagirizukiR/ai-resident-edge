@@ -13,7 +13,10 @@ on_message）とは取り込み境界で切替可能であり、候補抽出・�
 guard・egress・SQL記憶の所有は既存モジュールのまま変えない。本文は
 Edge SQL正本（edge.memory）の規律に従い、ここでは永続化しない。
 Coreへ渡るのは既存経路の最小文脈だけであり、本モジュールはCoreへ
-直接何も送らない。
+直接何も送らない。429停止・認証失敗・検知遅れ上限超過・権限不足の
+状態遷移は常駐入口がstatus/周期要約から観測し、既存escalation契約
+（ack outbox経由、shared列挙の rest_polling_* kind、権限不足は既存
+permission_missing再利用）でCore台帳へ報告する（第285波）。
 
 所有state（同一edge.dbの専用テーブル、本文・著者名は持たない）:
 - チャンネルごとの最終取得メッセージID（重複排除と再起動継続の正本）
@@ -290,6 +293,7 @@ class RestPollingIngestor:
         self._seen: dict[str, None] = {}
         self._self_author_id = str(config.self_author_id or "")
         self._auth_failed = False
+        self._auth_failed_reason = ""
         self._rate_limited_until = 0.0
         self._global_next_allowed_at = 0.0
         self._poll_cycles = 0
@@ -413,6 +417,7 @@ class RestPollingIngestor:
                     self._config.interval_seconds),
                 "poll_cycles": self._poll_cycles,
                 "auth_failed": self._auth_failed,
+                "auth_failed_reason": self._auth_failed_reason,
                 "rate_limited": self._rate_limited_until > at,
                 "rate_limited_until": self._rate_limited_until,
                 "self_author_id_present": bool(self._self_author_id),
@@ -521,7 +526,11 @@ class RestPollingIngestor:
             return False
         if response.status in (401, 403):
             self._auth_failed = True
+            self._auth_failed_reason = (
+                "unauthorized" if response.status == 401
+                else "forbidden")
             summary["status"] = "auth_failed"
+            summary["auth_failed_reason"] = self._auth_failed_reason
             self._emit_log({
                 "event": "edge.rest_polling.auth_failed",
                 "http_status": response.status,
@@ -565,6 +574,8 @@ class RestPollingIngestor:
             self._poll_cycles += 1
             if self._auth_failed:
                 summary["status"] = "auth_failed"
+                summary["auth_failed_reason"] = \
+                    self._auth_failed_reason
                 return summary
             if self._rate_limited_until > at:
                 summary["status"] = "rate_limited"
@@ -650,9 +661,12 @@ class RestPollingIngestor:
                 return True
             if response.status == 401:
                 self._auth_failed = True
+                self._auth_failed_reason = "unauthorized"
                 self._set_status_locked(
                     state, "auth_failed", "unauthorized", now)
                 summary["status"] = "auth_failed"
+                summary["auth_failed_reason"] = \
+                    self._auth_failed_reason
                 self._emit_log({
                     "event": "edge.rest_polling.auth_failed",
                     "channel_id": state.channel_id,

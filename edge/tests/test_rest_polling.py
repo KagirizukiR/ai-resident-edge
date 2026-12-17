@@ -8,6 +8,7 @@
 """
 import hashlib
 import json
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -597,6 +598,118 @@ class TestRunServiceWiring(unittest.TestCase):
                                    "channels": [C2]})
             with self.assertRaises(Exception):
                 check_service("edge", config, environ=ENV)
+
+
+class TestRestPollingEscalationWiring(RestPollingTestCase):
+    """polling異常のCore報告語彙配線（第285波）。
+
+    429停止・401停止・検知遅れ上限超過・権限不足（既存kind再利用）
+    が状態遷移としてack outboxへ預けられ、復帰でresolvedになる。
+    """
+
+    def _escalation_rows(self, workdir):
+        conn = sqlite3.connect(str(Path(workdir) / "edge.db"))
+        try:
+            rows = conn.execute(
+                "SELECT metadata_json FROM ack_outbox"
+                " WHERE status = 'edge_escalation'"
+                " ORDER BY rowid").fetchall()
+        finally:
+            conn.close()
+        return [(json.loads(r[0])["kind"], json.loads(r[0])["state"],
+                 json.loads(r[0])["reason_code"]) for r in rows]
+
+    def test_transitions_reported_and_resolved(self):
+        workdir = self.tmp.name
+        config = make_service_config(
+            workdir, rest_polling={"enabled": True,
+                                   "channels": [C1],
+                                   "interval_seconds": 30})
+        service = build_edge_service(
+            config, environ=ENV, log=lambda payload: None,
+            rest_transport=LocalRestTransport(self.base_url))
+        try:
+            # 初回観測は現在状態の同期（全てresolved）。Core側に
+            # 未解消が残っていれば解消し、無ければduplicateで捨てる。
+            service._rest_polling_tick(T0)
+            self.assertEqual(self._escalation_rows(workdir), [
+                ("rest_polling_rate_limited", "resolved", "recovered"),
+                ("rest_polling_auth_failed", "resolved", "recovered"),
+                ("permission_missing", "resolved", "recovered"),
+                ("rest_polling_degraded", "resolved", "recovered"),
+            ])
+
+            # 429即停止→継続中は再報告なし→retry_after後復帰。
+            self.state.forced[C1] = [(429, {"retry_after": 120.0},
+                                      {})]
+            summary = service._rest_polling_tick(T0 + 30)
+            self.assertEqual(summary["status"], "rate_limited")
+            service._rest_polling_tick(T0 + 60)
+            rows = self._escalation_rows(workdir)
+            self.assertEqual(rows[-1], (
+                "rest_polling_rate_limited", "active", "rate_limited"))
+            self.assertEqual(len(rows), 5)
+            summary = service._rest_polling_tick(T0 + 151)
+            self.assertEqual(summary["status"], "ok")
+            self.assertEqual(self._escalation_rows(workdir)[-1], (
+                "rest_polling_rate_limited", "resolved", "recovered"))
+
+            # 検知遅れ上限超過→上限超の無い周期で解消。
+            self.state.add(make_message(2, C1, text="stale",
+                                        created_at=T0 + 160))
+            summary = service._rest_polling_tick(T0 + 800)
+            self.assertEqual(summary["over_limit"], 1)
+            self.assertEqual(self._escalation_rows(workdir)[-1], (
+                "rest_polling_degraded", "active",
+                "detection_delay_over_limit"))
+            service._rest_polling_tick(T0 + 830)
+            self.assertEqual(self._escalation_rows(workdir)[-1], (
+                "rest_polling_degraded", "resolved", "recovered"))
+
+            # 権限不足は既存permission_missingで報告し再確認で解消。
+            self.state.forced[C1] = [(403, {"code": 50013}, {})]
+            service._rest_polling_tick(T0 + 860)
+            self.assertEqual(self._escalation_rows(workdir)[-1], (
+                "permission_missing", "active", "permission_missing"))
+            service._rest_polling_tick(T0 + 900)  # 再確認待ち
+            rows = self._escalation_rows(workdir)
+            self.assertEqual(
+                [r for r in rows if r[0] == "permission_missing"
+                 and r[1] == "active"],
+                [("permission_missing", "active",
+                  "permission_missing")])
+            service._rest_polling_tick(T0 + 1161)
+            self.assertEqual(self._escalation_rows(workdir)[-1], (
+                "permission_missing", "resolved", "recovered"))
+
+            # 401停止は認証失敗として報告し、自動再試行しない。
+            self.state.forced[C1] = [(401, {"code": 0}, {})]
+            summary = service._rest_polling_tick(T0 + 1200)
+            self.assertEqual(summary["status"], "auth_failed")
+            self.assertEqual(summary["auth_failed_reason"],
+                             "unauthorized")
+            self.assertEqual(self._escalation_rows(workdir)[-1], (
+                "rest_polling_auth_failed", "active", "unauthorized"))
+            before = self.state.request_count()
+            service._rest_polling_tick(T0 + 1230)
+            self.assertEqual(self.state.request_count(), before)
+            self.assertEqual(
+                service.status()["edge_escalation"]["active"],
+                ["rest_polling_auth_failed"])
+        finally:
+            service.stop()
+
+    def test_disabled_polling_reports_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service = build_edge_service(
+                make_service_config(tmp), environ=ENV,
+                log=lambda payload: None)
+            try:
+                self.assertEqual(service._rest_polling_tick(T0),
+                                 {"status": "disabled"})
+                self.assertEqual(self._escalation_rows(tmp), [])
+            finally:
+                service.stop()
 
 
 if __name__ == "__main__":
