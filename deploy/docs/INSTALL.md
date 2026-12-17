@@ -1,12 +1,14 @@
 # 顧客VM導入手順（Edge側・雛形）
 
-対象は Customer Edge（顧客VM）。現段階は常駐入口・健全性確認・
-heartbeatまでの雛形であり、Discord実接続は未実装。実接続が
-入るまではこの手順で「起動・停止・異常検知・復旧」の訓練を行う。
+対象は Customer Edge（顧客VM）。配布物（tar.gz）の展開から
+常駐起動・heartbeat確認までを扱う。全体像と同梱物は
+`deploy/CUSTOMER_README.md`、ライセンスは `deploy/LICENSE.txt`
+を参照。
 
 ## 前提
 
-- Linux + systemd、Python 3.11以上（標準ライブラリのみ）。
+- Linux + systemd、Python 3.11以上。実行時依存は配布物の
+  `requirements.txt`（版範囲固定）を導入時にインストールする。
 - 専用ユーザー `ai-resident` を作る。rootで常駐させない。
 - 配置先は `/opt/ai-resident`、設定は `/etc/ai-resident`、
   データは `/var/lib/ai-resident`、ログは journald を使う。
@@ -18,14 +20,16 @@ heartbeatまでの雛形であり、Discord実接続は未実装。実接続が
 
 ## 手順
 
-1. 配置する。ai-resident-edge一式とai-resident-shared一式を
-   同じリリースとして統合して置く。
+1. 配置する。配布物tar.gzにはEdge一式とshared必要分が統合
+   済みであり、展開するだけでよい。
 
    ```bash
    sudo useradd --system --home /var/lib/ai-resident ai-resident
    sudo mkdir -p /opt/ai-resident /etc/ai-resident \
      /var/lib/ai-resident /var/log/ai-resident
-   sudo cp -r <edge一式とshared一式を統合したリリース> /opt/ai-resident/
+   sudo tar -xzf ai-resident-edge-<版>.tar.gz -C /opt/ai-resident
+   cd /opt/ai-resident
+   sudo python3 -m pip install -r requirements.txt
    sudo chown -R ai-resident:ai-resident /var/lib/ai-resident /var/log/ai-resident
    ```
 

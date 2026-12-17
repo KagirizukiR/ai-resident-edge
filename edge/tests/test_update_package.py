@@ -134,5 +134,24 @@ class TestUpdatePackage(unittest.TestCase):
                           private_key=PRIVATE_KEY, expires_at=NOW + 60)
 
 
+class TestUpdateApplySplit(unittest.TestCase):
+    """配布側（適用）と生成側（署名）の分離を固定する。"""
+
+    def test_apply_module_has_no_signing(self):
+        import edge.update_apply as apply_module
+        source = Path(apply_module.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("sign_payload", source)
+        self.assertNotIn("private_key", source)
+        self.assertFalse(hasattr(apply_module, "build_package"))
+
+    def test_supervisor_entries_import_apply_not_package(self):
+        root = Path(__file__).resolve().parents[2]
+        for rel in ("tools/update_restart.py",
+                    "tools/update_distribution.py"):
+            source = (root / rel).read_text(encoding="utf-8")
+            self.assertIn("from edge.update_apply import", source, rel)
+            self.assertNotIn("edge.update_package", source, rel)
+
+
 if __name__ == "__main__":
     unittest.main()

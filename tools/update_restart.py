@@ -4,7 +4,7 @@
 署名付き更新パッケージの適用を「停止 → 適用 → 新プロセス起動 →
 heartbeat health確認 → 失敗時ロールバック＋旧版再起動」の一連の
 実プロセス操作として実行することだけを持つ。パッケージ検証・
-ファイル置換・ロールバック判定そのものは edge.update_package /
+ファイル置換・ロールバック判定そのものは edge.update_apply /
 edge.update に委ね、ここでは再実装しない。
 
 流れ（apply_update_and_restart）:
@@ -54,7 +54,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 from edge.update import UpdateManager
-from edge.update_package import apply_package, load_package
+from edge.update_apply import apply_package, load_package
 
 LogFn = object  # Callable[[dict], None]（型注釈の簡略化）
 

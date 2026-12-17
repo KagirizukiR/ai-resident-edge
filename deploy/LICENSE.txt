@@ -1,0 +1,21 @@
+Customer Edge 配布物 ライセンス表記
+
+Copyright (c) 2026 All rights reserved.
+著作権者は、別途締結する契約書に記載の提供者です。
+
+本ソフトウェアはオープンソースライセンスの下では提供されません。
+複製、改変、再配布、二次利用は、著作権者の事前の許可なく
+行ってはなりません。顧客が本ソフトウェアを実行する権利は、
+別途締結する契約の使用ライセンスによります。
+
+第三者依存（requirements.txt。各自のライセンスに従います）:
+- PyNaCl (libsodium) — Apache License 2.0
+- discord.py — MIT License
+- discord-ext-voice-recv — MIT License
+  （2026-12-17時点でalpha版のみ公開のため実測済み版を固定。
+    顧客VM導入時にalpha依存であることを明示します）
+- faster-whisper — MIT License
+- onnxruntime — MIT License
+
+モデル重み（Silero VAD / faster-whisper）は本配布物に含まれず、
+別途配置します。実行時の自動ダウンロードは行いません。

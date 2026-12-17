@@ -1,0 +1,109 @@
+# Customer Edge 配布物 README
+
+この配布物は、顧客VMで動く Customer Edge（Discordイベントの機械
+検知・候補抽出、SQL記憶、同意管理、投稿guard、単一egress配送、
+観測、署名付き更新の適用）一式です。生成側の核・署名秘密鍵・
+他顧客のデータは含まれません。Edgeが持つ秘密は、自tenantの
+顧客トークンと自Discord Botトークンだけです（どちらも配布物には
+含まれず、導入時に環境変数ファイルへ記入します）。
+
+## 同梱物
+
+- `edge/`、`client/`、`integration/`、`shared/` — 実行コード
+  （`shared/` は署名検証・配線契約・SQLite基盤・設定読み込み）
+- `tools/run_service.py` — Edge常駐入口
+- `tools/update_restart.py` — 監督入口（常駐入口を子として所有し、
+  署名付き更新の取得→検証→カナリア適用→再起動を行う）
+- `tools/update_distribution.py`、`tools/run_verification.py`、
+  `tools/discord_session_health.py` — 更新取得・検証・確認の入口
+- `examples/edge-config.example.toml` — 設定雛形
+- `deploy/env/edge.env.example` — 環境変数雛形（実値は書かない）
+- `deploy/systemd/ai-resident-edge.service` — systemd unit雛形
+- `deploy/docs/INSTALL.md` — 導入手順
+- `deploy/docs/UPDATE_ROLLBACK.md` — 更新とロールバック手順
+- `deploy/docs/INCIDENT.md` — 障害時の一次対応手順
+- `deploy/LICENSE.txt` — ライセンス表記
+- `requirements.txt` — 実行時依存（版範囲固定）
+- `VERSION` — 本配布物の版
+- `package-manifest.json` — 同梱ファイル一覧と各ファイルの
+  sha256（改変・欠落の機械確認用）
+
+## 起動手順（要約。詳細は deploy/docs/INSTALL.md）
+
+前提: Linux + systemd、Python 3.11以上。専用ユーザー
+`ai-resident` で常駐させ、rootで常駐させません。配置先は
+`/opt/ai-resident`、設定は `/etc/ai-resident`、データは
+`/var/lib/ai-resident` を想定します。
+
+1. 配布物を展開して配置し、依存を入れます。
+
+   ```bash
+   sudo useradd --system --home /var/lib/ai-resident ai-resident
+   sudo mkdir -p /opt/ai-resident /etc/ai-resident \
+     /var/lib/ai-resident /var/log/ai-resident
+   sudo tar -xzf ai-resident-edge-<版>.tar.gz -C /opt/ai-resident
+   cd /opt/ai-resident
+   sudo python3 -m pip install -r requirements.txt
+   sudo chown -R ai-resident:ai-resident \
+     /var/lib/ai-resident /var/log/ai-resident
+   ```
+
+2. 設定を作ります。`examples/edge-config.example.toml` を
+   `/etc/ai-resident/edge-config.toml` へ写し、tenant_id、
+   DBパス、同意ロールID、対象チャンネルを実値へ置き換えます。
+   秘密は設定へ直書きせず、`env:変数名` の参照だけを残します。
+
+3. 環境変数ファイルを作ります（権限600）。
+
+   ```bash
+   sudo install -m 600 -o ai-resident -g ai-resident \
+     deploy/env/edge.env.example /etc/ai-resident/edge.env
+   # /etc/ai-resident/edge.env へ実値を記入する（雛形自体へは書かない）
+   ```
+
+   顧客トークンと検証用公開鍵は提供者から安全な経路で受け取り、
+   公開鍵は指紋を帯域外で照合してから記入します。署名秘密鍵は
+   顧客VMへ置きません（Edgeは公開鍵で検証だけを行います）。
+
+4. 起動前チェックを通します。秘密の実値は表示されません。
+   `ok: true` と、出力の公開鍵指紋が提供者側の指紋と一致する
+   ことを確認します。
+
+   ```bash
+   cd /opt/ai-resident
+   sudo -u ai-resident env $(cat /etc/ai-resident/edge.env | xargs) \
+     python3 -m tools.run_service --role edge \
+     --config /etc/ai-resident/edge-config.toml --check
+   ```
+
+5. systemd unitを入れて起動し、heartbeatを確認します。
+
+   ```bash
+   sudo cp deploy/systemd/ai-resident-edge.service \
+     /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now ai-resident-edge
+   sudo systemctl status ai-resident-edge
+   journalctl -u ai-resident-edge -n 50
+   cat /var/lib/ai-resident/edge-heartbeat.json
+   ```
+
+## 外部へ出ないモック1周確認（導入前・訓練用）
+
+設定の `[edge.egress] mode = "mock"` にすると、送信先は
+ローカルのモックsink（JSONL、本文なし・文字数とsha256だけ）に
+なり、入力は `mock_inbox_path` のJSONL（1行1イベント）から
+読みます。外部へは何も出ません。Botトークン未設定時もモック
+送信で起動し、その旨を明示ログに出します（投稿は行われません）。
+
+## やらないこと
+
+- 秘密情報を設定ファイル、git、チャット、ログへ書くこと
+- 署名秘密鍵を顧客VMへ置くこと
+- root常駐、権限を緩めたenvファイル
+- 平文HTTPを外部へ出すこと（別ホスト間は証明書検証付きTLS必須）
+
+## ライセンス
+
+本配布物のライセンスは `deploy/LICENSE.txt` を参照してください。
+実行時依存のライセンスは同ファイルに併記しています。

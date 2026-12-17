@@ -2,7 +2,7 @@
 
 責務: 配布元から更新パッケージを取得してローカル staging へ安全に
 写し、検証・カナリア判定・実ファイル適用・子プロセス再起動を
-既存の edge.update / edge.update_package / tools.update_restart へ
+既存の edge.update / edge.update_apply / tools.update_restart へ
 委ねて一連で実行することだけを持つ。署名検証やファイル置換は
 再実装しない。
 
@@ -13,7 +13,7 @@
 このプロトコルを実装する取得元を設定で差し替える（単一egress
 境界の内側に置くこと。ここへ直接ネットワーク能力を持ち込まない）。
 
-ローカル配布ディレクトリの形式（edge.update_package.save_package と
+ローカル配布ディレクトリの形式（edge.update_apply.save_package と
 同じ）: 配布元自体が1パッケージ（manifest.json + files/）か、
 配布元の直下に版ごとのパッケージディレクトリが並ぶ。後者では
 manifest の version が最も新しいものを1つだけ選ぶ。選んだものが
@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import Protocol
 
 from edge.update import UpdateManager
-from edge.update_package import VERSION_MARKER, load_package, save_package
+from edge.update_apply import VERSION_MARKER, load_package, save_package
 from tools.update_restart import ServiceProcess, apply_update_and_restart
 
 MAX_PACKAGE_FILES = 4096
