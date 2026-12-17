@@ -196,7 +196,19 @@ class TestVoiceEntryBranches(unittest.TestCase):
                 service.submit_voice_pcm("user-1", PCM, now=BASE + 20)
                 self.assertEqual(
                     service.voice_buffer.stats()["buffered_speakers"], 1)
+                # 記憶内の音声分は撤回で消え、text分は残る（kind列）。
+                service.memory.record(
+                    "vc1", "user-1", "past voice text", BASE,
+                    kind="voice_transcript")
+                service.memory.record(
+                    "c1", "user-1", "past text", BASE, kind="text")
                 service.revoke_voice_consent("user-1", now=BASE + 21)
+                self.assertEqual(
+                    service.memory.count_user_kind(
+                        "user-1", "voice_transcript"), 0)
+                self.assertEqual(
+                    service.memory.count_user_kind("user-1", "text"), 1)
+                self.assertNotIn("past voice text", json.dumps(logs))
                 self.assertFalse(service.is_voice_consented("user-1"))
                 self.assertEqual(
                     service.voice_buffer.stats()["buffered_speakers"], 0)

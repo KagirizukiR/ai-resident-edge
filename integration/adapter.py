@@ -34,7 +34,8 @@ from edge.contracts import Instruction as EdgeInstruction
 from edge.contracts import verify_signature
 from edge.egress import Egress
 from edge.guard import Guard
-from edge.memory import MemoryStore
+from edge.memory import (MEMORY_KIND_TEXT, MEMORY_KIND_VOICE_TRANSCRIPT,
+                         MemoryStore)
 from shared.wire import (Action, GatewayError, GenerationKind,
                          PinnedFactsBudgetExceededError,
                          SHADOW_REASON_CODES, Signals)
@@ -620,8 +621,14 @@ class IntegrationAdapter:
                 kind=candidate.kind, detected_at=now, now=now)
 
         # イベントをSQL記憶へ記録してから、鮮度階層予算内で文脈を引く。
-        self._memory.record(candidate.channel_id, candidate.author_id,
-                            candidate.text, candidate.created_at)
+        # 音声文字起こし候補はkindを明示し、音声同意撤回で音声分だけ
+        # 消せるようにする（それ以外はtext）。
+        self._memory.record(
+            candidate.channel_id, candidate.author_id,
+            candidate.text, candidate.created_at,
+            kind=(MEMORY_KIND_VOICE_TRANSCRIPT
+                  if candidate.kind == "voice_transcript"
+                  else MEMORY_KIND_TEXT))
         context = self._memory.context_for(candidate, now)
         return Prepared(candidate=candidate, context=context,
                         consent_ok=consent_ok,

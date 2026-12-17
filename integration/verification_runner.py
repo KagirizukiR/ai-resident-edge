@@ -57,7 +57,7 @@ from edge.discord_live import (BotSessionHealth, ConsentVoiceBuffer,
                                check_bot_session)
 from edge.egress import Egress
 from edge.guard import Guard
-from edge.memory import MemoryStore
+from edge.memory import MEMORY_KIND_VOICE_TRANSCRIPT, MemoryStore
 from edge.observe import HeartbeatSender, PermissionPreflight
 from edge.retention import RetentionSweeper
 from edge.resource_metrics import ResourceSampler
@@ -770,7 +770,9 @@ class VerificationRunner:
                        now: float | None = None) -> int:
         """撤回を記録し、溜まった音声と過去文字起こし記録を消す。
 
-        戻り値は消した過去文字起こし件数。同意記録自体は証明として
+        過去分はtranscripts.jsonlと記憶内kind=voice_transcriptの
+        両方を消す（記憶のtext分・kind不明の旧行は不変）。戻り値は
+        消した過去文字起こし件数の合計。同意記録自体は証明として
         保持期間（契約期間中＋終了後90日）まで残る。
         """
         now = float(self.now_fn() if now is None else now)
@@ -780,10 +782,13 @@ class VerificationRunner:
             # 溜まっている分も即座に消す（次のパケットを待たない）。
             self._voice_buffer.drop_user(str(user_id))
         transcripts_deleted = self._transcripts.delete_user(str(user_id))
+        memory_voice_deleted = self._memory.delete_user_kind(
+            str(user_id), MEMORY_KIND_VOICE_TRANSCRIPT)
         self._record("consent_revoke", now, user_id=str(user_id),
                      scope=VOICE_CONSENT_SCOPE,
-                     transcripts_deleted=transcripts_deleted)
-        return transcripts_deleted
+                     transcripts_deleted=transcripts_deleted,
+                     memory_voice_deleted=memory_voice_deleted)
+        return transcripts_deleted + memory_voice_deleted
 
     def request_member_deletion(self, user_id: str,
                                 now: float | None = None) -> dict:
@@ -819,6 +824,7 @@ class VerificationRunner:
             backup_dir=backup_dir)
         result = {
             "memory_deleted": report.memory_deleted,
+            "memory_deleted_by_kind": dict(report.memory_deleted_by_kind),
             "transcripts_deleted": report.transcripts_deleted,
             "consent_deleted": report.consent_deleted,
             "backups_deleted": report.backups_deleted,

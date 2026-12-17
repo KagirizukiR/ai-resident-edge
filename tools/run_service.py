@@ -157,7 +157,7 @@ from edge.rest_polling import (PROVISIONAL, PROVISIONAL_DECISION,
                                RestPollingConfig, RestPollingIngestor)
 from edge.egress import Egress
 from edge.guard import Guard
-from edge.memory import MemoryStore
+from edge.memory import MEMORY_KIND_VOICE_TRANSCRIPT, MemoryStore
 from edge.observe import HeartbeatSender
 from edge.resource_metrics import ResourceSampler
 from edge.pinned_delivery import ConfirmationDeliveryLane
@@ -1380,12 +1380,21 @@ class EdgeService:
     def _drop_voice_and_release(self, user_id: str) -> bool:
         """同意撤回時: 溜まった音声を消し、進行中予約も解放する。
 
+        過去の文字起こし本文も記憶内kind=voice_transcript分だけ
+        消す（text分・kind不明の旧行は不変。旧行は削除請求と
+        保持期間sweepでのみ消える）。同意導線（consent_flow）の
+        drop_voice と revoke_voice_consent の両方がここを通る。
         解放が先に確定すれば、文字起こし完了側の精算は解放済みと
         して返り、結果は破棄される（撤回と完了の競合は先勝ち）。
         戻り値はバッファ消去の有無（同意導線の buffer_dropped）。
         """
         dropped = self.voice_buffer.drop_user(str(user_id)) \
             if self.voice_buffer is not None else False
+        memory_voice_deleted = self.memory.delete_user_kind(
+            str(user_id), MEMORY_KIND_VOICE_TRANSCRIPT)
+        self._log({"event": "edge.voice.memory_voice_deleted",
+                   "user_id": str(user_id),
+                   "memory_voice_deleted": memory_voice_deleted})
         with self._transcription_inflight_lock:
             request_ids = [rid for rid, speaker in
                            self._transcription_inflight.items()

@@ -454,9 +454,22 @@ class TranscriptDeletionTest(unittest.TestCase):
         other_line = [line for line in before.splitlines(keepends=True)
                       if b"USER2-KEEP-TEXT" in line]
         self.runner.grant_consent("user-1", now=self.clock[0] - 200.0)
+        # 記憶内の音声分も撤回で消え、text分は残る（kind列）。
+        self.runner._memory.record(
+            TEXT_CHANNEL, "user-1", "USER1-VOICE-MEMORY", self.clock[0],
+            kind="voice_transcript")
+        self.runner._memory.record(
+            TEXT_CHANNEL, "user-1", "USER1-TEXT-MEMORY", self.clock[0],
+            kind="text")
         deleted = self.runner.revoke_consent(
             "user-1", now=self.clock[0])
-        self.assertEqual(deleted, 2)
+        # transcripts.jsonl 2件＋記憶内音声分1件。
+        self.assertEqual(deleted, 3)
+        self.assertEqual(
+            self.runner._memory.count_user_kind(
+                "user-1", "voice_transcript"), 0)
+        self.assertEqual(
+            self.runner._memory.count_user_kind("user-1", "text"), 1)
         raw = self.transcripts_path.read_bytes()
         self.assertNotIn(b"USER1-SECRET-TEXT", raw)
         self.assertNotIn(b"USER1-SECOND-TEXT", raw)

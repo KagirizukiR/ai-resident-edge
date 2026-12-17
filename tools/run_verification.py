@@ -36,7 +36,7 @@ if __package__ in (None, ""):  # direct script execution
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from edge.consent import ConsentStore
-from edge.memory import MemoryStore
+from edge.memory import MEMORY_KIND_VOICE_TRANSCRIPT, MemoryStore
 from edge.retention import RetentionSweeper
 from edge.voice import VOICE_CONSENT_SCOPE
 from integration.live_preflight import (offline_preflight,
@@ -64,18 +64,27 @@ def _consent_command(args) -> int:
     store = ConsentStore(config.db_path)
     try:
         transcripts_deleted = 0
+        memory_voice_deleted = 0
         if args.action == "grant":
             store.grant(args.user_id, VOICE_CONSENT_SCOPE, time.time())
         elif args.action == "revoke":
             store.revoke(args.user_id, VOICE_CONSENT_SCOPE, time.time())
             # 過去文字起こし記録も対象者分だけ消す（runner撤回と同型）。
+            # 記憶内はkind=voice_transcript分だけ（text・旧行は不変）。
             transcripts_deleted = _transcripts(config).delete_user(
                 args.user_id)
+            memory = MemoryStore(config.db_path)
+            try:
+                memory_voice_deleted = memory.delete_user_kind(
+                    args.user_id, MEMORY_KIND_VOICE_TRANSCRIPT)
+            finally:
+                memory.close()
         print(json.dumps({
             "user_id": args.user_id, "scope": VOICE_CONSENT_SCOPE,
             "consented": store.is_consented(args.user_id,
                                             VOICE_CONSENT_SCOPE),
-            "transcripts_deleted": transcripts_deleted},
+            "transcripts_deleted": transcripts_deleted,
+            "memory_voice_deleted": memory_voice_deleted},
             ensure_ascii=False))
         return 0
     finally:

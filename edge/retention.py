@@ -22,6 +22,10 @@
 保持期間切れ（会話・記憶と同じ180日）の両方で対象分を消し、
 消し残し確認にも含める。同意撤回そのものによる過去文字起こし
 削除は、撤回を受ける側（runner等）が同じ delete_user を呼ぶ。
+記憶内の音声分はkind列（text / voice_transcript、旧行は不明）で
+特定し、音声同意撤回では delete_user_kind で音声分だけを消す
+（text分・不明分は不変）。削除請求と180日sweepはkindを問わず
+不明分も含めて消し、sweep件数はkind別内訳も報告する。
 """
 from __future__ import annotations
 
@@ -38,9 +42,12 @@ VOICE_CONSENT_SCOPE = "voice_transcription"
 
 
 class MemoryLike(Protocol):
-    def purge_expired(self, now: float, retention_seconds: float) -> int: ...
+    def purge_expired(self, now: float, retention_seconds: float,
+                      kind: str | None = None) -> int: ...
     def delete_user(self, author_id: str) -> int: ...
+    def delete_user_kind(self, author_id: str, kind: str) -> int: ...
     def count_user(self, author_id: str) -> int: ...
+    def count_user_kind(self, author_id: str, kind: str) -> int: ...
 
 
 class TranscriptsLike(Protocol):
@@ -68,6 +75,8 @@ class RetentionPolicy:
 @dataclass(frozen=True)
 class SweepReport:
     memory_deleted: int = 0
+    # kind別内訳（text / voice_transcript / unknown=旧行NULL）。
+    memory_deleted_by_kind: tuple[tuple[str, int], ...] = ()
     transcripts_deleted: int = 0
     consent_deleted: int = 0
     backups_deleted: int = 0
@@ -200,8 +209,12 @@ class RetentionSweeper:
                   backup_dir: str | None = None) -> SweepReport:
         """定期削除を1回実行する。呼び出し側が日次等で回す想定。"""
         completed = self.process_deletion_requests(now)
-        memory_deleted = self._memory.purge_expired(
-            now, self._policy.memory_retention_seconds)
+        # kind別に同じ180日境界で消し、内訳を残す（unknownは旧行NULL）。
+        by_kind = tuple(
+            (kind, self._memory.purge_expired(
+                now, self._policy.memory_retention_seconds, kind=kind))
+            for kind in ("text", "voice_transcript", "unknown"))
+        memory_deleted = sum(count for _, count in by_kind)
         transcripts_deleted = (
             self._transcripts.purge_expired(
                 now, self._policy.memory_retention_seconds)
@@ -212,6 +225,7 @@ class RetentionSweeper:
                            if backup_dir else 0)
         return SweepReport(
             memory_deleted=memory_deleted,
+            memory_deleted_by_kind=by_kind,
             transcripts_deleted=transcripts_deleted,
             consent_deleted=consent_deleted,
             backups_deleted=backups_deleted,
