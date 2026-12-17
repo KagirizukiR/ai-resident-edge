@@ -28,9 +28,30 @@
 - `package-manifest.json` — 同梱ファイル一覧と各ファイルの
   sha256（改変・欠落の機械確認用）
 
+## 顧客VM最小要件（実測値）
+
+| 項目 | textのみ | VC文字起こし併用 |
+|---|---|---|
+| RAM | 最低512MB／推奨1GB | 最低2GB／推奨4GB（他サービス同居時） |
+| CPU | 1コア | 最低1専有コア／推奨2コア |
+| ディスク空き | 1GB以上 | 2GB以上（VM全体は10GB級） |
+| Python | 3.11以上 | 3.11以上 |
+| OS | Linux + systemd | Linux + systemd |
+
+根拠（実測）: text常駐は監督＋子プロセス合計約102MiB。
+VC文字起こし（ローカルASR small int8＋VAD）併用時は文字起こし
+実行中の合計約722MiB、仮想メモリピーク約1.26GiBのため、
+RAM 1GBではOS込みで逼迫しswap前提になるので不可（最低2GB）。
+CPUは専有1コアでも実時間の約1/3で文字起こしできるが、
+常駐と同時実行するため2コアを推奨。ディスクは配布物＋
+実行時依存＋ASRモデルで約860MiB、更新・ログ分を見て
+空き2GB以上。Pythonは標準ライブラリ `tomllib` を使うため
+3.11以上が必須（3.10以下では起動しない）。
+
 ## 起動手順（要約。詳細は deploy/docs/INSTALL.md）
 
-前提: Linux + systemd、Python 3.11以上。専用ユーザー
+前提: Linux + systemd、Python 3.11以上、上記最小要件。
+専用ユーザー
 `ai-resident` で常駐させ、rootで常駐させません。配置先は
 `/opt/ai-resident`、設定は `/etc/ai-resident`、データは
 `/var/lib/ai-resident` を想定します。

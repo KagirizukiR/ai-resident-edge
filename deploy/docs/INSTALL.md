@@ -7,8 +7,16 @@
 
 ## 前提
 
-- Linux + systemd、Python 3.11以上。実行時依存は配布物の
+- Linux + systemd、Python 3.11以上（`tomllib` 使用のため必須。
+  3.10以下では起動しない）。実行時依存は配布物の
   `requirements.txt`（版範囲固定）を導入時にインストールする。
+- VM最小要件（実測値。詳細は `deploy/CUSTOMER_README.md`）:
+  textのみはRAM最低512MB／推奨1GB、CPU 1コア、空き1GB以上。
+  VC文字起こし併用はRAM最低2GB／推奨4GB（他サービス同居時）、
+  CPU最低1専有コア／推奨2コア、空き2GB以上（VM全体10GB級）。
+  文字起こし実行中のプロセス合計は約722MiB、仮想メモリ
+  ピーク約1.26GiBのため、RAM 1GBへ文字起こし込みで
+  導入しない。
 - 専用ユーザー `ai-resident` を作る。rootで常駐させない。
 - 配置先は `/opt/ai-resident`、設定は `/etc/ai-resident`、
   データは `/var/lib/ai-resident`、ログは journald を使う。
