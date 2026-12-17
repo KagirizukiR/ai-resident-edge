@@ -1,5 +1,5 @@
 [Unit]
-Description=AI Resident Customer Edge (prototype skeleton)
+Description=AI Resident Customer Edge
 Documentation=file:/opt/ai-resident/deploy/docs/INSTALL.md
 After=network-online.target
 Wants=network-online.target
