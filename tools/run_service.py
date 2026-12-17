@@ -598,6 +598,14 @@ def _rest_polling_settings(config: dict, egress: dict,
             "detection_delay_limit_seconds", 600.0),
         "permission_recheck_seconds": _number(
             "permission_recheck_seconds", 300.0),
+        # 5xx・通信失敗の指数バックオフ（第286波）。初期30秒・
+        # 上限600秒・ジッタ±25%が既定で、値域はpolling層が検証。
+        "error_backoff_base_seconds": _number(
+            "error_backoff_base_seconds", 30.0),
+        "error_backoff_max_seconds": _number(
+            "error_backoff_max_seconds", 600.0),
+        "error_backoff_jitter_ratio": _number(
+            "error_backoff_jitter_ratio", 0.25),
         "drop_stale_over_limit": drop_stale,
         "provisional": PROVISIONAL,
         "provisional_decision": PROVISIONAL_DECISION,
@@ -613,6 +621,12 @@ def _rest_polling_settings(config: dict, egress: dict,
                 "detection_delay_limit_seconds"],
             permission_recheck_seconds=settings[
                 "permission_recheck_seconds"],
+            error_backoff_base_seconds=settings[
+                "error_backoff_base_seconds"],
+            error_backoff_max_seconds=settings[
+                "error_backoff_max_seconds"],
+            error_backoff_jitter_ratio=settings[
+                "error_backoff_jitter_ratio"],
             drop_stale_over_limit=drop_stale)
     except ValueError as exc:
         raise ConfigError(str(exc)) from exc
@@ -700,6 +714,12 @@ def check_service(role: str, config: dict,
             rest_polling["interval_seconds"],
         "rest_polling_detection_delay_limit_seconds":
             rest_polling["detection_delay_limit_seconds"],
+        "rest_polling_error_backoff_base_seconds":
+            rest_polling["error_backoff_base_seconds"],
+        "rest_polling_error_backoff_max_seconds":
+            rest_polling["error_backoff_max_seconds"],
+        "rest_polling_error_backoff_jitter_ratio":
+            rest_polling["error_backoff_jitter_ratio"],
         "rest_polling_provisional": rest_polling["provisional"],
         "rest_polling_provisional_decision":
             rest_polling["provisional_decision"],
@@ -1136,6 +1156,12 @@ class EdgeService:
                         "detection_delay_limit_seconds"],
                     permission_recheck_seconds=polling[
                         "permission_recheck_seconds"],
+                    error_backoff_base_seconds=polling[
+                        "error_backoff_base_seconds"],
+                    error_backoff_max_seconds=polling[
+                        "error_backoff_max_seconds"],
+                    error_backoff_jitter_ratio=polling[
+                        "error_backoff_jitter_ratio"],
                     drop_stale_over_limit=polling[
                         "drop_stale_over_limit"],
                     self_author_id=str(
@@ -1228,6 +1254,14 @@ class EdgeService:
                 status["permission_missing_channels"]),
             "rest_polling_rate_limited": status["rate_limited"],
             "rest_polling_auth_failed": status["auth_failed"],
+            "rest_polling_error_channels": len(
+                status["error_channels"]),
+            "rest_polling_fetch_unavailable_channels": len(
+                status["fetch_unavailable_channels"]),
+            "rest_polling_max_consecutive_errors": max(
+                [c["consecutive_errors"] for c in channels]
+                + [status["self_fetch_backoff"]
+                   ["consecutive_errors"]]),
             "rest_polling_max_detection_delay_seconds":
                 max(delays) if delays else None,
         }
@@ -1981,12 +2015,15 @@ class EdgeService:
     def _rest_polling_tick(self, now: float) -> dict:
         """polling1周期。異常の状態遷移をescalation報告へ接続する。
 
-        対象（第285波）: 429即停止（rest_polling_rate_limited、
-        retry_after経過後の周期で解消）、401/@me403停止
-        （rest_polling_auth_failed、再開はトークン差し替え後の
-        再起動だけ）、検知遅れ上限超過（rest_polling_degraded、
-        上限超の無い取得周期で解消）、権限不足（既存
-        permission_missing再利用で二重追跡しない）。
+        対象（第285・286波）: 429即停止
+        （rest_polling_rate_limited、retry_after経過後の周期で
+        解消）、401/@me403停止（rest_polling_auth_failed、再開は
+        トークン差し替え後の再起動だけ）、検知遅れ上限超過と
+        検知遅れ上限以上続く取得失敗（rest_polling_degraded、
+        理由コードで区別し、上限超も取得失敗も無い取得周期で
+        解消）、権限不足（既存permission_missing再利用で二重
+        追跡しない）。5xx・通信失敗自体はチャンネル単位指数
+        バックオフで吸収し、長引いた場合だけdegradedへ上げる。
         報告はkind・理由コード・時刻だけであり、チャンネルID・
         本文・件数はCoreへ渡さない（既存escalation契約のまま）。
         記録可否はCore側単一設定 core.shadow_probe.enabled
@@ -2000,7 +2037,11 @@ class EdgeService:
         だけを観測し、429/認証停止中の未観測を解消として
         誤報告しない。検知遅れは取得を試みたチャンネルがある
         周期だけを観測する（全チャンネル再確認待ちの周期では
-        遅れを測っていない）。
+        遅れを測っていない）。ただし取得失敗が上限以上続く状態
+        （fetch_unavailable）はバックオフ待ちで試行の無い周期
+        でも時刻の経過だけで成立するため、その周期でも観測する。
+        @me取得失敗の周期（status=error/backoff）も同じく、
+        長引いた場合だけdegradedへ上げる。
         """
         if self.rest_poller is None:
             return {"status": "disabled"}
@@ -2019,14 +2060,28 @@ class EdgeService:
         report("rest_polling_auth_failed",
                bool(status["auth_failed"]),
                status.get("auth_failed_reason") or "unauthorized")
+        fetch_unavailable = bool(
+            status["fetch_unavailable_channels"]
+            or status["self_fetch_backoff"]["fetch_unavailable"])
         if summary.get("status") == "ok":
             report("permission_missing",
                    bool(status["permission_missing_channels"]),
                    "permission_missing")
-            if int(summary.get("polled_channels") or 0) > 0:
+            over_limit = int(summary.get("over_limit") or 0) > 0
+            if int(summary.get("polled_channels") or 0) > 0 \
+                    or fetch_unavailable:
                 report("rest_polling_degraded",
-                       int(summary.get("over_limit") or 0) > 0,
-                       "detection_delay_over_limit")
+                       over_limit or fetch_unavailable,
+                       "detection_delay_over_limit" if over_limit
+                       else "fetch_unavailable")
+        elif summary.get("status") in ("error", "backoff") and (
+                fetch_unavailable
+                or "rest_polling_degraded"
+                not in self._rest_polling_escalation_primed):
+            # @me取得失敗が長引いた場合の捕捉と、再起動直後の
+            # 現在状態同期（未解消をCoreへ残さない）。
+            report("rest_polling_degraded", fetch_unavailable,
+                   "fetch_unavailable")
         return summary
 
     def rest_polling_status(self, now: float | None = None) -> dict:
@@ -2041,6 +2096,12 @@ class EdgeService:
             "interval_seconds": settings["interval_seconds"],
             "detection_delay_limit_seconds": settings[
                 "detection_delay_limit_seconds"],
+            "error_backoff_base_seconds": settings[
+                "error_backoff_base_seconds"],
+            "error_backoff_max_seconds": settings[
+                "error_backoff_max_seconds"],
+            "error_backoff_jitter_ratio": settings[
+                "error_backoff_jitter_ratio"],
             "gateway_ingest_suppressed_total":
                 self._gateway_ingest_suppressed,
         }

@@ -65,6 +65,11 @@ enabled = false
 # max_pages_per_poll = 5
 # detection_delay_limit_seconds = 600
 # permission_recheck_seconds = 300
+# 5xx・通信失敗はチャンネル単位指数バックオフ（初期30秒・2倍・
+# 上限600秒・ジッタ±25%）で再試行し、成功でリセットする。
+# error_backoff_base_seconds = 30
+# error_backoff_max_seconds = 600
+# error_backoff_jitter_ratio = 0.25
 # drop_stale_over_limit = true
 
 # 検証runnerの証拠置き場（台帳・metrics・通知outbox・KILL_SWITCH）。

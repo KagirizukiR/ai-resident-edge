@@ -49,8 +49,9 @@ ALLOWLIST: dict[str, tuple[frozenset[str], str]] = {
         frozenset({"http"}),
         "loopback状態表示サーバへのテスト用クライアント"),
     "edge/tests/test_rest_polling.py": (
-        frozenset({"http", "urllib"}),
+        frozenset({"http", "socket", "urllib"}),
         "127.0.0.1モックRESTサーバとテスト用transportだけ。"
+        "socketはDNS失敗等の通信失敗例外を合成するためだけに使い、"
         "実Discordへの接続・実トークン使用はしない"),
     "tools/update_restart.py": (frozenset({"subprocess"}),
                           "更新適用後の再起動監督入口。常駐入口を固定argv"

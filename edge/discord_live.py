@@ -28,6 +28,8 @@ import asyncio
 import hashlib
 import json
 import os
+import socket
+import ssl
 import threading
 import time
 import urllib.error
@@ -198,6 +200,30 @@ def check_bot_session(
 DISCORD_API_BASE = "https://discord.com/api/v10"
 
 
+def _rest_transport_reason(exc: BaseException) -> str:
+    """通信失敗を理由コードへ分類する（第286波、本文・宛先なし）。
+
+    接続拒否・タイムアウト・DNS失敗・TLS失敗・接続リセットを
+    区別し、それ以外は transport_error に倒す。polling層は
+    理由コードによらず同じ指数バックオフを適用する。
+    """
+    reason = exc.reason if isinstance(
+        exc, urllib.error.URLError) else exc
+    if isinstance(reason, socket.gaierror):
+        return "dns_failure"
+    if isinstance(reason, ssl.SSLError):
+        return "tls_error"
+    if isinstance(reason, (TimeoutError, socket.timeout)):
+        return "timeout"
+    if isinstance(reason, ConnectionRefusedError):
+        return "connection_refused"
+    if isinstance(reason, ConnectionResetError):
+        return "connection_reset"
+    if isinstance(reason, ConnectionAbortedError):
+        return "connection_aborted"
+    return "transport_error"
+
+
 class DiscordRestClient:
     """REST履歴取得の実transport。読み取り専用で投稿はしない。
 
@@ -245,13 +271,17 @@ class DiscordRestClient:
                 headers = {str(k).lower(): str(v) for k, v in
                            response.headers.items()}
         except urllib.error.HTTPError as exc:
-            body = exc.read()
+            try:
+                body = exc.read()
+            except Exception as read_exc:
+                raise RestTransportError(
+                    _rest_transport_reason(read_exc)) from read_exc
             status = int(exc.code)
             headers = {str(k).lower(): str(v) for k, v in
                        (exc.headers.items() if exc.headers else [])}
         except Exception as exc:  # 接続失敗・timeout・リダイレクト拒否
             raise RestTransportError(
-                "transport_error") from exc
+                _rest_transport_reason(exc)) from exc
         try:
             payload = json.loads(body.decode("utf-8")) if body else None
         except (ValueError, UnicodeDecodeError):

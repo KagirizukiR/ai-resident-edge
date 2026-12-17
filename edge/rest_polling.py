@@ -22,6 +22,9 @@ permission_missing再利用）でCore台帳へ報告する（第285波）。
 - チャンネルごとの最終取得メッセージID（重複排除と再起動継続の正本）
 - チャンネル状態（ok / permission_missing / channel_not_found /
   error / rate_limited）と理由コード・次回許可時刻
+- 5xx・通信失敗のチャンネル単位指数バックオフ（連続失敗回数・
+  失敗開始時刻・次回試行時刻。第286波）。@me取得失敗も全域
+  バックオフとして同じ式で永続化する
 - 検知遅れの集計（件数・合計・最大・直近・上限超過件数）
 - rate limit停止の解除時刻（再起動しても即再開して叩かないため）
 
@@ -36,6 +39,8 @@ transportの向こう側を呼ぶだけである（egress_scanの単一境界を
 """
 from __future__ import annotations
 
+import math
+import random
 import threading
 import time
 from dataclasses import dataclass, field
@@ -56,6 +61,16 @@ DEFAULT_INTERVAL_SECONDS = 30.0
 DEFAULT_PAGE_LIMIT = 100
 DEFAULT_MAX_PAGES_PER_POLL = 5
 DEFAULT_PERMISSION_RECHECK_SECONDS = 300.0
+# 5xx・通信失敗の指数バックオフ（第286波）。初期30秒（既定の取得
+# 間隔と同値）から失敗ごとに2倍し、上限600秒（検知遅れ上限と
+# 同値）で頭打ちにする。±25%のジッタで、Discord側障害で全
+# チャンネルが同時に失敗しても再試行時刻を分散させる（上限は
+# ジッタ込みの硬い上限）。成功で連続失敗回数をリセットする。
+# 429（即全停止・retry_after）と401（再起動まで停止）はこの
+# バックオフの対象外であり、既存意味論を変えない。
+DEFAULT_ERROR_BACKOFF_BASE_SECONDS = 30.0
+DEFAULT_ERROR_BACKOFF_MAX_SECONDS = 600.0
+DEFAULT_ERROR_BACKOFF_JITTER_RATIO = 0.25
 
 _DISCORD_EPOCH_MS = 1420070400000
 _SEEN_CAPACITY = 4096
@@ -170,8 +185,12 @@ class RestPollingConfig:
     # 記録してカーソルを進める（長時間停止後の旧会話への返信防止）。
     drop_stale_over_limit: bool = True
     self_author_id: str = ""
-    error_backoff_base_seconds: float = 30.0
-    error_backoff_max_seconds: float = 600.0
+    error_backoff_base_seconds: float = \
+        DEFAULT_ERROR_BACKOFF_BASE_SECONDS
+    error_backoff_max_seconds: float = \
+        DEFAULT_ERROR_BACKOFF_MAX_SECONDS
+    error_backoff_jitter_ratio: float = \
+        DEFAULT_ERROR_BACKOFF_JITTER_RATIO
 
     def __post_init__(self) -> None:
         channels = tuple(str(c) for c in self.channel_ids if str(c))
@@ -203,6 +222,21 @@ class RestPollingConfig:
             raise ValueError(
                 "rest_polling permission_recheck_seconds "
                 "must be positive")
+        base = float(self.error_backoff_base_seconds)
+        cap = float(self.error_backoff_max_seconds)
+        jitter = float(self.error_backoff_jitter_ratio)
+        if not math.isfinite(base) or not 1.0 <= base <= 3600.0:
+            raise ValueError(
+                "rest_polling error_backoff_base_seconds "
+                "must be 1..3600")
+        if not math.isfinite(cap) or not base <= cap <= 86400.0:
+            raise ValueError(
+                "rest_polling error_backoff_max_seconds "
+                "must be >= base and <= 86400")
+        if not math.isfinite(jitter) or not 0.0 <= jitter <= 0.5:
+            raise ValueError(
+                "rest_polling error_backoff_jitter_ratio "
+                "must be 0..0.5")
 
 
 @dataclass
@@ -216,6 +250,11 @@ class _ChannelState:
     last_success_at: float = 0.0
     next_allowed_at: float = 0.0
     consecutive_errors: int = 0
+    # 取得失敗（5xx・通信失敗等）が続いている開始時刻。成功・
+    # 429・401・権限不足で0へ戻す。検知遅れ上限を超えて続く
+    # 取得失敗を rest_polling_degraded/fetch_unavailable として
+    # 捕捉するための正本（第286波）。
+    error_since: float = 0.0
     fetched_total: int = 0
     emitted_total: int = 0
     duplicates_total: int = 0
@@ -253,12 +292,17 @@ _MIGRATIONS = [(1, [
     "CREATE TABLE IF NOT EXISTS rest_polling_global ("
     " key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '',"
     " updated_at REAL NOT NULL DEFAULT 0)",
+]), (2, [
+    # 第286波: 取得失敗の継続開始時刻（degraded捕捉の正本）。
+    "ALTER TABLE rest_polling_channels"
+    " ADD COLUMN error_since REAL NOT NULL DEFAULT 0",
 ])]
 
 _CHANNEL_COLUMNS = (
     "last_message_id", "status", "reason_code", "status_since",
     "last_poll_at", "last_success_at", "next_allowed_at",
-    "consecutive_errors", "fetched_total", "emitted_total",
+    "consecutive_errors", "error_since",
+    "fetched_total", "emitted_total",
     "duplicates_total", "stale_dropped_total", "invalid_total",
     "delay_count", "delay_sum", "delay_max", "delay_over_limit_total",
     "last_delay_seconds",
@@ -280,12 +324,15 @@ class RestPollingIngestor:
                  sink: Callable[[dict], object],
                  db_path: str | None = None,
                  log: Callable[[dict], None] | None = None,
-                 now_fn: Callable[[], float] = time.time) -> None:
+                 now_fn: Callable[[], float] = time.time,
+                 jitter_fn: Callable[[], float] = random.random
+                 ) -> None:
         self._config = config
         self._transport = transport
         self._sink = sink
         self._log = log
         self._now_fn = now_fn
+        self._jitter_fn = jitter_fn
         self._lock = threading.Lock()
         self._channels: dict[str, _ChannelState] = {
             cid: _ChannelState(channel_id=cid)
@@ -296,6 +343,9 @@ class RestPollingIngestor:
         self._auth_failed_reason = ""
         self._rate_limited_until = 0.0
         self._global_next_allowed_at = 0.0
+        self._global_consecutive_errors = 0
+        self._global_error_since = 0.0
+        self._global_error_reason = ""
         self._poll_cycles = 0
         self._conn = connect(db_path) if db_path else None
         if self._conn is not None:
@@ -322,14 +372,29 @@ class RestPollingIngestor:
                 else:
                     value = str(value or "")
                 setattr(state, column, value)
-        row = self._conn.execute(
-            "SELECT value FROM rest_polling_global"
-            " WHERE key = 'rate_limited_until'").fetchone()
-        if row:
+        globals_ = {}
+        for key, value in self._conn.execute(
+                "SELECT key, value FROM rest_polling_global"):
+            globals_[str(key)] = str(value or "")
+
+        def _float(key: str) -> float:
             try:
-                self._rate_limited_until = float(row[0] or 0.0)
+                return float(globals_.get(key) or 0.0)
             except (TypeError, ValueError):
-                self._rate_limited_until = 0.0
+                return 0.0
+
+        self._rate_limited_until = _float("rate_limited_until")
+        # @me取得失敗の全域バックオフも再起動で継続する（第286波）。
+        self._global_next_allowed_at = _float(
+            "self_fetch_next_allowed_at")
+        self._global_error_since = _float("self_fetch_error_since")
+        try:
+            self._global_consecutive_errors = int(
+                globals_.get("self_fetch_consecutive_errors") or 0)
+        except (TypeError, ValueError):
+            self._global_consecutive_errors = 0
+        self._global_error_reason = globals_.get(
+            "self_fetch_error_reason", "")
 
     def _persist_channel_locked(self, state: _ChannelState,
                                 now: float) -> None:
@@ -346,6 +411,33 @@ class RestPollingIngestor:
             + ", updated_at = excluded.updated_at",
             [state.channel_id, *values, float(now)])
         self._conn.commit()
+
+    def _persist_global_locked(self, key: str, value: str,
+                               now: float) -> None:
+        if self._conn is None:
+            return
+        self._conn.execute(
+            "INSERT INTO rest_polling_global (key, value, updated_at)"
+            " VALUES (?, ?, ?)"
+            " ON CONFLICT(key) DO UPDATE SET"
+            " value = excluded.value,"
+            " updated_at = excluded.updated_at",
+            (key, value, float(now)))
+        self._conn.commit()
+
+    def _persist_self_fetch_backoff_locked(self, now: float) -> None:
+        self._persist_global_locked(
+            "self_fetch_next_allowed_at",
+            repr(float(self._global_next_allowed_at)), now)
+        self._persist_global_locked(
+            "self_fetch_error_since",
+            repr(float(self._global_error_since)), now)
+        self._persist_global_locked(
+            "self_fetch_consecutive_errors",
+            str(int(self._global_consecutive_errors)), now)
+        self._persist_global_locked(
+            "self_fetch_error_reason",
+            str(self._global_error_reason), now)
 
     def _persist_rate_limit_locked(self, now: float) -> None:
         if self._conn is None:
@@ -372,11 +464,19 @@ class RestPollingIngestor:
         with self._lock:
             channels = []
             missing = []
+            error_channels = []
+            fetch_unavailable_channels = []
             for cid in self._config.channel_ids:
                 state = self._channels[cid]
                 if state.status in ("permission_missing",
                                     "channel_not_found"):
                     missing.append(cid)
+                fetch_unavailable = self._fetch_unavailable(
+                    state.error_since, state.consecutive_errors, at)
+                if state.status == "error":
+                    error_channels.append(cid)
+                if fetch_unavailable:
+                    fetch_unavailable_channels.append(cid)
                 channels.append({
                     "channel_id": cid,
                     "status": state.status,
@@ -387,6 +487,11 @@ class RestPollingIngestor:
                     "last_success_at": state.last_success_at,
                     "next_allowed_at": state.next_allowed_at,
                     "consecutive_errors": state.consecutive_errors,
+                    "error_since": state.error_since,
+                    "backoff_remaining_seconds": max(
+                        0.0, state.next_allowed_at - at)
+                    if state.status == "error" else 0.0,
+                    "fetch_unavailable": fetch_unavailable,
                     "fetched_total": state.fetched_total,
                     "emitted_total": state.emitted_total,
                     "duplicates_total": state.duplicates_total,
@@ -422,6 +527,29 @@ class RestPollingIngestor:
                 "rate_limited_until": self._rate_limited_until,
                 "self_author_id_present": bool(self._self_author_id),
                 "permission_missing_channels": missing,
+                "error_channels": error_channels,
+                "fetch_unavailable_channels":
+                    fetch_unavailable_channels,
+                "error_backoff": {
+                    "base_seconds": float(
+                        self._config.error_backoff_base_seconds),
+                    "max_seconds": float(
+                        self._config.error_backoff_max_seconds),
+                    "jitter_ratio": float(
+                        self._config.error_backoff_jitter_ratio),
+                },
+                "self_fetch_backoff": {
+                    "consecutive_errors":
+                        self._global_consecutive_errors,
+                    "error_since": self._global_error_since,
+                    "reason_code": self._global_error_reason,
+                    "next_allowed_at": self._global_next_allowed_at,
+                    "backoff_remaining_seconds": max(
+                        0.0, self._global_next_allowed_at - at),
+                    "fetch_unavailable": self._fetch_unavailable(
+                        self._global_error_since,
+                        self._global_consecutive_errors, at),
+                },
                 "channels": channels,
             }
 
@@ -481,13 +609,99 @@ class RestPollingIngestor:
         state.status = status
         state.reason_code = reason_code
 
-    def _backoff_locked(self, state: _ChannelState, now: float) -> None:
+    def _fetch_unavailable(self, error_since: float,
+                           consecutive_errors: int,
+                           now: float) -> bool:
+        """取得失敗が検知遅れ上限以上続いているか（第286波）。
+
+        失敗中はメッセージの検知遅れ自体を測れないため、上限超の
+        遅れ（detection_delay_over_limit）だけでは長引く5xx・
+        通信失敗を捕捉できない。失敗継続時間が上限に達した時点で
+        rest_polling_degraded/fetch_unavailable として捕捉する。
+        """
+        return bool(consecutive_errors > 0 and error_since > 0
+                    and float(now) - float(error_since) >= float(
+                        self._config
+                        .detection_delay_limit_seconds))
+
+    def _backoff_wait_seconds(self, consecutive_errors: int) -> float:
+        """指数バックオフ待ち秒数（ジッタ込み・上限は硬い上限）。
+
+        名目値 = min(上限/(1+ジッタ率), 初期 × 2^(連続失敗-1))、
+        実待ち = 名目値 × (1-ジッタ率 .. 1+ジッタ率) の一様乱数。
+        ジッタ率0.25では名目値の帯が重ならず、待ちは失敗ごとに
+        必ず拡大し、上限600秒を超えない。
+        """
+        base = float(self._config.error_backoff_base_seconds)
+        cap = float(self._config.error_backoff_max_seconds)
+        jitter = float(self._config.error_backoff_jitter_ratio)
+        exponent = min(max(int(consecutive_errors) - 1, 0), 20)
+        nominal = min(cap / (1.0 + jitter), base * (2 ** exponent))
+        try:
+            unit = float(self._jitter_fn())
+        except Exception:
+            unit = 0.5
+        if not math.isfinite(unit):
+            unit = 0.5
+        unit = min(1.0, max(0.0, unit))
+        return nominal * (1.0 - jitter + 2.0 * jitter * unit)
+
+    def _backoff_locked(self, state: _ChannelState, now: float,
+                        reason_code: str = "",
+                        fetch_failure: bool = True) -> float:
+        """チャンネル単位バックオフを刻む。他チャンネルは続ける。"""
+        if fetch_failure and not state.error_since:
+            state.error_since = float(now)
         state.consecutive_errors += 1
-        wait = min(
-            float(self._config.error_backoff_max_seconds),
-            float(self._config.error_backoff_base_seconds)
-            * (2 ** (state.consecutive_errors - 1)))
+        wait = self._backoff_wait_seconds(state.consecutive_errors)
         state.next_allowed_at = float(now) + wait
+        self._emit_log({
+            "event": "edge.rest_polling.backoff",
+            "channel_id": state.channel_id,
+            "reason_code": reason_code or state.reason_code,
+            "consecutive_errors": state.consecutive_errors,
+            "wait_seconds": wait,
+            "next_allowed_at": state.next_allowed_at,
+            "provisional": PROVISIONAL,
+            "at": float(now)})
+        return wait
+
+    @staticmethod
+    def _clear_error_locked(state: _ChannelState) -> None:
+        state.consecutive_errors = 0
+        state.error_since = 0.0
+
+    def _global_backoff_locked(self, now: float,
+                               reason_code: str) -> float:
+        """@me取得失敗の全域バックオフ（チャンネルと同じ式）。"""
+        if not self._global_error_since:
+            self._global_error_since = float(now)
+        self._global_consecutive_errors += 1
+        self._global_error_reason = str(reason_code)
+        wait = self._backoff_wait_seconds(
+            self._global_consecutive_errors)
+        self._global_next_allowed_at = float(now) + wait
+        self._persist_self_fetch_backoff_locked(now)
+        self._emit_log({
+            "event": "edge.rest_polling.backoff",
+            "channel_id": "",
+            "reason_code": reason_code,
+            "consecutive_errors": self._global_consecutive_errors,
+            "wait_seconds": wait,
+            "next_allowed_at": self._global_next_allowed_at,
+            "provisional": PROVISIONAL,
+            "at": float(now)})
+        return wait
+
+    def _clear_global_error_locked(self, now: float) -> None:
+        if (self._global_consecutive_errors
+                or self._global_error_since
+                or self._global_next_allowed_at):
+            self._global_consecutive_errors = 0
+            self._global_error_since = 0.0
+            self._global_error_reason = ""
+            self._global_next_allowed_at = 0.0
+            self._persist_self_fetch_backoff_locked(now)
 
     def _record_delay_locked(self, state: _ChannelState,
                              delay: float) -> None:
@@ -510,21 +724,35 @@ class RestPollingIngestor:
             return True
         if self._global_next_allowed_at > now:
             summary["status"] = "backoff"
+            summary["backoff_remaining_seconds"] = \
+                self._global_next_allowed_at - float(now)
+            summary["consecutive_errors"] = \
+                self._global_consecutive_errors
             return False
         try:
             response = self._transport.get_current_user()
         except Exception as exc:
-            self._global_next_allowed_at = float(now) + float(
-                self._config.error_backoff_base_seconds)
+            reason = getattr(exc, "reason_code", "transport_error") \
+                if isinstance(exc, RestTransportError) \
+                else "transport_error"
+            wait = self._global_backoff_locked(now, reason)
             summary["status"] = "error"
             summary["error"] = type(exc).__name__
+            summary["reason_code"] = reason
+            summary["backoff_wait_seconds"] = wait
+            summary["consecutive_errors"] = \
+                self._global_consecutive_errors
             return False
         if response.status == 429:
+            # 429は全停止の所有であり、取得失敗バックオフと
+            # 二重に数えない（既存意味論不変）。
+            self._clear_global_error_locked(now)
             wait = self._enter_rate_limit_locked(response, now, "")
             summary["status"] = "rate_limited"
             summary["retry_after_seconds"] = wait
             return False
         if response.status in (401, 403):
+            self._clear_global_error_locked(now)
             self._auth_failed = True
             self._auth_failed_reason = (
                 "unauthorized" if response.status == 401
@@ -540,11 +768,18 @@ class RestPollingIngestor:
         payload = response.payload
         if response.status != 200 or not isinstance(payload, dict) \
                 or not payload.get("id"):
-            self._global_next_allowed_at = float(now) + float(
-                self._config.error_backoff_base_seconds)
+            # 5xx等の取得失敗は全域指数バックオフ（第286波）。
+            reason = f"http_{response.status}" \
+                if response.status != 200 else "invalid_response"
+            wait = self._global_backoff_locked(now, reason)
             summary["status"] = "error"
             summary["http_status"] = response.status
+            summary["reason_code"] = reason
+            summary["backoff_wait_seconds"] = wait
+            summary["consecutive_errors"] = \
+                self._global_consecutive_errors
             return False
+        self._clear_global_error_locked(now)
         self._self_author_id = str(payload["id"])
         return True
 
@@ -559,6 +794,11 @@ class RestPollingIngestor:
         - 403/404はそのチャンネルだけ権限不足として可視化し、
           permission_recheck_seconds後に再確認する。他チャンネルは
           続ける。
+        - 5xx・通信失敗（接続拒否・タイムアウト・DNS失敗等）は
+          そのチャンネルだけ指数バックオフ（初期30秒・2倍・上限
+          600秒・±25%ジッタ、設定可）で次回試行を遅らせ、連続
+          失敗回数と次回試行時刻を永続化する。成功でリセットし、
+          他チャンネルは続ける（第286波）。
         """
         at = float(self._now_fn() if now is None else now)
         summary: dict = {
@@ -568,6 +808,7 @@ class RestPollingIngestor:
             "stale_dropped": 0, "invalid": 0,
             "max_delay_seconds": None, "over_limit": 0,
             "permission_missing_channels": [],
+            "error_channels": [],
             "backlog_possible": False, "at": at,
         }
         with self._lock:
@@ -602,7 +843,8 @@ class RestPollingIngestor:
                 if stop_all:
                     break
             if summary["fetched"] or summary["status"] != "ok" \
-                    or summary["permission_missing_channels"]:
+                    or summary["permission_missing_channels"] \
+                    or summary["error_channels"]:
                 self._emit_log({
                     "event": "edge.rest_polling.cycle",
                     **{key: summary[key] for key in (
@@ -611,6 +853,7 @@ class RestPollingIngestor:
                         "duplicates", "stale_dropped", "invalid",
                         "max_delay_seconds", "over_limit",
                         "permission_missing_channels",
+                        "error_channels",
                         "backlog_possible")},
                     "detection_delay_limit_seconds": float(
                         self._config.detection_delay_limit_seconds),
@@ -639,16 +882,18 @@ class RestPollingIngestor:
                     state.channel_id, after_id=cursor_before,
                     limit=int(self._config.page_limit))
             except Exception as exc:
-                self._set_status_locked(
-                    state, "error",
-                    getattr(exc, "reason_code", "transport_error")
-                    if isinstance(exc, RestTransportError)
-                    else "transport_error", now)
+                reason = getattr(
+                    exc, "reason_code", "transport_error") \
+                    if isinstance(exc, RestTransportError) \
+                    else "transport_error"
+                self._set_status_locked(state, "error", reason, now)
                 summary["error"] = type(exc).__name__
-                self._backoff_locked(state, now)
+                summary["error_channels"].append(state.channel_id)
+                self._backoff_locked(state, now, reason)
                 self._persist_channel_locked(state, now)
                 return False
             if response.status == 429:
+                self._clear_error_locked(state)
                 wait = self._enter_rate_limit_locked(
                     response, now, state.channel_id)
                 self._set_status_locked(
@@ -660,6 +905,7 @@ class RestPollingIngestor:
                 self._persist_channel_locked(state, now)
                 return True
             if response.status == 401:
+                self._clear_error_locked(state)
                 self._auth_failed = True
                 self._auth_failed_reason = "unauthorized"
                 self._set_status_locked(
@@ -683,6 +929,7 @@ class RestPollingIngestor:
                     code,
                     "missing_access" if response.status == 403
                     else "unknown_channel")
+                self._clear_error_locked(state)
                 self._set_status_locked(
                     state,
                     "permission_missing" if response.status == 403
@@ -694,16 +941,21 @@ class RestPollingIngestor:
                 return False
             if response.status != 200 \
                     or not isinstance(response.payload, list):
-                self._set_status_locked(
-                    state, "error", f"http_{response.status}", now)
-                self._backoff_locked(state, now)
+                # 5xx（Discord側障害）とその他非200・不正応答は
+                # チャンネル単位指数バックオフの対象（第286波）。
+                reason = f"http_{response.status}" \
+                    if response.status != 200 \
+                    else "invalid_response"
+                self._set_status_locked(state, "error", reason, now)
+                summary["error_channels"].append(state.channel_id)
+                self._backoff_locked(state, now, reason)
                 self._persist_channel_locked(state, now)
                 return False
             page = response.payload
             state.fetched_total += len(page)
             summary["fetched"] += len(page)
             self._set_status_locked(state, "ok", "", now)
-            state.consecutive_errors = 0
+            self._clear_error_locked(state)
             state.next_allowed_at = 0.0
             state.last_success_at = float(now)
             if not self._consume_page_locked(
@@ -776,7 +1028,12 @@ class RestPollingIngestor:
                 self._set_status_locked(
                     state, "error", "sink_failed", now)
                 summary["error"] = type(exc).__name__
-                self._backoff_locked(state, now)
+                if state.channel_id not in summary["error_channels"]:
+                    summary["error_channels"].append(state.channel_id)
+                # sink失敗は取得失敗ではないため、degraded/
+                # fetch_unavailable の継続時間には数えない。
+                self._backoff_locked(
+                    state, now, "sink_failed", fetch_failure=False)
                 return False
             state.emitted_total += 1
             summary["emitted"] += 1
@@ -799,6 +1056,9 @@ class RestPollingIngestor:
 
 __all__ = [
     "DEFAULT_DETECTION_DELAY_LIMIT_SECONDS",
+    "DEFAULT_ERROR_BACKOFF_BASE_SECONDS",
+    "DEFAULT_ERROR_BACKOFF_JITTER_RATIO",
+    "DEFAULT_ERROR_BACKOFF_MAX_SECONDS",
     "DEFAULT_INTERVAL_SECONDS",
     "PROVISIONAL",
     "PROVISIONAL_DECISION",

@@ -8,6 +8,7 @@
 """
 import hashlib
 import json
+import socket
 import sqlite3
 import tempfile
 import threading
@@ -177,15 +178,19 @@ class RestPollingTestCase(unittest.TestCase):
         self.server.server_close()
         self.tmp.cleanup()
 
-    def make_ingestor(self, channels=(C1,), sink=None, **config_over):
+    def make_ingestor(self, channels=(C1,), sink=None,
+                      jitter_fn=lambda: 0.5, transport=None,
+                      db_path=None, **config_over):
         config = RestPollingConfig(
             channel_ids=tuple(channels), **config_over)
         ingestor = RestPollingIngestor(
             config,
-            transport=LocalRestTransport(self.base_url),
+            transport=transport if transport is not None
+            else LocalRestTransport(self.base_url),
             sink=sink if sink is not None else self.events.append,
-            db_path=self.db_path,
-            log=self.logs.append)
+            db_path=db_path if db_path is not None else self.db_path,
+            log=self.logs.append,
+            jitter_fn=jitter_fn)
         self.ingestors.append(ingestor)
         return ingestor
 
@@ -401,6 +406,242 @@ class TestPermissionAndRestart(RestPollingTestCase):
         summary = ingestor.poll_once(T0 + 120)
         self.assertEqual(summary["emitted"], 1)
         self.assertEqual(len(attempts), 2)
+
+
+class TestErrorBackoff(RestPollingTestCase):
+    """5xx・通信失敗のチャンネル単位指数バックオフ（第286波）。"""
+
+    def _channel(self, ingestor, now, index=0):
+        return ingestor.status(now)["channels"][index]
+
+    def test_5xx_backoff_expands_caps_and_resets_on_success(self):
+        ingestor = self.make_ingestor(channels=(C1, C2))
+        ingestor.poll_once(T0)
+        self.state.forced[C1] = [
+            (code, {"code": 0}, {})
+            for code in (500, 502, 503, 500, 502, 503)]
+        self.state.add(make_message(2, C2, created_at=T0 + 5))
+        waits = []
+        at = T0 + 30
+        for expected_errors in range(1, 7):
+            summary = ingestor.poll_once(at)
+            self.assertEqual(summary["error_channels"], [C1])
+            channel = self._channel(ingestor, at)
+            self.assertEqual(channel["status"], "error")
+            self.assertEqual(
+                channel["consecutive_errors"], expected_errors)
+            self.assertEqual(channel["error_since"], T0 + 30)
+            waits.append(channel["next_allowed_at"] - at)
+            at = channel["next_allowed_at"] + 1
+        # 初期30秒から2倍、上限600秒（ジッタ込み）で頭打ち。
+        self.assertEqual(waits, [30.0, 60.0, 120.0, 240.0,
+                                 480.0, 480.0])
+        # 他チャンネルは失敗中も取得を続けた。
+        self.assertEqual(
+            [e["channel_id"] for e in self.events], [C2])
+        # バックオフ待ちの周期は失敗チャンネルを叩かない。
+        before = self.state.request_count(C1)
+        summary = ingestor.poll_once(at - 100)
+        self.assertEqual(self.state.request_count(C1), before)
+        self.assertEqual(summary["skipped_channels"], 1)
+        # 失敗が検知遅れ上限（600秒）以上続けばdegraded捕捉対象。
+        status = ingestor.status(T0 + 631)
+        self.assertEqual(status["error_channels"], [C1])
+        self.assertEqual(
+            status["fetch_unavailable_channels"], [C1])
+        self.assertTrue(
+            status["channels"][0]["fetch_unavailable"])
+        self.assertEqual(status["error_backoff"], {
+            "base_seconds": 30.0, "max_seconds": 600.0,
+            "jitter_ratio": 0.25})
+        # 成功で連続失敗・失敗開始時刻・次回試行をリセットする。
+        summary = ingestor.poll_once(at)
+        self.assertEqual(summary["status"], "ok")
+        self.assertEqual(summary["error_channels"], [])
+        channel = self._channel(ingestor, at)
+        self.assertEqual(channel["status"], "ok")
+        self.assertEqual(channel["consecutive_errors"], 0)
+        self.assertEqual(channel["error_since"], 0.0)
+        self.assertEqual(channel["next_allowed_at"], 0.0)
+        backoff_logs = [log for log in self.logs
+                        if log["event"]
+                        == "edge.rest_polling.backoff"]
+        self.assertEqual(
+            [log["wait_seconds"] for log in backoff_logs], waits)
+        self.assertEqual(
+            [log["reason_code"] for log in backoff_logs],
+            ["http_500", "http_502", "http_503",
+             "http_500", "http_502", "http_503"])
+
+    def test_transport_failure_restart_continues_backoff(self):
+        calls = []
+
+        class FailingTransport:
+            def get_current_user(self):
+                return RestResponse(200, {"id": BOT_ID})
+
+            def get_channel_messages(self, channel_id, *,
+                                     after_id, limit):
+                calls.append(channel_id)
+                if channel_id == C1:
+                    raise RestTransportError("connection_refused")
+                return RestResponse(200, [])
+
+        ingestor = self.make_ingestor(
+            channels=(C1, C2), transport=FailingTransport())
+        summary = ingestor.poll_once(T0)
+        self.assertEqual(summary["error_channels"], [C1])
+        channel = self._channel(ingestor, T0)
+        self.assertEqual(channel["reason_code"],
+                         "connection_refused")
+        self.assertEqual(channel["next_allowed_at"], T0 + 30)
+        ingestor.close()
+        # 再起動後も次回試行時刻・連続失敗回数が継続し、期限前に
+        # 叩き直さない。他チャンネルは続ける。
+        reopened = self.make_ingestor(
+            channels=(C1, C2), transport=FailingTransport())
+        summary = reopened.poll_once(T0 + 10)
+        self.assertEqual(calls.count(C1), 1)
+        self.assertEqual(summary["skipped_channels"], 1)
+        summary = reopened.poll_once(T0 + 31)
+        self.assertEqual(calls.count(C1), 2)
+        channel = self._channel(reopened, T0 + 31)
+        self.assertEqual(channel["consecutive_errors"], 2)
+        self.assertEqual(channel["error_since"], T0)
+        self.assertEqual(channel["next_allowed_at"], T0 + 31 + 60)
+
+    def test_jitter_bounds_and_hard_cap(self):
+        for unit, expected in ((0.0, 22.5), (1.0, 37.5)):
+            ingestor = self.make_ingestor(
+                jitter_fn=lambda unit=unit: unit,
+                db_path=str(Path(self.tmp.name)
+                            / f"jitter-{unit}.db"))
+            ingestor.poll_once(T0)
+            self.state.forced[C1] = [(500, {"code": 0}, {})]
+            ingestor.poll_once(T0 + 30)
+            channel = self._channel(ingestor, T0 + 30)
+            self.assertEqual(
+                channel["next_allowed_at"] - (T0 + 30), expected)
+            ingestor.close()
+        # ジッタ上限でも待ちはmax_secondsを超えない。
+        ingestor = self.make_ingestor(
+            jitter_fn=lambda: 1.0,
+            db_path=str(Path(self.tmp.name) / "jitter-cap.db"),
+            error_backoff_base_seconds=300.0,
+            error_backoff_max_seconds=600.0)
+        ingestor.poll_once(T0)
+        self.state.forced[C1] = [(500, {"code": 0}, {}),
+                                 (500, {"code": 0}, {})]
+        ingestor.poll_once(T0 + 30)
+        channel = self._channel(ingestor, T0 + 30)
+        self.assertEqual(channel["next_allowed_at"], T0 + 30 + 375)
+        ingestor.poll_once(T0 + 406)
+        channel = self._channel(ingestor, T0 + 406)
+        self.assertEqual(channel["next_allowed_at"], T0 + 406 + 600)
+
+    def test_429_and_401_semantics_unchanged_after_errors(self):
+        ingestor = self.make_ingestor()
+        ingestor.poll_once(T0)
+        self.state.forced[C1] = [(500, {"code": 0}, {}),
+                                 (429, {"retry_after": 120.0}, {})]
+        ingestor.poll_once(T0 + 30)
+        self.assertEqual(
+            self._channel(ingestor, T0 + 30)["consecutive_errors"],
+            1)
+        summary = ingestor.poll_once(T0 + 61)
+        self.assertEqual(summary["status"], "rate_limited")
+        channel = self._channel(ingestor, T0 + 61)
+        # 429は全停止の所有であり、取得失敗として二重に数えない。
+        self.assertEqual(channel["consecutive_errors"], 0)
+        self.assertEqual(channel["error_since"], 0.0)
+        before = self.state.request_count()
+        ingestor.poll_once(T0 + 100)
+        self.assertEqual(self.state.request_count(), before)
+        summary = ingestor.poll_once(T0 + 182)
+        self.assertEqual(summary["status"], "ok")
+        # 401も同様に認証失敗の所有で、自動再試行しない。
+        self.state.forced[C1] = [(500, {"code": 0}, {}),
+                                 (401, {"code": 0}, {})]
+        ingestor.poll_once(T0 + 212)
+        summary = ingestor.poll_once(T0 + 243)
+        self.assertEqual(summary["status"], "auth_failed")
+        channel = self._channel(ingestor, T0 + 243)
+        self.assertEqual(channel["consecutive_errors"], 0)
+        before = self.state.request_count()
+        ingestor.poll_once(T0 + 400)
+        self.assertEqual(self.state.request_count(), before)
+
+    def test_self_fetch_backoff_exponential_and_persisted(self):
+        me_calls = []
+
+        class MeFailingTransport:
+            def get_current_user(self):
+                me_calls.append(1)
+                if len(me_calls) <= 2:
+                    return RestResponse(503, {"code": 0})
+                return RestResponse(200, {"id": BOT_ID})
+
+            def get_channel_messages(self, channel_id, *,
+                                     after_id, limit):
+                return RestResponse(200, [])
+
+        ingestor = self.make_ingestor(
+            transport=MeFailingTransport())
+        summary = ingestor.poll_once(T0)
+        self.assertEqual(summary["status"], "error")
+        self.assertEqual(summary["reason_code"], "http_503")
+        self.assertEqual(summary["backoff_wait_seconds"], 30.0)
+        summary = ingestor.poll_once(T0 + 10)
+        self.assertEqual(summary["status"], "backoff")
+        self.assertEqual(len(me_calls), 1)
+        ingestor.close()
+        reopened = self.make_ingestor(
+            transport=MeFailingTransport())
+        summary = reopened.poll_once(T0 + 20)
+        self.assertEqual(summary["status"], "backoff")
+        self.assertEqual(len(me_calls), 1)
+        summary = reopened.poll_once(T0 + 31)
+        self.assertEqual(summary["backoff_wait_seconds"], 60.0)
+        self.assertEqual(summary["consecutive_errors"], 2)
+        summary = reopened.poll_once(T0 + 92)
+        self.assertEqual(summary["status"], "ok")
+        self_fetch = reopened.status(T0 + 92)["self_fetch_backoff"]
+        self.assertEqual(self_fetch["consecutive_errors"], 0)
+        self.assertEqual(self_fetch["error_since"], 0.0)
+
+    def test_transport_reason_classification(self):
+        cases = [
+            (urllib.error.URLError(
+                ConnectionRefusedError("refused")),
+             "connection_refused"),
+            (urllib.error.URLError(
+                socket.gaierror("name resolution")),
+             "dns_failure"),
+            (TimeoutError("timed out"), "timeout"),
+            (ConnectionResetError("reset"), "connection_reset"),
+        ]
+        for exc, expected in cases:
+            def opener(request, timeout=None, exc=exc):
+                raise exc
+            client = DiscordRestClient(
+                token_env="TEST_DISCORD_TOKEN",
+                environ={"TEST_DISCORD_TOKEN": "test-only-dummy"},
+                opener=opener)
+            with self.assertRaises(RestTransportError) as caught:
+                client.get_channel_messages(
+                    C1, after_id="123456789", limit=100)
+            self.assertEqual(caught.exception.reason_code, expected)
+
+    def test_backoff_config_validation(self):
+        for over in (
+                {"error_backoff_base_seconds": 0},
+                {"error_backoff_base_seconds": 700.0,
+                 "error_backoff_max_seconds": 600.0},
+                {"error_backoff_max_seconds": 90000.0},
+                {"error_backoff_jitter_ratio": 0.6},
+                {"error_backoff_jitter_ratio": -0.1}):
+            with self.assertRaises(ValueError):
+                RestPollingConfig(channel_ids=(C1,), **over)
 
 
 class TestNormalizeAndConfig(unittest.TestCase):
@@ -696,6 +937,62 @@ class TestRestPollingEscalationWiring(RestPollingTestCase):
             self.assertEqual(
                 service.status()["edge_escalation"]["active"],
                 ["rest_polling_auth_failed"])
+        finally:
+            service.stop()
+
+    def test_prolonged_fetch_failure_reports_degraded(self):
+        # 5xxが検知遅れ上限以上続くと、遅れ自体を測れなくても
+        # rest_polling_degraded/fetch_unavailable で捕捉され、
+        # 取得成功で解消する（第286波）。
+        workdir = self.tmp.name
+        config = make_service_config(
+            workdir, rest_polling={"enabled": True,
+                                   "channels": [C1],
+                                   "interval_seconds": 30})
+        service = build_edge_service(
+            config, environ=ENV, log=lambda payload: None,
+            rest_transport=LocalRestTransport(self.base_url))
+        try:
+            service._rest_polling_tick(T0)
+            self.state.forced[C1] = [(500, {"code": 0}, {})] * 5
+            at = T0 + 30
+            for _ in range(5):
+                summary = service._rest_polling_tick(at)
+                self.assertEqual(summary["error_channels"], [C1])
+                channel = service.rest_poller.status(at)[
+                    "channels"][0]
+                at = channel["next_allowed_at"] + 1
+            error_since = channel["error_since"]
+            self.assertEqual(error_since, T0 + 30)
+            # 上限到達前はdegraded未発生（バックオフで吸収）。
+            self.assertNotIn(
+                ("rest_polling_degraded", "active",
+                 "fetch_unavailable"),
+                self._escalation_rows(workdir))
+            # バックオフ待ち（試行なし）の周期でも時刻経過で捕捉。
+            service._rest_polling_tick(error_since + 601)
+            self.assertEqual(self._escalation_rows(workdir)[-1], (
+                "rest_polling_degraded", "active",
+                "fetch_unavailable"))
+            metrics = service._rest_polling_metrics()
+            self.assertEqual(
+                metrics["rest_polling_error_channels"], 1)
+            self.assertGreaterEqual(
+                metrics["rest_polling_max_consecutive_errors"], 5)
+            status = service.rest_polling_status(error_since + 601)
+            self.assertEqual(
+                status["fetch_unavailable_channels"], [C1])
+            self.assertEqual(
+                status["error_backoff_base_seconds"], 30.0)
+            self.assertEqual(
+                status["error_backoff_max_seconds"], 600.0)
+            # 次回試行で成功すれば解消し、連続失敗もリセット。
+            summary = service._rest_polling_tick(at)
+            self.assertEqual(summary["status"], "ok")
+            self.assertEqual(self._escalation_rows(workdir)[-1], (
+                "rest_polling_degraded", "resolved", "recovered"))
+            channel = service.rest_poller.status(at)["channels"][0]
+            self.assertEqual(channel["consecutive_errors"], 0)
         finally:
             service.stop()
 
