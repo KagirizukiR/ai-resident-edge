@@ -244,6 +244,21 @@ class PinnedFactRegistry:
                 (channel_id,)).fetchall()
             return tuple(self._candidate(int(r[0])) for r in rows)
 
+    def pending_candidates_for_subject(
+            self, subject_id: str, now: float) -> tuple[dict, ...]:
+        """本人の確認待ち候補（古い順）。確認質問への回答照合用。
+
+        提示先が本人DMの場合、回答は申告チャンネル以外から来るため
+        チャンネルではなく主体で引く。
+        """
+        self._expire(now)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id FROM pinned_candidates WHERE subject_id = ?"
+                " AND status = 'pending' ORDER BY id",
+                (str(subject_id),)).fetchall()
+            return tuple(self._candidate(int(r[0])) for r in rows)
+
     def _expire(self, now: float) -> None:
         with self._lock:
             self._conn.execute(

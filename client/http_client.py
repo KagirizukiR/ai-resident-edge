@@ -28,6 +28,8 @@ TransportError(code="tls_certificate_invalid", retryable=False) と
   時刻窓と使用済みnonceの拒否はサーバ側が行う。
 - 冪等: decide/ackの冪等キーはrequest_idである。
 - ack返却: send_ack は ack outbox のtransport面としてそのまま使える。
+- 機械署名: handle_mechanical_confirmation は固定事実の確認質問
+  （定型文だけ）の署名面であり、確認質問レーンへそのまま注入できる。
 - heartbeat: send_heartbeat は集計メトリクスだけを送る。本文は送らない。
 """
 from __future__ import annotations
@@ -197,6 +199,26 @@ class HttpCoreClient:
             "delivery_action": delivery_action,
         }
         result = self._post("/v1/decide", tenant_id, token, payload)
+        return instruction_from_dict(result["instruction"])
+
+    def handle_mechanical_confirmation(
+            self, *, tenant_id: str, token: str, request_id: str,
+            destination: str, text: str,
+            now: float | None = None) -> WireInstruction:
+        """固定事実の確認質問（定型文だけ）への機械署名面。
+
+        integration.pinned_lane.MechanicalGatewayClient と同形。
+        LLM・自由意志・上限予約を通らず、定型でない文面はCoreが
+        拒否する。配送結果は ack outbox 経由で /v1/ack へ返す。
+        """
+        result = self._post("/v1/mechanical-confirmation",
+                            tenant_id, token, {
+                                "request_id": request_id,
+                                "destination": destination,
+                                "text": text,
+                                "now": float(self._now_fn()
+                                             if now is None else now),
+                            })
         return instruction_from_dict(result["instruction"])
 
     def handle_ack(self, *, tenant_id: str, token: str, request_id: str,

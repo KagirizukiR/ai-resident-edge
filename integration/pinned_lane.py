@@ -20,6 +20,16 @@ import しない。ゲートウェイ到達は注入されたクライアント�
 登録予算超過（件数・文字数）で確定が閉じた場合は、メタデータだけを
 budget_alert_sink へ渡す。実配送（運用通知）は注入先（ops側）が担い、
 本モジュールは外部送信しない。
+
+機械署名が成立した提示は、配送・拒否のどちらでも ack_sink 経由で
+ack outbox へ結果を預け、Core側に配送結果不明の滞留を作らない
+（通常経路 integration.adapter と同じ契約）。署名前に閉じた提示
+（候補失効・Core未設定・署名要求自体の失敗）はCoreに冪等記録が
+無いためackを返さない。
+
+入口は handle_message: 通常発言を機械判定して提案し、確認質問への
+定型回答（「登録してよい」／「解除してよい」）は本人の確認待ち候補
+のうち最も古い一致分を確定する。機械経路にLLMは置かない。
 """
 from __future__ import annotations
 
@@ -29,6 +39,7 @@ from edge.contracts import Instruction as EdgeInstruction
 from edge.contracts import verify_signature
 from edge.egress import Egress
 from edge.guard import Guard
+from edge.pinned_classifier import classify
 from edge.pinned_delivery import ConfirmationDeliveryLane
 from edge.pinned_registration import PinnedFactRegistry
 from shared.wire import (PinnedRegistrationBudgetExceededError,
@@ -46,6 +57,16 @@ class MechanicalGatewayClient(Protocol):
 
 BudgetAlertSink = Callable[[dict], None]
 
+# ackをack outboxへ渡す受け口。(request_id, ok, status, attempts, now)
+# integration.adapter.AckSink と同形であり、AckOutbox.enqueue を
+# そのまま渡せる。
+AckSink = Callable[[str, bool, str, int, float], None]
+
+# 確認質問（shared.wire 定型文）が指示する回答文。完全一致だけを
+# 確定として扱い、自由文から同意を推測しない。
+CONFIRM_ANSWER = "登録してよい"
+UNPIN_ANSWER = "解除してよい"
+
 
 class PinnedConfirmationLane:
     """確認質問の提示と確定/棄却を束ねる接続役。stateは持たない。"""
@@ -56,7 +77,8 @@ class PinnedConfirmationLane:
                  egress: Egress, guard: Guard,
                  verify_public_key: bytes | str,
                  tenant_id: str, token: str,
-                 budget_alert_sink: BudgetAlertSink | None = None) -> None:
+                 budget_alert_sink: BudgetAlertSink | None = None,
+                 ack_sink: AckSink | None = None) -> None:
         self._registry = registry
         self._delivery = delivery
         self._core = core
@@ -66,6 +88,43 @@ class PinnedConfirmationLane:
         self._tenant_id = tenant_id
         self._token = token
         self._budget_alert_sink = budget_alert_sink
+        self._ack_sink = ack_sink
+
+    # -- 入口: 通常発言の提案と確認質問への回答 -------------------------
+    def handle_message(self, channel_id: str, author_id: str,
+                       text: str, now: float) -> dict:
+        """入口配線用: 1発言を機械判定し、必要なら提案／確定する。
+
+        - 定型回答は、本人の確認待ち候補のうち種別（pin/unpin）が
+          一致する最も古い1件を確定する。一致が無ければ何もしない
+          （通常発言として扱い、同意を推測しない）。
+        - それ以外は本人申告として機械判定し、reject（通常発言）は
+          監査台帳へ残さず閉じる。auto/confirm だけ registry へ渡す。
+        戻り値はメタデータのみで本文を含まない。
+        """
+        body = (text or "").strip()
+        if body in (CONFIRM_ANSWER, UNPIN_ANSWER):
+            kind = "pin" if body == CONFIRM_ANSWER else "unpin"
+            pending = [c for c in
+                       self._registry.pending_candidates_for_subject(
+                           author_id, now)
+                       if c["kind"] == kind]
+            if not pending:
+                return {"decision": "no_pending_candidate",
+                        "candidate_id": None, "delivery": None}
+            result = self.confirm(int(pending[0]["id"]), author_id, now)
+            return {**result, "delivery": None}
+        verdict = classify(body, actor_role="self")
+        if verdict.decision == "reject":
+            return {"decision": "reject", "category": verdict.category,
+                    "candidate_id": None, "delivery": None}
+        return self.propose(channel_id, author_id, author_id, body, now)
+
+    def _record_ack(self, request_id: str, ok: bool, status: str,
+                    attempts: int, now: float) -> None:
+        if self._ack_sink is not None:
+            # ack outboxへ預ける。Coreへの実返却はワーカーが行う。
+            self._ack_sink(request_id, ok, status, attempts, now)
 
     # -- 提案から即時提示まで ------------------------------------------
     def propose(self, channel_id: str, proposer_id: str,
@@ -115,7 +174,10 @@ class PinnedConfirmationLane:
             request_id=request_id, destination=row["destination"],
             text=prompt, now=now)
         if instruction.action.value != "speak":
-            # 同一提示の署名済み再要求（冪等で沈黙が返る）。提示済み扱い。
+            # 同一提示の署名済み再要求（冪等で沈黙が返る）。提示済み
+            # 扱いとし、ackも返してCore側の滞留を閉じる（再送ackは
+            # Core側で duplicate として数えるだけ）。
+            self._record_ack(request_id, True, "duplicate", 0, now)
             return "delivered"
         edge_instruction = EdgeInstruction(
             instruction_id=instruction.instruction_id,
@@ -131,11 +193,17 @@ class PinnedConfirmationLane:
             estimated_yen=instruction.estimated_yen,
             signature=instruction.signature)
         if not verify_signature(edge_instruction, self._verify_public_key):
+            self._record_ack(request_id, False,
+                             "rejected:core_bad_signature", 0, now)
             return "bad_signature"
         verdict = self._guard.verify_mechanical(edge_instruction, now)
         if not verdict.allowed:
+            self._record_ack(request_id, False,
+                             f"rejected:{verdict.reason}", 0, now)
             return f"guard:{verdict.reason}"
         ack = self._egress.deliver(edge_instruction, now)
+        self._record_ack(request_id, ack.ok, ack.status,
+                         ack.attempts, now)
         if ack.ok and ack.status in ("delivered", "duplicate"):
             return "delivered"
         return f"egress:{ack.status}"

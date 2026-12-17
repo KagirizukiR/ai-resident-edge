@@ -45,6 +45,12 @@ LocalTranscriber（Silero VAD＋faster-whisper、ローカル実行・
 文字起こしモデルのいずれかが欠けても同様に理由付きで無効化し、
 テキスト経路だけを続ける（合格扱いにしない）。
 
+固定事実の確認質問レーンもこの入口が組み立てる: テキストチャンネル
+の人間発言を上限付きキューへ積み、常駐ワーカーが機械判定
+（integration.pinned_lane.handle_message、LLMなし）で提案・確定し、
+確認質問は機械署名→guard→単一egressで提示、配送結果は ack outbox
+経由でCoreへ返す。再提示（1日後・3日後）も同じ周期タスクが回す。
+
 同意導線（``edge.consent_guide``）もこの入口が組み立てる: 同意案内
 チャンネルでの明示操作（ボタン custom_id／リアクション／コマンド）
 だけを候補抽出し、18歳以上確認が取れた付与だけを同意記録SQLへ
@@ -106,12 +112,15 @@ from edge.egress import Egress
 from edge.guard import Guard
 from edge.memory import MemoryStore
 from edge.observe import HeartbeatSender
+from edge.pinned_delivery import ConfirmationDeliveryLane
+from edge.pinned_registration import PinnedFactRegistry
 from edge.transcribe_local import (FasterWhisperBackend, LocalTranscriber,
                                    SileroVadOnnxBackend,
                                    pcm16_stereo_48k_to_mono_16k)
 from edge.voice import VOICE_CONSENT_SCOPE, VoicePipeline, VoiceSegment
 from integration.adapter import IntegrationAdapter
 from integration.event_pipeline import EventPipeline
+from integration.pinned_lane import PinnedConfirmationLane
 from integration.resident_worker import ResidentWorker
 from integration.worker import AckOutbox, PendingWorker
 from shared.config import ConfigError, load_config, require
@@ -660,6 +669,28 @@ class EdgeService:
         self.pipeline = EventPipeline(
             self.adapter, on_result=self._on_result)
         self._pipeline = self.pipeline
+        # 固定事実の確認質問レーン。候補・配送台帳は同一DBの別
+        # テーブルで各部品が所有し、配送結果は通常経路と同じ
+        # ack outbox へ預けてCoreへ返す。発言の機械判定はGateway
+        # 受信を塞がないよう上限付きキュー＋常駐ワーカーで行う。
+        self.pinned_registry = PinnedFactRegistry(
+            self.memory, db_path=self.db_path)
+        self.pinned_delivery = ConfirmationDeliveryLane(
+            db_path=self.db_path)
+        self.pinned_lane = PinnedConfirmationLane(
+            registry=self.pinned_registry,
+            delivery=self.pinned_delivery,
+            core=self.core_client, egress=self.egress,
+            guard=self.guard, verify_public_key=public_keys,
+            tenant_id=self.tenant_id, token=tenant_token,
+            ack_sink=self.ack_outbox.enqueue)
+        self._pinned_queue: list[dict] = []
+        self._pinned_seen: dict[str, None] = {}
+        self._pinned_lock = threading.Lock()
+        self._pinned_counts = {"queued": 0, "handled": 0,
+                               "confirmed": 0, "presented": 0,
+                               "dropped": 0}
+        self._self_author_id = str(edge.get("self_author_id", "") or "")
         # VC経路の組み立て。無効時（トークン未設定等）も同意記録・
         # 同意判定・文字起こし接続点は組み立て、Discord VCへの
         # 接続と受信sink取り付けだけを行わない。
@@ -733,6 +764,7 @@ class EdgeService:
         self.worker.add_task("heartbeat", min(self._interval, 5.0),
                              self._heartbeat_tick)
         self.worker.add_task("kill_switch", 1.0, self._sync_kill_switch)
+        self.worker.add_task("pinned", 1.0, self._pinned_tick)
         if self.egress_mode == "mock":
             self.worker.add_task("mock_inbox", 0.5, self._poll_mock_inbox)
         if self.voice_buffer is not None:
@@ -758,6 +790,9 @@ class EdgeService:
                 "granted"] if self.consent_flow is not None else 0,
             "consent_revoked": self.consent_flow.stats()["counts"][
                 "revoked"] if self.consent_flow is not None else 0,
+            "pinned_queued": len(self._pinned_queue),
+            "pinned_confirmed": self._pinned_counts["confirmed"],
+            "pinned_presented": self._pinned_counts["presented"],
         }
 
     def status(self) -> dict:
@@ -778,6 +813,8 @@ class EdgeService:
             "voice": self.voice_status(),
             "consent_flow": self.consent_flow.stats()
             if self.consent_flow is not None else {},
+            "pinned": {**self._pinned_counts,
+                       "queue": len(self._pinned_queue)},
             "customer_status": {
                 "enabled": self.status_settings["enabled"],
                 "host": self.status_settings["host"],
@@ -968,6 +1005,74 @@ class EdgeService:
     def _on_consent_event(self, event: dict) -> dict:
         return self.handle_consent_event(event)
 
+    # -- 固定事実の確認質問レーン ---------------------------------------
+    def _enqueue_pinned(self, event: dict) -> None:
+        """人間発言を固定事実の機械判定キューへ積む（本文は保持しない
+        形では判定できないため、キュー内だけに置き処理後に捨てる）。
+
+        対象はテキストチャンネルの人間発言だけ。同意案内チャンネル・
+        bot・自分・文字起こし候補は対象外。再配送された同一event_idは
+        二重に提案しない（直近4096件の写しで判定）。
+        """
+        channel_id = str(event.get("channel_id", ""))
+        author_id = str(event.get("author_id", ""))
+        text = str(event.get("text", "") or "").strip()
+        if channel_id not in self.text_channels or not author_id \
+                or not text or event.get("is_bot") \
+                or str(event.get("kind", "")) == "voice_transcript":
+            return
+        if self._self_author_id and author_id == self._self_author_id:
+            return
+        event_id = str(event.get("event_id", ""))
+        with self._pinned_lock:
+            if event_id and event_id in self._pinned_seen:
+                return
+            if len(self._pinned_queue) >= 100:
+                self._pinned_counts["dropped"] += 1
+                return
+            if event_id:
+                self._pinned_seen[event_id] = None
+                while len(self._pinned_seen) > 4096:
+                    self._pinned_seen.pop(next(iter(self._pinned_seen)))
+            self._pinned_queue.append({
+                "channel_id": channel_id, "author_id": author_id,
+                "text": text})
+            self._pinned_counts["queued"] += 1
+
+    def _pinned_tick(self, now: float) -> dict:
+        """キュー内の発言を機械判定し、期限の来た確認質問を提示する。"""
+        with self._pinned_lock:
+            batch = self._pinned_queue[:50]
+            del self._pinned_queue[:len(batch)]
+        handled = 0
+        for item in batch:
+            try:
+                result = self.pinned_lane.handle_message(
+                    item["channel_id"], item["author_id"],
+                    item["text"], now)
+            except Exception as exc:  # 1件の失敗で後続を止めない
+                self._log({"event": "edge.pinned.error",
+                           "error": type(exc).__name__, "at": now})
+                continue
+            handled += 1
+            if result.get("decision") == "confirmed":
+                self._pinned_counts["confirmed"] += 1
+            if result.get("decision") != "reject":
+                delivery = result.get("delivery") or {}
+                self._log({
+                    "event": "edge.pinned.result",
+                    "decision": str(result.get("decision", "")),
+                    "category": str(result.get("category") or ""),
+                    "candidate_id": result.get("candidate_id"),
+                    "delivery_outcome": str(
+                        delivery.get("outcome", "")),
+                    "at": now})
+        presented = self.pinned_lane.tick(now)
+        self._pinned_counts["handled"] += handled
+        self._pinned_counts["presented"] += len(presented)
+        return {"handled": handled, "presented": len(presented),
+                "queue": len(self._pinned_queue)}
+
     def _route_event(self, event: dict,
                      now: float | None = None) -> str:
         """同意操作なら同意導線へ、それ以外は生成パイプラインへ。"""
@@ -976,6 +1081,7 @@ class EdgeService:
             result = self.handle_consent_event(event, now=now)
             if result.get("handled"):
                 return "consent"
+        self._enqueue_pinned(event)
         if self._pipeline is not None:
             self._pipeline.submit(event, now=now)
             return "pipeline"
@@ -1536,7 +1642,8 @@ class EdgeService:
         status["pipeline_stopped"] = pipeline_stopped
         closers = [self.extractor.close, self.memory.close,
                    self.consent.close, self.egress.close,
-                   self.ack_outbox.close]
+                   self.ack_outbox.close, self.pinned_registry.close,
+                   self.pinned_delivery.close_db]
         if self.consent_flow is not None:
             closers.append(self.consent_flow.close)
         for closer in closers:

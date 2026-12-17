@@ -67,6 +67,15 @@ class Prepared:
     candidate: Candidate
     context: ContextPacket
     consent_ok: bool
+    # 前回活動（人間の発言／自分の配送）からこの候補までの間隔（時間）。
+    # prepare時点で確定させ、pending再試行でも同じ値を1回だけ使う
+    # （再試行のたびに間隔を再計測して回復を二重計上しない）。
+    hours_since_activity: float = 0.0
+    # 候補の活動時刻（イベント時刻系）と検知時刻。配送を活動として
+    # 記録する際、処理遅延をイベント時刻系へ写して次候補との間隔を
+    # 同じ時刻系で測る。
+    activity_at: float = 0.0
+    prepared_at: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -146,6 +155,9 @@ class IntegrationAdapter:
         # 従来どおり rejected として閉じる。実配送は注入先（ops側）。
         self._budget_alert_sink = budget_alert_sink
         self._consecutive: dict[str, int] = {}
+        # チャンネルごとの最終活動時刻（人間の発言・自分の配送）。
+        # hours_since_activity の実測元であり、本文は持たない。
+        self._last_activity_at: dict[str, float] = {}
         self._pending: list[_PendingEntry] = []
         self._pending_ids: set[str] = set()
         self._pending_dead: list[dict] = []
@@ -174,6 +186,20 @@ class IntegrationAdapter:
             return Result("ignored", "no_candidate")
         candidate = candidates[0]
 
+        # 活動間隔の実測: 前回活動からこの発言までの空白を時間で測る。
+        # 発言時刻が使える範囲ならそれを、無ければ検知時刻を使う。
+        # 初回（前回活動なし）は0とし、起動直後に回復・寂しさを
+        # 捏造しない。時刻が巻き戻る入力でも負値にはしない。
+        event_at = candidate.created_at
+        if not (0.0 < event_at <= now + 300.0):
+            event_at = now
+        previous = self._last_activity_at.get(candidate.channel_id)
+        hours_since_activity = (
+            max(0.0, event_at - previous) / 3600.0
+            if previous is not None else 0.0)
+        self._last_activity_at[candidate.channel_id] = max(
+            event_at, previous or event_at)
+
         # 人間の発言で連続投稿カウントを戻す（Edge guardと写しを同期）。
         self._guard.note_human_activity(candidate.channel_id)
         self._consecutive[candidate.channel_id] = 0
@@ -193,7 +219,9 @@ class IntegrationAdapter:
                             candidate.text, candidate.created_at)
         context = self._memory.context_for(candidate, now)
         return Prepared(candidate=candidate, context=context,
-                        consent_ok=consent_ok)
+                        consent_ok=consent_ok,
+                        hours_since_activity=hours_since_activity,
+                        activity_at=event_at, prepared_at=now)
 
     def _consent_ok(self, candidate: Candidate) -> bool:
         if candidate.kind == "voice_transcript":
@@ -212,6 +240,7 @@ class IntegrationAdapter:
         signals = Signals(
             mentioned=candidate.kind == "mention",
             is_reply=candidate.kind == "reply",
+            hours_since_activity=prepared.hours_since_activity,
             consecutive_posts=self._consecutive.get(candidate.channel_id, 0),
             importance=max(0.0, min(1.0, candidate.priority / 100.0)),
         )
@@ -302,6 +331,15 @@ class IntegrationAdapter:
             self._guard.note_posted(candidate.channel_id, now)
             self._consecutive[candidate.channel_id] = \
                 self._consecutive.get(candidate.channel_id, 0) + 1
+            # 自分の配送も活動として記録し、次の候補までの空白を測る。
+            if prepared.activity_at > 0.0:
+                activity_at = prepared.activity_at + max(
+                    0.0, now - prepared.prepared_at)
+            else:
+                activity_at = now
+            previous = self._last_activity_at.get(candidate.channel_id)
+            self._last_activity_at[candidate.channel_id] = max(
+                activity_at, previous or activity_at)
             self._memory.record(candidate.channel_id, self._self_author_id,
                                 edge_instruction.text, now)
 

@@ -118,7 +118,11 @@ heartbeat、定期生成の標準構成を組み立てる。停止信号
 通らない）→署名検証→`guard.verify_mechanical`（kill switch・宛先
 契約。本人申告は申告チャンネル、第三者申告は本人DMだけ）→egress
 の単一経路で配送する。再提示は発生直後・1日後・3日後の最大3回、
-候補失効（7日）後は提示しない。
+候補失効（7日）後は提示しない。機械署名はHTTP transport
+（`POST /v1/mechanical-confirmation`）でも到達でき、入口
+（`tools.run_service`）が発言キュー→機械判定（提案・定型回答の
+確定）→提示→ack outbox返却までを配線する。署名成立後の配送・
+拒否はどちらもack/nackを返し、Core側に結果不明の滞留を作らない。
 
 固定事実が文脈予算に収まらず生成が閉じた場合と、登録上限超過で
 確定が閉じた場合は、メタデータだけ（件数・必要量・予算。本文なし）
@@ -127,9 +131,6 @@ heartbeat、定期生成の標準構成を組み立てる。停止信号
 dispatcher の dedupe 窓で行う。
 
 ## 未実装範囲
-
-- 確認質問の機械署名のHTTP transport（`handle_mechanical_confirmation`
-  は同一プロセス面まで。HTTPクライアント/サーバへの追加は実接続時）。
 
 - 本番通信経路のTLS終端と接続再試行の高度化。HTTP transport雛形は
   localhost限定・平文まで実装済み（上記TLS境界を参照）。
