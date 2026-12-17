@@ -10,6 +10,8 @@ from .guard import Guard
 from .memory import MemoryStore
 from .observe import HeartbeatSender, PermissionPreflight
 from .resource_metrics import ResourceSampler
+from .rest_polling import (RestPollingConfig, RestPollingIngestor,
+                           normalize_rest_message)
 from .retention import RetentionPolicy, RetentionSweeper
 from .transcribe_local import (FasterWhisperBackend, LocalTranscriber,
                                SileroVadOnnxBackend, TranscriptResult)
@@ -21,8 +23,10 @@ __all__ = ["CandidateExtractor", "ConsentStore", "ConsentVoiceBuffer",
            "FasterWhisperBackend", "GatewayHealth", "Guard",
            "HeartbeatSender",
            "LocalTranscriber", "MemoryStore", "MockDiscordTransport",
-           "PermissionPreflight", "ResourceSampler", "RetentionPolicy",
-           "RetentionSweeper",
+           "PermissionPreflight", "ResourceSampler",
+           "RestPollingConfig", "RestPollingIngestor",
+           "RetentionPolicy", "RetentionSweeper",
+           "normalize_rest_message",
            "SileroVadOnnxBackend", "TranscriptResult",
            "TranscriptionRequest", "UpdateManager", "VoicePipeline",
            "VoiceSegment", "make_sender", "normalize_gateway_event"]

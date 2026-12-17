@@ -48,6 +48,10 @@ ALLOWLIST: dict[str, tuple[frozenset[str], str]] = {
     "edge/tests/test_consent_status_wiring.py": (
         frozenset({"http"}),
         "loopback状態表示サーバへのテスト用クライアント"),
+    "edge/tests/test_rest_polling.py": (
+        frozenset({"http", "urllib"}),
+        "127.0.0.1モックRESTサーバとテスト用transportだけ。"
+        "実Discordへの接続・実トークン使用はしない"),
     "tools/update_restart.py": (frozenset({"subprocess"}),
                           "更新適用後の再起動監督入口。常駐入口を固定argv"
                           "（shellなし）で子プロセス所有し、停止・起動・"

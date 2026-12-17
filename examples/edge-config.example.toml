@@ -44,6 +44,27 @@ guild_id = "333333333333333333"
 adult_role_id = "444444444444444444"
 discord_token = "env:AI_RESIDENT_DISCORD_TOKEN"
 
+# REST polling取り込み（暫定実装・判断10未承認、既定は無効）。
+# enabled=true を明示した時だけ、対象チャンネル履歴をRESTで一定
+# 間隔取得して候補抽出へ渡し、Gateway on_messageのテキスト
+# 取り込みを止める（同意案内チャンネルの明示操作はGateway経路に
+# 残る）。送信は従来どおりであり、本経路は読み取り専用。判断10が
+# 承認されるまで実Discordへ接続して運用しないこと。
+# channels省略時はkind="text"の全チャンネル。同意案内チャンネルは
+# 含められない。intervalは5秒以上かつ検知遅れ上限以下。
+# detection_delay_limit_secondsの既定600は現行の影武者判定上限と
+# 同値（判断10「上限は現行維持」）。上限を超えて古い取りこぼしは
+# drop_stale_over_limit=true（既定）で候補へ渡さず件数だけ記録する。
+[edge.rest_polling]
+enabled = false
+# channels = ["111111111111111111"]
+# interval_seconds = 30
+# page_limit = 100
+# max_pages_per_poll = 5
+# detection_delay_limit_seconds = 600
+# permission_recheck_seconds = 300
+# drop_stale_over_limit = true
+
 # 検証runnerの証拠置き場（台帳・metrics・通知outbox・KILL_SWITCH）。
 # 省略時は db_path と同じディレクトリの verification/ を使う。
 [edge.verification]

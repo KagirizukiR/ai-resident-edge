@@ -2,7 +2,9 @@
 
 責務: Gateway接続、メッセージ受信の正規化、単一egressから注入される
 送信transport、権限preflight用の実測、heartbeat状態、VC接続と
-同意者限定の音声受信境界だけを持つ。候補抽出・同意記録・guard・
+同意者限定の音声受信境界、REST polling取り込み（edge.rest_polling、
+暫定実装・判断10未承認）向けの読み取り専用REST取得境界だけを持つ。
+候補抽出・同意記録・guard・
 配送台帳は既存モジュールの所有であり、ここはその公開APIへ渡す形へ
 写すだけである。送信はegress経由でしか呼ばれない前提を崩さない。
 このモジュール単体では投稿判断をしない。
@@ -34,6 +36,7 @@ from typing import Callable, Mapping
 
 from .discord_adapter import (DiscordSendRequest, DiscordSendResult,
                               DiscordTransportError)
+from .rest_polling import RestResponse, RestTransportError
 from .voice import VOICE_CONSENT_SCOPE, VoiceSegment
 
 try:  # 任意依存。未導入でもこのモジュールはimportできる。
@@ -169,6 +172,88 @@ def check_bot_session(
         {"status": "healthy", "bot_id": data.get("id"),
          "bot_username": data.get("username"),
          "portal_login_needed": False}, 0)
+
+
+# REST polling取り込み（edge.rest_polling、暫定実装・判断10未承認）の
+# 実REST取得もこの接続境界だけが行う。宛先はcheck_bot_sessionと同じ
+# 理由で固定し、設定・引数で差し替え可能にしない（トークンを任意
+# ホストへ送る経路を作らない）。openerはテスト注入用であり、宛先
+# URLの差し替えには使えない。
+DISCORD_API_BASE = "https://discord.com/api/v10"
+
+
+class DiscordRestClient:
+    """REST履歴取得の実transport。読み取り専用で投稿はしない。
+
+    トークンは環境変数名だけを保持し、実値は取得のたびに環境から
+    読んでその場で使う。ファイル・コード・ログへ実値を書かない。
+    チャンネルID・カーソルIDは数値snowflakeだけを受け付け、検証を
+    通らない入力ではリクエスト自体を行わない。
+    """
+
+    def __init__(self, token_env: str = "AI_RESIDENT_DISCORD_TOKEN",
+                 environ: Mapping[str, str] | None = None,
+                 *, timeout_seconds: float = 15.0, opener=None) -> None:
+        self._token_env = token_env
+        self._environ = environ
+        self._timeout = float(timeout_seconds)
+        self._opener = opener
+
+    def _read_token(self) -> str:
+        env = os.environ if self._environ is None else self._environ
+        value = str(env.get(self._token_env, "") or "").strip()
+        if not value:
+            raise RestTransportError("discord_token_unset")
+        return value
+
+    @staticmethod
+    def _numeric_id(value: str, label: str) -> str:
+        text = str(value or "")
+        if not text.isdigit() or len(text) > 25:
+            raise ValueError(f"{label} must be a numeric Discord id")
+        return text
+
+    def _get(self, path: str) -> RestResponse:
+        request = urllib.request.Request(
+            DISCORD_API_BASE + path,
+            headers={"Authorization": f"Bot {self._read_token()}",
+                     "User-Agent": "ai-resident-edge/1.0"},
+            method="GET")
+        open_request = self._opener or urllib.request.build_opener(
+            _NoRedirectHandler()).open
+        try:
+            with open_request(request,
+                              timeout=self._timeout) as response:
+                body = response.read()
+                status = int(response.status)
+                headers = {str(k).lower(): str(v) for k, v in
+                           response.headers.items()}
+        except urllib.error.HTTPError as exc:
+            body = exc.read()
+            status = int(exc.code)
+            headers = {str(k).lower(): str(v) for k, v in
+                       (exc.headers.items() if exc.headers else [])}
+        except Exception as exc:  # 接続失敗・timeout・リダイレクト拒否
+            raise RestTransportError(
+                "transport_error") from exc
+        try:
+            payload = json.loads(body.decode("utf-8")) if body else None
+        except (ValueError, UnicodeDecodeError):
+            payload = None
+        return RestResponse(status=status, payload=payload,
+                            headers=headers)
+
+    def get_current_user(self) -> RestResponse:
+        return self._get("/users/@me")
+
+    def get_channel_messages(self, channel_id: str, *, after_id: str,
+                             limit: int) -> RestResponse:
+        channel = self._numeric_id(channel_id, "channel_id")
+        after = self._numeric_id(after_id, "after_id")
+        bounded = max(1, min(100, int(limit)))
+        return self._get(
+            f"/channels/{channel}/messages"
+            f"?limit={bounded}&after={after}")
 
 
 def build_intents():

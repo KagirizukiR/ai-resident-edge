@@ -101,6 +101,17 @@ Edgeが持つ秘密は顧客トークンとBotトークンだけであり、署�
 （shared.configが機械拒否する）、実値はログ・heartbeat・モックsinkへ
 出さない。ログはJSON行で、本文・トークンを含めない。
 
+REST polling取り込み（``edge.rest_polling``、**暫定実装・判断10
+未承認**）もこの入口が組み立てる: 既定は無効であり、
+``edge.rest_polling.enabled = true`` を明示した時だけ、対象
+チャンネル履歴をRESTで一定間隔取得してGateway経路と同じ
+``_route_event``（候補抽出以降を共有）へ流す。有効時はGateway
+on_messageのテキスト取り込みを止めて二重取り込みを防ぎ、同意
+案内チャンネルの明示操作だけはGateway経路に残す。送信（egress）
+は従来どおりGateway transport／モックsinkであり、本経路は
+読み取り専用である。判断10が承認されるまで実Discordへ接続して
+運用してはならない。
+
 Core側の入口は tools.run_core_service に分離してあり、Edge配布物
 には入らない。
 """
@@ -132,7 +143,10 @@ from edge.customer_status import (LOOPBACK_HOSTS, CustomerStatusServer,
                                   build_customer_status_payload)
 from edge.discord_adapter import make_sender
 from edge.discord_live import (HAS_DISCORD, ConsentVoiceBuffer,
-                               DiscordLiveAdapter, DiscordLiveConfig)
+                               DiscordLiveAdapter, DiscordLiveConfig,
+                               DiscordRestClient)
+from edge.rest_polling import (PROVISIONAL, PROVISIONAL_DECISION,
+                               RestPollingConfig, RestPollingIngestor)
 from edge.egress import Egress
 from edge.guard import Guard
 from edge.memory import MemoryStore
@@ -489,6 +503,104 @@ def _notes_settings(config: dict, text_channels: list[str]) -> dict:
     }
 
 
+def _rest_polling_settings(config: dict, egress: dict,
+                           text_channels: list[str],
+                           consent_guide_channel_id: str = "") -> dict:
+    """REST polling取り込みの設定決定（暫定実装・判断10未承認）。
+
+    既定は無効。有効化は edge.rest_polling.enabled=true の明示だけ
+    であり、Botトークン未設定時は理由付きで無効化する（黙って
+    Gateway取り込みへ倒さない。切替は運用者の明示判断に残す）。
+    対象チャンネルは edge.rest_polling.channels で受け、省略時は
+    テキストチャンネル全部。候補抽出の対象外チャンネルを指定
+    すると黙って落ちるため、許可テキストチャンネルの部分集合で
+    なければ起動前に拒否する。同意案内チャンネルは明示操作の
+    Gateway経路と二重になるため対象に含められない。
+    """
+    edge = config.get("edge") or {}
+    polling_cfg = edge.get("rest_polling") or {}
+    if not isinstance(polling_cfg, dict):
+        raise ConfigError("edge.rest_polling must be a table")
+    requested = polling_cfg.get("enabled", False)
+    if not isinstance(requested, bool):
+        raise ConfigError("edge.rest_polling.enabled must be a boolean")
+    drop_stale = polling_cfg.get("drop_stale_over_limit", True)
+    if not isinstance(drop_stale, bool):
+        raise ConfigError(
+            "edge.rest_polling.drop_stale_over_limit must be a boolean")
+    raw_channels = polling_cfg.get("channels")
+    if raw_channels is None:
+        channels = list(text_channels)
+    else:
+        if not isinstance(raw_channels, (list, tuple)):
+            raise ConfigError(
+                "edge.rest_polling.channels must be a list")
+        channels = [str(c) for c in raw_channels if str(c)]
+    if requested and not channels:
+        raise ConfigError(
+            "edge.rest_polling.channels must not be empty when enabled")
+    for channel_id in channels:
+        if channel_id not in text_channels:
+            raise ConfigError(
+                "edge.rest_polling.channels must be text channels: "
+                f"{channel_id!r}")
+        if consent_guide_channel_id \
+                and channel_id == consent_guide_channel_id:
+            raise ConfigError(
+                "edge.rest_polling.channels must not contain the "
+                "consent guide channel (gateway consent path owns it)")
+
+    def _number(key: str, default: float) -> float:
+        try:
+            return float(polling_cfg.get(key, default))
+        except (TypeError, ValueError):
+            raise ConfigError(f"edge.rest_polling.{key} must be a number")
+
+    def _integer(key: str, default: int) -> int:
+        try:
+            return int(polling_cfg.get(key, default))
+        except (TypeError, ValueError):
+            raise ConfigError(
+                f"edge.rest_polling.{key} must be an integer")
+
+    settings = {
+        "requested_enabled": requested,
+        "channels": channels,
+        "interval_seconds": _number("interval_seconds", 30.0),
+        "page_limit": _integer("page_limit", 100),
+        "max_pages_per_poll": _integer("max_pages_per_poll", 5),
+        "detection_delay_limit_seconds": _number(
+            "detection_delay_limit_seconds", 600.0),
+        "permission_recheck_seconds": _number(
+            "permission_recheck_seconds", 300.0),
+        "drop_stale_over_limit": drop_stale,
+        "provisional": PROVISIONAL,
+        "provisional_decision": PROVISIONAL_DECISION,
+    }
+    # 値域はpolling層の契約で検証する（入口と層で二重定義しない）。
+    try:
+        RestPollingConfig(
+            channel_ids=tuple(channels or text_channels),
+            interval_seconds=settings["interval_seconds"],
+            page_limit=settings["page_limit"],
+            max_pages_per_poll=settings["max_pages_per_poll"],
+            detection_delay_limit_seconds=settings[
+                "detection_delay_limit_seconds"],
+            permission_recheck_seconds=settings[
+                "permission_recheck_seconds"],
+            drop_stale_over_limit=drop_stale)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+    reason = ""
+    if not requested:
+        reason = "config_disabled"
+    elif not egress["discord_token_present"]:
+        reason = "discord_token_unset"
+    settings["enabled"] = not reason
+    settings["disabled_reason"] = reason
+    return settings
+
+
 def check_service(role: str, config: dict,
                   environ: Mapping[str, str] | None = None) -> dict:
     """Edge起動前チェック。秘密の実値は結果へ含めない。"""
@@ -506,6 +618,9 @@ def check_service(role: str, config: dict,
     consent_guide = _consent_settings(config, voice)
     status_cfg = _status_settings(config)
     notes = _notes_settings(config, _text_channels(config))
+    rest_polling = _rest_polling_settings(
+        config, egress, _text_channels(config),
+        consent_guide["guide_channel_id"])
     conn_cfg = (config.get("edge") or {}).get("core_connection") or {}
     result = {
         "core_host": str(conn_cfg.get("host", DEFAULT_CORE_HOST)),
@@ -546,6 +661,20 @@ def check_service(role: str, config: dict,
         "notes_channels": {kind.value: channel_id
                            for kind, channel_id in
                            notes["channels"].items()},
+        # REST polling取り込み（暫定実装・判断10未承認、既定無効）。
+        "rest_polling_enabled": rest_polling["enabled"],
+        "rest_polling_requested_enabled":
+            rest_polling["requested_enabled"],
+        "rest_polling_disabled_reason":
+            rest_polling["disabled_reason"],
+        "rest_polling_channels": rest_polling["channels"],
+        "rest_polling_interval_seconds":
+            rest_polling["interval_seconds"],
+        "rest_polling_detection_delay_limit_seconds":
+            rest_polling["detection_delay_limit_seconds"],
+        "rest_polling_provisional": rest_polling["provisional"],
+        "rest_polling_provisional_decision":
+            rest_polling["provisional_decision"],
         **check_database(db_path),
     }
     return result
@@ -650,9 +779,11 @@ class EdgeService:
                  interval_seconds: float = 10.0,
                  transcriber=None,
                  member_info=None,
-                 core_client=None) -> None:
-        # transcriber / member_info / core_client はテスト注入用
-        # （偽transport・合成メンバー・偽Core）。実運用ではモデル
+                 core_client=None,
+                 rest_transport=None) -> None:
+        # transcriber / member_info / core_client / rest_transport は
+        # テスト注入用（偽transport・合成メンバー・偽Core・モック
+        # REST）。実運用ではモデル
         # 配置から LocalTranscriber を作り、メンバー情報は接続済み
         # Discord clientから読み、CoreはHTTPクライアントで繋ぐ。
         self._log = log or _stdout_log
@@ -688,6 +819,15 @@ class EdgeService:
         self.status_settings = _status_settings(config)
         self.notes_settings = _notes_settings(config, text_channels)
         self.notes_enabled = bool(self.notes_settings["enabled"])
+        # REST polling取り込み（暫定実装・判断10未承認、既定無効）。
+        self.rest_polling_settings = _rest_polling_settings(
+            config, self.egress_settings, text_channels,
+            self.consent_settings["guide_channel_id"])
+        self.rest_polling_enabled = bool(
+            self.rest_polling_settings["enabled"])
+        self.rest_poller: RestPollingIngestor | None = None
+        self._injected_rest_transport = rest_transport
+        self._gateway_ingest_suppressed = 0
         self.periodic_generator: PeriodicGenerator | None = None
         self._notes_counts = {"ticks": 0, "delivered": 0,
                               "rejected": 0, "skipped": 0}
@@ -929,6 +1069,37 @@ class EdgeService:
             revoke_emoji=self.consent_settings["revoke_emoji"],
             grant_command=self.consent_settings["grant_command"],
             revoke_command=self.consent_settings["revoke_command"])
+        # REST polling取り込み層（暫定実装・判断10未承認）。有効時の
+        # み組み立て、sinkはGateway経路と同じ _route_event へ寄せる
+        # （候補抽出・機械検知・guard・egress・SQL記憶を共有し、
+        # 本文はEdge SQL正本の規律どおり既存経路だけが扱う）。
+        # 実REST取得はDiscord接続境界（DiscordRestClient）だけ。
+        if self.rest_polling_enabled:
+            polling = self.rest_polling_settings
+            transport = self._injected_rest_transport \
+                if self._injected_rest_transport is not None \
+                else DiscordRestClient(
+                    token_env=self.egress_settings[
+                        "discord_token_env"],
+                    environ=env)
+            self.rest_poller = RestPollingIngestor(
+                RestPollingConfig(
+                    channel_ids=tuple(polling["channels"]),
+                    interval_seconds=polling["interval_seconds"],
+                    page_limit=polling["page_limit"],
+                    max_pages_per_poll=polling["max_pages_per_poll"],
+                    detection_delay_limit_seconds=polling[
+                        "detection_delay_limit_seconds"],
+                    permission_recheck_seconds=polling[
+                        "permission_recheck_seconds"],
+                    drop_stale_over_limit=polling[
+                        "drop_stale_over_limit"],
+                    self_author_id=str(
+                        edge.get("self_author_id", "") or "")),
+                transport=transport,
+                sink=self._route_event,
+                db_path=self.db_path,
+                log=self._log)
         self.pending_worker = PendingWorker(
             adapter=self.adapter, egress=self.egress,
             ack_outbox=self.ack_outbox, ack_transport=self.core_client,
@@ -951,6 +1122,11 @@ class EdgeService:
                 self._notes_tick)
         if self.egress_mode == "mock":
             self.worker.add_task("mock_inbox", 0.5, self._poll_mock_inbox)
+        if self.rest_poller is not None:
+            self.worker.add_task(
+                "rest_polling",
+                self.rest_polling_settings["interval_seconds"],
+                self._rest_polling_tick)
         if self.voice_buffer is not None:
             self.worker.add_task("voice_flush", 1.0, self.flush_voice)
         self._kill_by_file = False
@@ -981,9 +1157,34 @@ class EdgeService:
             "notes_enabled": self.notes_enabled,
             "notes_delivered": self._notes_counts["delivered"],
             "notes_rejected": self._notes_counts["rejected"],
+            # REST polling（暫定実装）。件数・状態のスカラーだけを
+            # heartbeatへ載せ、チャンネルID・本文は含めない。
+            **self._rest_polling_metrics(),
             # 資源計測（cpu_percent/rss_mb、スカラー値のみ）。
             # 計測失敗時は欄自体が無い＝欠落。0では埋めない。
             **self._resources.sample(),
+        }
+
+    def _rest_polling_metrics(self) -> dict:
+        if self.rest_poller is None:
+            return {"rest_polling_enabled": False}
+        status = self.rest_poller.status()
+        channels = status["channels"]
+        delays = [c["detection_delay"]["max_seconds"]
+                  for c in channels
+                  if c["detection_delay"]["max_seconds"] is not None]
+        return {
+            "rest_polling_enabled": True,
+            "rest_polling_emitted_total": sum(
+                c["emitted_total"] for c in channels),
+            "rest_polling_stale_dropped_total": sum(
+                c["stale_dropped_total"] for c in channels),
+            "rest_polling_permission_missing_channels": len(
+                status["permission_missing_channels"]),
+            "rest_polling_rate_limited": status["rate_limited"],
+            "rest_polling_auth_failed": status["auth_failed"],
+            "rest_polling_max_detection_delay_seconds":
+                max(delays) if delays else None,
         }
 
     def status(self) -> dict:
@@ -1024,6 +1225,10 @@ class EdgeService:
                        "probe_match_report_failures":
                            self.pinned_lane.probe_match_report_failures},
             "notes": self.notes_status(),
+            # REST polling取り込み（暫定実装・判断10未承認）。
+            # 権限不足チャンネル・検知遅れ集計・429停止状態を
+            # 本文なしで可視化する。
+            "rest_polling": self.rest_polling_status(),
             "customer_status": {
                 "enabled": self.status_settings["enabled"],
                 "host": self.status_settings["host"],
@@ -1713,7 +1918,51 @@ class EdgeService:
             "at": float(now)})
 
     def _on_discord_event(self, event: dict) -> None:
+        # REST polling有効時はテキスト取り込みをpolling側へ切替え、
+        # Gateway on_messageとの二重取り込みを防ぐ。同意案内
+        # チャンネルの明示操作だけはGateway経路に残す（ボタン・
+        # リアクションはREST履歴に現れないため）。
+        if self.rest_poller is not None:
+            guide = self.consent_settings["guide_channel_id"]
+            if not guide or str(event.get("channel_id", "")) != guide:
+                self._gateway_ingest_suppressed += 1
+                return
         self._route_event(event)
+
+    def _rest_polling_tick(self, now: float) -> dict:
+        """polling1周期。権限不足はescalation報告へ接続する。
+
+        報告はkind・理由コード・時刻だけであり、チャンネルID・
+        本文はCoreへ渡さない（既存escalation契約のまま）。
+        """
+        if self.rest_poller is None:
+            return {"status": "disabled"}
+        summary = self.rest_poller.poll_once(now)
+        missing = self.rest_poller.status(now)[
+            "permission_missing_channels"]
+        self.escalation_reporter.observe(
+            "permission_missing", bool(missing),
+            "permission_missing", now)
+        return summary
+
+    def rest_polling_status(self, now: float | None = None) -> dict:
+        settings = self.rest_polling_settings
+        status = {
+            "enabled": self.rest_polling_enabled,
+            "requested_enabled": settings["requested_enabled"],
+            "disabled_reason": settings["disabled_reason"],
+            "provisional": settings["provisional"],
+            "provisional_decision": settings["provisional_decision"],
+            "channels": settings["channels"],
+            "interval_seconds": settings["interval_seconds"],
+            "detection_delay_limit_seconds": settings[
+                "detection_delay_limit_seconds"],
+            "gateway_ingest_suppressed_total":
+                self._gateway_ingest_suppressed,
+        }
+        if self.rest_poller is not None:
+            status.update(self.rest_poller.status(now))
+        return status
 
     # -- 常駐タスク ------------------------------------------------------
     def _observe_edge_escalations(self, now: float) -> None:
@@ -1754,15 +2003,19 @@ class EdgeService:
                     self._gateway_ever_connected = True
                     reporter.observe("gateway_disconnected", False,
                                      "recovered", now)
-                    try:
-                        preflight = self._live_adapter.preflight()
-                    except Exception:
-                        preflight = None
-                    if preflight is not None:
-                        reporter.observe(
-                            "permission_missing",
-                            not preflight.get("ok", False),
-                            "permission_missing", now)
+                    # REST polling有効時は権限不足の観測をpolling
+                    # 周期が所有する（同じkindを二重に観測して
+                    # 解消と発生が競合しないようにする）。
+                    if self.rest_poller is None:
+                        try:
+                            preflight = self._live_adapter.preflight()
+                        except Exception:
+                            preflight = None
+                        if preflight is not None:
+                            reporter.observe(
+                                "permission_missing",
+                                not preflight.get("ok", False),
+                                "permission_missing", now)
                 elif self._gateway_ever_connected or (
                         self._started_at is not None
                         and now - self._started_at > 180.0):
@@ -1965,6 +2218,32 @@ class EdgeService:
                 "detail": "要約・ノート定期生成は無効化されている。"
                           "定期生成・定期投稿は行われない。",
                 "at": time.time()})
+        if self.rest_polling_enabled:
+            self._log({
+                "event": "edge.rest_polling.enabled",
+                "detail": "REST polling取り込みは暫定実装（判断10"
+                          "未承認）。Gatewayテキスト取り込みは止め、"
+                          "同意案内チャンネルの明示操作だけGateway"
+                          "経路に残す。",
+                "channels": self.rest_polling_settings["channels"],
+                "interval_seconds":
+                    self.rest_polling_settings["interval_seconds"],
+                "detection_delay_limit_seconds":
+                    self.rest_polling_settings[
+                        "detection_delay_limit_seconds"],
+                "provisional": PROVISIONAL,
+                "provisional_decision": PROVISIONAL_DECISION,
+                "at": time.time()})
+        else:
+            self._log({
+                "event": "edge.rest_polling.disabled",
+                "reason": self.rest_polling_settings[
+                    "disabled_reason"],
+                "detail": "REST polling取り込みは無効（既定）。"
+                          "取り込みはGateway経路のまま。",
+                "provisional": PROVISIONAL,
+                "provisional_decision": PROVISIONAL_DECISION,
+                "at": time.time()})
         if self.status_settings["enabled"]:
             self._status_server = CustomerStatusServer(
                 self.customer_status,
@@ -2092,6 +2371,8 @@ class EdgeService:
             closers.append(self.consent_flow.close)
         if self.periodic_generator is not None:
             closers.append(self.periodic_generator.close)
+        if self.rest_poller is not None:
+            closers.append(self.rest_poller.close)
         for closer in closers:
             try:
                 closer()
