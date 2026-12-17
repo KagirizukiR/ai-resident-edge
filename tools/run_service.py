@@ -1010,6 +1010,9 @@ class EdgeService:
             # dead letter滞留要約（種別・件数・最古時刻・理由
             # コードのみ。本文・宛先・対象キーは含めない）。
             "dead_letter": self.dead_letter_ops.summary(time.time()),
+            # 整理監査の要約（件数・直近hash・verify結果のみ。
+            # 監査本文・運用者名は含めない。第275波）。
+            "dead_letter_audit": self.dead_letter_ops.audit_summary(),
             "shadow_decision_report_failures": (
                 self.adapter.shadow_decision_report_failures
                 + (self.periodic_generator

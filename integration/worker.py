@@ -26,7 +26,9 @@ from dataclasses import dataclass
 
 from client.ack import AckTransport, MockAckTransport
 from shared.storage import connect, migrate
-from shared.wire import (EDGE_ESCALATION_ACK_STATUS,
+from shared.wire import (DEAD_LETTER_AUDIT_ACK_STATUS,
+                         DEAD_LETTER_AUDIT_REQUEST_PREFIX,
+                         EDGE_ESCALATION_ACK_STATUS,
                          EDGE_ESCALATION_KINDS,
                          EDGE_ESCALATION_REASON_CODES,
                          EDGE_ESCALATION_RESOLVED_REASON,
@@ -144,6 +146,53 @@ class AckOutbox:
                  json.dumps(clean, ensure_ascii=False, sort_keys=True)))
             self._conn.commit()
 
+    def enqueue_dead_letter_audit(self, metadata: dict,
+                                  now: float) -> None:
+        """dead letter整理監査の要約を預ける（第275波）。
+
+        request_id は直近hash・監査件数・verify結果・報告時刻で
+        作る。同じ要約の再報告も新しい観測として届ける必要が
+        ある（監査末尾切り捨て後の再報告が過去の同一要約と
+        衝突すると、Core側の件数後退検知が成立しない）。要約は
+        事象でなく状態同期であり、次の整理・verifyが最新要約で
+        報告し直すため、dead letter化した要約ackは滞留として
+        数えず、次回報告がそのまま置き換える。
+        滞留（dead_letter_backlog）の件数にも含めない。含めると
+        整理のたびに生まれる要約ack自体が滞留を解消不能にする
+        ためである。metadata は
+        件数・直近hash・verify結果・時刻だけへ絞る（監査本文・
+        運用者名・対象キーは運ばない）。記録するか否かはCore側
+        単一設定（core.shadow_probe.enabled）が決める。
+        """
+        clean = {
+            "audit_count": int(metadata.get("audit_count", 0)),
+            "chained_count": int(metadata.get("chained_count", 0)),
+            "legacy_count": int(metadata.get("legacy_count", 0)),
+            "head_hash": str(metadata.get("head_hash", "") or ""),
+            "verify_code": str(metadata.get("verify_code", "") or ""),
+            "event_at": float(now),
+        }
+        request_id = (
+            f"{DEAD_LETTER_AUDIT_REQUEST_PREFIX}"
+            f"{clean['head_hash'] or 'none'}:{clean['audit_count']}:"
+            f"{clean['verify_code']}:"
+            f"{int(round(float(now) * 1000))}")
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO ack_outbox"
+                "(request_id, ok, status, attempts, next_attempt_at,"
+                " metadata_json) VALUES (?, 1, ?, 0, ?, ?)"
+                " ON CONFLICT(request_id) DO UPDATE SET"
+                " state = 'pending', send_attempts = 0,"
+                " next_attempt_at = excluded.next_attempt_at,"
+                " metadata_json = excluded.metadata_json,"
+                " dead_letter_at = 0"
+                " WHERE ack_outbox.state IN"
+                " ('dead_letter', 'discarded')",
+                (request_id, DEAD_LETTER_AUDIT_ACK_STATUS, float(now),
+                 json.dumps(clean, ensure_ascii=False, sort_keys=True)))
+            self._conn.commit()
+
     def pending_count(self) -> int:
         with self._lock:
             return int(self._conn.execute(
@@ -151,13 +200,21 @@ class AckOutbox:
             ).fetchone()[0])
 
     def dead_letters(self) -> list[dict]:
+        """滞留として数えるdead letter ack（監査要約ackは除く）。
+
+        監査要約は状態同期であり次の整理・verifyで再報告・復活
+        するため、滞留件数へ含めると整理自体が滞留を解消不能に
+        する（第275波）。要約ackの状態は
+        dead_letter_audit_report_state で別途可視化する。
+        """
         with self._lock:
             rows = self._conn.execute(
                 "SELECT request_id, ok, status, attempts, send_attempts,"
                 " last_error, dead_letter_at, next_attempt_at,"
                 " requeue_count FROM ack_outbox"
-                " WHERE state = 'dead_letter'"
-                " ORDER BY dead_letter_at, rowid"
+                " WHERE state = 'dead_letter' AND status != ?"
+                " ORDER BY dead_letter_at, rowid",
+                (DEAD_LETTER_AUDIT_ACK_STATUS,)
             ).fetchall()
         return [{"request_id": r[0], "ok": bool(r[1]), "status": r[2],
                  "attempts": int(r[3]), "send_attempts": int(r[4]),
@@ -166,6 +223,16 @@ class AckOutbox:
                  # dead letter化時に書いたnext_attempt_atで代用する。
                  "dead_letter_at": float(r[6] or r[7] or 0.0),
                  "requeue_count": int(r[8] or 0)} for r in rows]
+
+    def dead_letter_audit_report_state(self) -> dict:
+        """監査要約ackの直近状態（滞留件数とは別に可視化する）。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT state, COUNT(*) FROM ack_outbox"
+                " WHERE status = ? GROUP BY state"
+                " ORDER BY state",
+                (DEAD_LETTER_AUDIT_ACK_STATUS,)).fetchall()
+        return {r[0]: int(r[1]) for r in row}
 
     def requeue_dead_letter(
             self, request_id: str, now: float, *,

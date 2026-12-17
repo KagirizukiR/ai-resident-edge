@@ -72,6 +72,19 @@ python3 -m tools.dead_letter_ops \
 監査記録へ残る。滞留が0になれば滞留escalationは自動で解消
 報告される。整理後に `list` で件数0を確認すること。
 
+監査記録はhash連鎖化されており、改竄・欠落・順序入替は
+`verify` で検知できる（検知時はexit 1）。整理操作・verifyの
+たびに監査要約（件数・直近hash・verify結果のみ）がCore台帳へ
+報告されるため、監査末尾の切り捨てもCore側で後退として
+検知される。verifyで改竄を検知したら整理操作を止め、DBを
+保全した上で運用記録へ残し、バックアップ世代とCore台帳の
+直近hashを照合すること（監査行を手で直して連鎖を合わせない）。
+
+```bash
+python3 -m tools.dead_letter_ops \
+  --config /etc/ai-resident/edge-config.toml verify
+```
+
 ## 復旧と再開
 
 1. 原因を特定し、修正またはロールバックを行う。

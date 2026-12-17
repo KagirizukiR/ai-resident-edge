@@ -11,6 +11,7 @@
         discard --kind egress --key <冪等キー> \
         --operator <運用者名> --reason stale_expired
     python3 -m tools.dead_letter_ops --config <edge-config.toml> audit
+    python3 -m tools.dead_letter_ops --config <edge-config.toml> verify
 
 契約（integration.dead_letter）:
 - 再送・破棄は運用者名と理由コード（列挙）が必須。理由なし・
@@ -23,6 +24,11 @@
   dead_letter_backlogのresolved報告が預けられる。停止中に
   整理した場合も、次回起動後の最初の観測で照合報告される。
 - 全操作は監査テーブルへ記録される（誰が・いつ・何件・理由）。
+  監査行はhash連鎖化されており（第275波）、verify は連鎖・
+  旧行アンカーを検証して改竄・欠落・順序入替を検知する
+  （検知時はexit 1）。整理操作・verifyのたびに監査要約
+  （件数・直近hash・verify結果のみ）がack outboxへ預けられ、
+  常駐EdgeのflushでCore台帳へ届く。本CLI自身は送信しない。
 """
 from __future__ import annotations
 
@@ -100,6 +106,8 @@ def main(argv: list[str] | None = None) -> int:
                             help="理由コード（列挙、自由文不可）")
     audit_parser = sub.add_parser("audit", help="整理監査の表示")
     audit_parser.add_argument("--limit", type=int, default=100)
+    sub.add_parser(
+        "verify", help="監査hash連鎖の検証（改竄検知時はexit 1）")
     args = parser.parse_args(argv)
     try:
         if args.env_file:
@@ -110,7 +118,11 @@ def main(argv: list[str] | None = None) -> int:
             result: dict = {"ok": True, "dead_letter": ops.list(
                 now, kind=args.kind)}
         elif args.command == "audit":
-            result = {"ok": True, "audit": ops.audit_log(args.limit)}
+            result = {"ok": True, "audit": ops.audit_log(args.limit),
+                      "verify": ops.verify_audit(now, report=False)}
+        elif args.command == "verify":
+            verified = ops.verify_audit(now)
+            result = {"ok": verified["ok"], "verify": verified}
         else:
             key = None if args.all else args.key
             apply = ops.resend if args.command == "resend" \

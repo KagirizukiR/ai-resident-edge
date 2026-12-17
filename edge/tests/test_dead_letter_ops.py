@@ -163,7 +163,8 @@ class TestDeadLetterOps(unittest.TestCase):
         self.assertEqual(result["backlog_after"], 0)
         transport = MockAckTransport()
         flushed = self.outbox.flush(transport, NOW + 3601)
-        self.assertEqual(flushed.sent, 1)
+        # 事象報告ack＋整理監査要約ack（第275波）の2件。
+        self.assertEqual(flushed.sent, 2)
         self.assertEqual(transport.sent[0]["metadata"]["kind"],
                          "dead_letter_backlog")
         # 二重再送は拒否（送信済み）。
