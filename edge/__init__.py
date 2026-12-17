@@ -9,6 +9,7 @@ from .egress import Egress
 from .guard import Guard
 from .memory import MemoryStore
 from .observe import HeartbeatSender, PermissionPreflight
+from .resource_metrics import ResourceSampler
 from .retention import RetentionPolicy, RetentionSweeper
 from .transcribe_local import (FasterWhisperBackend, LocalTranscriber,
                                SileroVadOnnxBackend, TranscriptResult)
@@ -20,7 +21,8 @@ __all__ = ["CandidateExtractor", "ConsentStore", "ConsentVoiceBuffer",
            "FasterWhisperBackend", "GatewayHealth", "Guard",
            "HeartbeatSender",
            "LocalTranscriber", "MemoryStore", "MockDiscordTransport",
-           "PermissionPreflight", "RetentionPolicy", "RetentionSweeper",
+           "PermissionPreflight", "ResourceSampler", "RetentionPolicy",
+           "RetentionSweeper",
            "SileroVadOnnxBackend", "TranscriptResult",
            "TranscriptionRequest", "UpdateManager", "VoicePipeline",
            "VoiceSegment", "make_sender", "normalize_gateway_event"]

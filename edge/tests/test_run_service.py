@@ -122,6 +122,17 @@ class TestBuildEdgeService(unittest.TestCase):
             dumped = json.dumps(logs)
             self.assertNotIn("test-tenant-token-value", dumped)
 
+    def test_heartbeat_metrics_include_cpu_rss(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service = build_edge_service(
+                make_config(tmp), environ=ENV, log=lambda _e: None)
+            metrics = service._metrics()
+            # 資源計測はスカラー値で載る（Core heartbeat検査互換）。
+            self.assertIsInstance(metrics["rss_mb"], float)
+            self.assertGreater(metrics["rss_mb"], 0)
+            self.assertIsInstance(metrics["cpu_percent"], float)
+            self.assertGreaterEqual(metrics["cpu_percent"], 0)
+
     def test_mock_inbox_event_reaches_pipeline(self):
         with tempfile.TemporaryDirectory() as tmp:
             logs = []

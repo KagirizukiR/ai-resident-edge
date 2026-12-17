@@ -132,6 +132,7 @@ from edge.egress import Egress
 from edge.guard import Guard
 from edge.memory import MemoryStore
 from edge.observe import HeartbeatSender
+from edge.resource_metrics import ResourceSampler
 from edge.pinned_delivery import ConfirmationDeliveryLane
 from edge.pinned_registration import PinnedFactRegistry
 from edge.transcribe_local import (FasterWhisperBackend, LocalTranscriber,
@@ -832,6 +833,7 @@ class EdgeService:
         # VC経路の組み立て。無効時（トークン未設定等）も同意記録・
         # 同意判定・文字起こし接続点は組み立て、Discord VCへの
         # 接続と受信sink取り付けだけを行わない。
+        self._resources = ResourceSampler()
         self._voice_counts = {"transcribed": 0, "quarantined": 0,
                               "submitted": 0, "metering_reported": 0,
                               "metering_failed": 0,
@@ -939,6 +941,9 @@ class EdgeService:
             "notes_enabled": self.notes_enabled,
             "notes_delivered": self._notes_counts["delivered"],
             "notes_rejected": self._notes_counts["rejected"],
+            # 資源計測（cpu_percent/rss_mb、スカラー値のみ）。
+            # 計測失敗時は欄自体が無い＝欠落。0では埋めない。
+            **self._resources.sample(),
         }
 
     def status(self) -> dict:

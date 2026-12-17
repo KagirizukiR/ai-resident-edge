@@ -15,7 +15,8 @@ DiscordLiveTransport、Core到達は client.http_client の向こう側だけ。
 3. 権限不足検出: 定期preflightで不足を検出したら通知outboxへ出し、
    対象チャンネルへの投入を止める（投稿は増えない）。回復も記録する。
 4. heartbeat/metrics: 60秒間隔（設定可）で metrics.jsonl へ追記する。
-   heartbeat_age_s（Gateway最終heartbeatからの経過）を含む。
+   heartbeat_age_s（Gateway最終heartbeatからの経過）と資源計測
+   cpu_percent/rss_mb（edge.resource_metrics）を含む。
 5. kill switch: state_dir/KILL_SWITCH ファイルの有無を1秒間隔で
    guardへ反映する。停止中は候補が kill_switch で落ち、投稿は増えない。
    状態は status() と metrics で可視になる。
@@ -54,6 +55,7 @@ from edge.egress import Egress
 from edge.guard import Guard
 from edge.memory import MemoryStore
 from edge.observe import HeartbeatSender, PermissionPreflight
+from edge.resource_metrics import ResourceSampler
 from edge.transcribe_local import (FasterWhisperBackend, LocalTranscriber,
                                    SileroVadOnnxBackend,
                                    pcm16_stereo_48k_to_mono_16k)
@@ -269,6 +271,8 @@ class VerificationRunner:
     _kill_by_file: bool = field(init=False, default=False, repr=False)
     _voice_connected: bool = field(init=False, default=False, repr=False)
     _counts: dict = field(init=False, default_factory=dict, repr=False)
+    _resources: ResourceSampler = field(
+        init=False, default_factory=ResourceSampler, repr=False)
 
     def __post_init__(self) -> None:
         self._env = os.environ if self.environ is None else self.environ
@@ -533,6 +537,9 @@ class VerificationRunner:
             "voice_connected": self._voice_connected,
             "vc_transcription_enabled": self.transcriber is not None,
             **counts,
+            # 資源計測（cpu_percent/rss_mb）。計測失敗時は欄自体が
+            # 無い＝欠落として読める。0では埋めない。
+            **self._resources.sample(),
         }
 
     def _write_metrics(self, payload: dict) -> None:
