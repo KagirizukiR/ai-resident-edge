@@ -1,0 +1,165 @@
+"""更新適用後の実プロセス再起動（停止→適用→health→再起動/復旧）実測。
+
+合成サービス（heartbeatを書いて常駐するだけ）を実プロセスとして
+起動し、pid変化・exit code・heartbeat・ファイル内容で確認する。
+鍵はテスト専用ダミーだけを使う。外部送信は一切しない。
+"""
+import hashlib
+import json
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from edge.update import UpdateManager
+from edge.update_package import VERSION_MARKER, build_package
+from shared.signing import derive_public_key
+from tools.update_restart import ServiceProcess, apply_update_and_restart
+
+PRIVATE_KEY = hashlib.sha256(
+    b"ai-resident-test-only-update-seed").digest()
+PUBLIC_KEY = derive_public_key(PRIVATE_KEY)
+NOW = time.time()
+
+APP_V1 = '''\
+import json, os, sys, time
+heartbeat, version = sys.argv[1], "1.0.0"
+while True:
+    with open(heartbeat, "w", encoding="utf-8") as fh:
+        json.dump({"pid": os.getpid(), "at": time.time(),
+                   "version": version}, fh)
+    time.sleep(0.1)
+'''
+APP_V2_GOOD = APP_V1.replace('"1.0.0"', '"1.1.0"')
+APP_V2_BAD = "import sys; sys.exit(3)\n"
+
+
+class TestUpdateRestart(unittest.TestCase):
+    def _setup(self, tmp: str):
+        root = Path(tmp)
+        (root / "app.py").write_text(APP_V1, encoding="utf-8")
+        (root / VERSION_MARKER).write_text("1.0.0\n", encoding="utf-8")
+        heartbeat = str(root / "heartbeat.json")
+        service = ServiceProcess(
+            [sys.executable, str(root / "app.py"), heartbeat],
+            log=lambda _payload: None)
+        service.start()
+        self.assertTrue(service.wait_healthy(heartbeat, 5.0))
+        return root, heartbeat, service
+
+    def _apply(self, root, heartbeat, service, app_v2: bytes,
+               tenant="tenant-canary"):
+        manifest, files = build_package(
+            "1.1.0", {"app.py": app_v2}, private_key=PRIVATE_KEY,
+            expires_at=NOW + 3600)
+        manager = UpdateManager("1.0.0", PUBLIC_KEY)
+        result = apply_update_and_restart(
+            service, str(root), tenant_id=tenant,
+            canary_tenants=["tenant-canary"], manifest=manifest,
+            files=files, manager=manager, now=NOW,
+            heartbeat_file=heartbeat, health_timeout_seconds=5.0,
+            stop_timeout_seconds=5.0)
+        return result, manager
+
+    def _heartbeat(self, heartbeat: str) -> dict:
+        return json.loads(Path(heartbeat).read_text(encoding="utf-8"))
+
+    def test_applied_restarts_into_new_process(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, heartbeat, service = self._setup(tmp)
+            try:
+                old_pid = service.pid
+                result, manager = self._apply(
+                    root, heartbeat, service,
+                    APP_V2_GOOD.encode("utf-8"))
+                self.assertEqual(result["action"], "applied", result)
+                self.assertEqual(result["old_child_pid"], old_pid)
+                self.assertIsNotNone(result["old_child_exit_code"])
+                self.assertNotEqual(result["new_child_pid"], old_pid)
+                self.assertTrue(result["child_running"])
+                self.assertTrue(service.running)
+                beat = self._heartbeat(heartbeat)
+                self.assertEqual(beat["pid"], result["new_child_pid"])
+                self.assertEqual(beat["version"], "1.1.0")
+                self.assertEqual(
+                    (root / VERSION_MARKER).read_text(encoding="utf-8"),
+                    "1.1.0\n")
+                self.assertEqual(manager.current_version, "1.1.0")
+            finally:
+                exit_code = service.stop(timeout_seconds=5.0)
+            self.assertIsNotNone(exit_code)
+            self.assertFalse(service.running)
+
+    def test_health_failure_rolls_back_and_restarts_old(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, heartbeat, service = self._setup(tmp)
+            try:
+                old_pid = service.pid
+                result, manager = self._apply(
+                    root, heartbeat, service,
+                    APP_V2_BAD.encode("utf-8"))
+                self.assertEqual(result["action"], "rollback", result)
+                self.assertEqual(result["rejected_version"], "1.1.0")
+                self.assertTrue(
+                    result["old_version_restarted_healthy"], result)
+                self.assertNotEqual(result["new_child_pid"], old_pid)
+                self.assertTrue(service.running)
+                beat = self._heartbeat(heartbeat)
+                self.assertEqual(beat["pid"], result["new_child_pid"])
+                self.assertEqual(beat["version"], "1.0.0")
+                self.assertEqual(
+                    (root / "app.py").read_text(encoding="utf-8"),
+                    APP_V1)
+                self.assertEqual(
+                    (root / VERSION_MARKER).read_text(encoding="utf-8"),
+                    "1.0.0\n")
+                self.assertEqual(manager.current_version, "1.0.0")
+            finally:
+                service.stop(timeout_seconds=5.0)
+
+    def test_non_canary_refused_without_touching_child(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, heartbeat, service = self._setup(tmp)
+            try:
+                old_pid = service.pid
+                result, _manager = self._apply(
+                    root, heartbeat, service,
+                    APP_V2_GOOD.encode("utf-8"), tenant="tenant-other")
+                self.assertEqual(result["action"], "refused", result)
+                self.assertFalse(result["child_touched"])
+                self.assertEqual(service.pid, old_pid)
+                self.assertTrue(service.running)
+                self.assertEqual(
+                    (root / VERSION_MARKER).read_text(encoding="utf-8"),
+                    "1.0.0\n")
+            finally:
+                service.stop(timeout_seconds=5.0)
+
+    def test_bad_signature_refused_without_touching_child(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, heartbeat, service = self._setup(tmp)
+            try:
+                old_pid = service.pid
+                manifest, files = build_package(
+                    "1.1.0", {"app.py": APP_V2_GOOD.encode("utf-8")},
+                    private_key=PRIVATE_KEY, expires_at=NOW + 3600)
+                files = {"app.py": b"tampered\n"}
+                manager = UpdateManager("1.0.0", PUBLIC_KEY)
+                result = apply_update_and_restart(
+                    service, str(root), tenant_id="tenant-canary",
+                    canary_tenants=["tenant-canary"], manifest=manifest,
+                    files=files, manager=manager, now=NOW,
+                    heartbeat_file=heartbeat,
+                    health_timeout_seconds=5.0,
+                    stop_timeout_seconds=5.0)
+                self.assertEqual(result["action"], "refused", result)
+                self.assertFalse(result["child_touched"])
+                self.assertEqual(service.pid, old_pid)
+                self.assertTrue(service.running)
+            finally:
+                service.stop(timeout_seconds=5.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

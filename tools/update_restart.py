@@ -1,0 +1,320 @@
+"""更新適用後の再起動を常駐入口へ接続する監督プロセス（配布対象）。
+
+責務: Edge常駐入口（tools.run_service）を子プロセスとして所有し、
+署名付き更新パッケージの適用を「停止 → 適用 → 新プロセス起動 →
+heartbeat health確認 → 失敗時ロールバック＋旧版再起動」の一連の
+実プロセス操作として実行することだけを持つ。パッケージ検証・
+ファイル置換・ロールバック判定そのものは edge.update_package /
+edge.update に委ね、ここでは再実装しない。
+
+流れ（apply_update_and_restart）:
+1. カナリア外・検証不合格（署名/期限/版/ハッシュ）は子プロセスへ
+   一切触らず refused を返す（稼働中サービスを止めない）。
+2. 子プロセスを SIGTERM で安全停止し、exit code を記録する。
+   猶予内に終わらなければ SIGKILL する。
+3. apply_package() の health_check として新ファイルを読み込んだ
+   子プロセスを実際に起動し、heartbeat（pid一致・起動後時刻）を
+   待つ。healthが通ればその子プロセスがそのまま新版の常駐になる。
+4. health失敗なら apply_package() がファイルを旧版へ復旧した後、
+   旧版の子プロセスを再起動して heartbeat まで確認する。
+
+子プロセス起動は固定argv（shellなし）だけを行い、ネットワーク
+送信能力は持たない。subprocess 利用は checks/egress_scan.py の
+許可リストに理由付きで明示する。
+
+CLI（systemd等から呼ばれる監督入口）:
+
+    python3 -m tools.update_restart --config /etc/ai-resident/edge-config.toml \
+        --install-dir /opt/ai-resident --package-dir /var/lib/ai-resident/update \
+        --tenant-id <tenant> --canary-tenant <tenant> \
+        --current-version 1.0.0 --verify-public-key-env AI_RESIDENT_VERIFY_PUBLIC_KEY \
+        --heartbeat-file /var/lib/ai-resident/edge-heartbeat.json
+
+--package-dir 省略時は通常の監督（子プロセス起動＋シグナル転送）
+だけを行う。--once は更新フロー後に子プロセスを止めて結果JSONを
+出して終了する（導入確認・実測用）。パッケージの配布経路
+（どこから package-dir へ置くか）は本モジュールの責務外。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Iterable, Mapping
+from pathlib import Path
+
+from edge.update import UpdateManager
+from edge.update_package import apply_package, load_package
+
+LogFn = object  # Callable[[dict], None]（型注釈の簡略化）
+
+
+def _stdout_log(payload: dict) -> None:
+    print(json.dumps(payload, ensure_ascii=False), flush=True)
+
+
+class ServiceProcess:
+    """常駐入口の子プロセス1つの所有者。起動・停止・healthだけを持つ。"""
+
+    def __init__(self, argv: list[str], *, cwd: str = "",
+                 environ: Mapping[str, str] | None = None,
+                 log=None) -> None:
+        if not argv:
+            raise ValueError("argv must not be empty")
+        self.argv = [str(a) for a in argv]
+        self.cwd = cwd or None
+        self._environ = dict(environ) if environ is not None else None
+        self._log = log or _stdout_log
+        self._proc: subprocess.Popen | None = None
+        self.started_at = 0.0
+        self.last_exit_code: int | None = None
+
+    @property
+    def pid(self) -> int | None:
+        return self._proc.pid if self._proc is not None else None
+
+    @property
+    def running(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def start(self) -> int:
+        if self.running:
+            return self._proc.pid
+        self.started_at = time.time()
+        self._proc = subprocess.Popen(
+            self.argv, cwd=self.cwd, env=self._environ,
+            stdin=subprocess.DEVNULL)
+        self._log({"event": "update_restart.child_start",
+                   "pid": self._proc.pid, "at": self.started_at})
+        return self._proc.pid
+
+    def stop(self, timeout_seconds: float = 10.0) -> int | None:
+        """SIGTERMで安全停止しexit codeを返す。未起動ならNone。"""
+        if self._proc is None:
+            return None
+        proc = self._proc
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                proc.wait(timeout=timeout_seconds)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=timeout_seconds)
+        self.last_exit_code = proc.returncode
+        self._proc = None
+        self._log({"event": "update_restart.child_stop",
+                   "pid": proc.pid, "exit_code": proc.returncode,
+                   "at": time.time()})
+        return proc.returncode
+
+    def wait_healthy(self, heartbeat_file: str = "",
+                     timeout_seconds: float = 15.0) -> bool:
+        """子プロセス生存＋heartbeat（pid一致・起動後）を待つ。
+
+        heartbeat_file が空なら、猶予時間の間プロセスが生きている
+        ことだけを確認する。途中でexitしたら即座に偽を返す。
+        """
+        deadline = time.time() + timeout_seconds
+        grace_until = min(deadline, self.started_at + 0.5)
+        while True:
+            if not self.running:
+                if self._proc is not None:
+                    self.last_exit_code = self._proc.returncode
+                return False
+            now = time.time()
+            if heartbeat_file:
+                try:
+                    payload = json.loads(
+                        Path(heartbeat_file).expanduser()
+                        .read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    payload = None
+                if (isinstance(payload, dict)
+                        and payload.get("pid") == self.pid
+                        and float(payload.get("at", 0))
+                        >= self.started_at - 1.0):
+                    return True
+            elif now >= grace_until:
+                return True
+            if now >= deadline:
+                return False
+            time.sleep(0.05)
+
+
+def apply_update_and_restart(
+        service: ServiceProcess, install_dir: str, *,
+        tenant_id: str, canary_tenants: Iterable[str], manifest: dict,
+        files: dict[str, bytes], manager: UpdateManager, now: float,
+        heartbeat_file: str = "", health_timeout_seconds: float = 15.0,
+        stop_timeout_seconds: float = 10.0) -> dict:
+    """更新適用と実プロセス再起動を一連で実行する。
+
+    戻り値 action: applied（新版子プロセス稼働中）/
+    rollback（旧版へ復旧し旧版子プロセス再起動済み）/
+    refused（子プロセスへ触っていない）。
+    """
+    canary = set(canary_tenants)
+    if tenant_id not in canary:
+        return {"action": "refused", "reason": "not_canary",
+                "tenant_id": tenant_id,
+                "version": manager.current_version,
+                "child_pid": service.pid, "child_touched": False}
+    verdict = manager.verify_package(manifest, files, now)
+    if not verdict.ok:
+        return {"action": "refused", "reason": verdict.reason,
+                "tenant_id": tenant_id,
+                "version": manager.current_version,
+                "child_pid": service.pid, "child_touched": False}
+
+    old_pid = service.pid
+    old_exit = service.stop(timeout_seconds=stop_timeout_seconds)
+
+    def _health_check() -> bool:
+        # 新ファイルで子プロセスを実際に起動して確認する。
+        # 失敗時はここで止めてからFalseを返し、apply_package側の
+        # ファイル復旧と競合させない。
+        service.start()
+        healthy = service.wait_healthy(
+            heartbeat_file, timeout_seconds=health_timeout_seconds)
+        if not healthy:
+            service.stop(timeout_seconds=stop_timeout_seconds)
+        return healthy
+
+    try:
+        result = apply_package(
+            install_dir, tenant_id=tenant_id, canary_tenants=canary,
+            manifest=manifest, files=files, manager=manager, now=now,
+            health_check=_health_check)
+    except Exception:
+        # apply_packageは例外時もファイルを復旧済み。旧版で再起動
+        # してから例外を伝える（サービスを止めたままにしない）。
+        if not service.running:
+            service.start()
+            service.wait_healthy(
+                heartbeat_file, timeout_seconds=health_timeout_seconds)
+        raise
+
+    result = dict(result)
+    result["old_child_pid"] = old_pid
+    result["old_child_exit_code"] = old_exit
+    result["child_touched"] = True
+    if result["action"] == "applied":
+        result["new_child_pid"] = service.pid
+        result["child_running"] = service.running
+        return result
+    # rollback / 適用後refused: 旧版ファイルで再起動し直す。
+    service.start()
+    restarted_healthy = service.wait_healthy(
+        heartbeat_file, timeout_seconds=health_timeout_seconds)
+    result["new_child_pid"] = service.pid
+    result["child_running"] = service.running
+    result["old_version_restarted_healthy"] = restarted_healthy
+    return result
+
+
+def edge_service_argv(config: str, heartbeat_file: str = "") -> list[str]:
+    """常駐入口（tools.run_service）への固定argv。"""
+    argv = [sys.executable, "-m", "tools.run_service",
+            "--role", "edge", "--config", config]
+    if heartbeat_file:
+        argv += ["--heartbeat-file", heartbeat_file]
+    return argv
+
+
+def _public_key_from_env(env_name: str,
+                         environ: Mapping[str, str]) -> str:
+    value = str(environ.get(env_name, "") or "").strip()
+    if not value:
+        raise ValueError(
+            f"environment variable is not set: {env_name}")
+    return value
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="更新適用＋再起動の監督入口（Edge常駐入口を子プロセス所有）")
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--install-dir", default=".")
+    parser.add_argument("--package-dir", default="",
+                        help="更新パッケージdir。省略時は監督のみ")
+    parser.add_argument("--tenant-id", default="")
+    parser.add_argument("--canary-tenant", action="append", default=[])
+    parser.add_argument("--current-version", default="")
+    parser.add_argument("--verify-public-key-env", default="",
+                        help="検証用公開鍵を持つ環境変数名（値は出さない）")
+    parser.add_argument("--heartbeat-file", default="")
+    parser.add_argument("--health-timeout-seconds", type=float, default=15.0)
+    parser.add_argument("--stop-timeout-seconds", type=float, default=10.0)
+    parser.add_argument("--once", action="store_true",
+                        help="更新フロー後に子プロセスを止めて結果を出す")
+    args = parser.parse_args(argv)
+
+    service = ServiceProcess(
+        edge_service_argv(args.config, args.heartbeat_file),
+        cwd=args.install_dir)
+    result: dict = {"action": "supervise_only"}
+    service.start()
+    try:
+        if args.package_dir:
+            # 旧版が実際に常駐（heartbeat・シグナルハンドラ設置済み）
+            # になってから適用へ進む。起動直後の停止で安全停止経路を
+            # 通らない事態を避ける。
+            initial_healthy = service.wait_healthy(
+                args.heartbeat_file,
+                timeout_seconds=args.health_timeout_seconds)
+            _stdout_log({"event": "update_restart.initial_health",
+                         "healthy": initial_healthy,
+                         "pid": service.pid})
+            if not (args.tenant_id and args.current_version
+                    and args.verify_public_key_env):
+                raise ValueError(
+                    "--package-dir requires --tenant-id, "
+                    "--current-version and --verify-public-key-env")
+            manifest, files = load_package(args.package_dir)
+            manager = UpdateManager(
+                args.current_version,
+                _public_key_from_env(args.verify_public_key_env,
+                                     os.environ))
+            result = apply_update_and_restart(
+                service, args.install_dir, tenant_id=args.tenant_id,
+                canary_tenants=args.canary_tenant, manifest=manifest,
+                files=files, manager=manager, now=time.time(),
+                heartbeat_file=args.heartbeat_file,
+                health_timeout_seconds=args.health_timeout_seconds,
+                stop_timeout_seconds=args.stop_timeout_seconds)
+            _stdout_log({"event": "update_restart.result", **result})
+        if args.once:
+            exit_code = service.stop(
+                timeout_seconds=args.stop_timeout_seconds)
+            _stdout_log({"event": "update_restart.once_done",
+                         "action": result["action"],
+                         "child_exit_code": exit_code})
+            return 0 if result["action"] in (
+                "applied", "supervise_only") else 1
+        # 監督継続: SIGTERM/SIGINTを子プロセスへ転送して待つ。
+        stopped = {"flag": False}
+
+        def _forward(signum, frame):  # noqa: ARG001
+            stopped["flag"] = True
+
+        signal.signal(signal.SIGTERM, _forward)
+        signal.signal(signal.SIGINT, _forward)
+        while service.running and not stopped["flag"]:
+            time.sleep(0.2)
+        if stopped["flag"]:
+            return int(service.stop(
+                timeout_seconds=args.stop_timeout_seconds) or 0)
+        return int(service.last_exit_code or 0)
+    except (OSError, ValueError) as exc:
+        service.stop(timeout_seconds=args.stop_timeout_seconds)
+        _stdout_log({"ok": False, "error": type(exc).__name__,
+                     "detail": str(exc)})
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

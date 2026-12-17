@@ -40,6 +40,10 @@ ALLOWLIST: dict[str, tuple[frozenset[str], str]] = {
         frozenset({"urllib"}),
         "Botセッション確認テストでHTTPError/URLErrorを合成するだけ。"
         "opener注入で実接続はしない"),
+    "tools/update_restart.py": (frozenset({"subprocess"}),
+                          "更新適用後の再起動監督入口。常駐入口を固定argv"
+                          "（shellなし）で子プロセス所有し、停止・起動・"
+                          "health確認だけを行う。ネットワーク送信は持たない"),
     "checks/run_all.py": (frozenset({"subprocess"}),
                           "CI入口。固定argvでローカルテストを実行するだけで、"
                           "shellもネットワークも使わない"),
