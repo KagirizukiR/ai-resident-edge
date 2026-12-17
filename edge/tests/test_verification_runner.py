@@ -368,7 +368,10 @@ class VerificationRunnerTest(unittest.TestCase):
             "user-1", pcm, self.clock[0] + 12.0)
         self.assertEqual(
             self.runner.flush_voice(self.clock[0] + 20.0), 0)
-        self.assertEqual(len(self.jsonl("transcripts.jsonl")), 1)
+        # 撤回で過去文字起こし記録も消える（本文は生バイトにも残らない）。
+        self.assertEqual(self.jsonl("transcripts.jsonl"), [])
+        raw = (self.state_dir / "transcripts.jsonl").read_bytes()
+        self.assertNotIn(b"synthetic transcript", raw)
         types = [r["type"] for r in self.ledger()]
         self.assertIn("consent_grant", types)
         self.assertIn("consent_revoke", types)
@@ -393,6 +396,118 @@ class VerificationRunnerTest(unittest.TestCase):
                        if r["type"] == "voice_quarantined"]
         self.assertEqual(quarantined[-1]["reason"],
                          "transcriber_unavailable")
+
+
+class TranscriptDeletionTest(unittest.TestCase):
+    """撤回・削除請求・保持期間削除で過去文字起こしが消える配線。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.clock = [1_800_000_000.0]
+        self.transport = MockDiscordTransport()
+        self.live = FakeLiveAdapter(self.transport,
+                                    lambda: self.clock[0])
+        self.members = {
+            "user-1": (frozenset({CONSENT_ROLE, ADULT_ROLE}), True),
+            "user-2": (frozenset({CONSENT_ROLE, ADULT_ROLE}), True),
+        }
+        config = VerificationConfig(
+            tenant_id="tenant-a", db_path=str(root / "edge.db"),
+            state_dir=str(root / "verification"), guild_id="555",
+            text_channel_ids=(TEXT_CHANNEL,),
+            voice_channel_id=VOICE_CHANNEL,
+            consent_role_id=CONSENT_ROLE, adult_role_id=ADULT_ROLE,
+            verify_public_key=PUBLIC_KEY_HEX, core_port=8443,
+            core_use_tls=True)
+        self.runner = VerificationRunner(
+            config, environ={"AI_RESIDENT_TENANT_TOKEN": "synthetic"},
+            core=FakeCore(), transport=self.transport,
+            live_adapter=self.live, transcriber=FakeTranscriber(),
+            session_checker=healthy_session,
+            member_info=lambda uid: self.members.get(
+                uid, (frozenset(), False)),
+            now_fn=lambda: self.clock[0])
+        self.state_dir = root / "verification"
+        self.transcripts_path = self.state_dir / "transcripts.jsonl"
+        self.runner.assemble("999")
+
+    def seed(self):
+        """user-1/user-2 の過去記録を直接置く（本文マーカー付き）。"""
+        self.runner._transcripts.append({
+            "at": self.clock[0] - 100.0, "request_id": "r1",
+            "speaker_id": "user-1", "channel_id": VOICE_CHANNEL,
+            "text": "USER1-SECRET-TEXT", "speech_seconds": 1.0})
+        self.runner._transcripts.append({
+            "at": self.clock[0] - 90.0, "request_id": "r2",
+            "speaker_id": "user-2", "channel_id": VOICE_CHANNEL,
+            "text": "USER2-KEEP-TEXT", "speech_seconds": 1.0})
+        self.runner._transcripts.append({
+            "at": self.clock[0] - 80.0, "request_id": "r3",
+            "speaker_id": "user-1", "channel_id": VOICE_CHANNEL,
+            "text": "USER1-SECOND-TEXT", "speech_seconds": 1.0})
+        return self.transcripts_path.read_bytes()
+
+    def test_revoke_deletes_only_target_past_transcripts(self):
+        before = self.seed()
+        other_line = [line for line in before.splitlines(keepends=True)
+                      if b"USER2-KEEP-TEXT" in line]
+        self.runner.grant_consent("user-1", now=self.clock[0] - 200.0)
+        deleted = self.runner.revoke_consent(
+            "user-1", now=self.clock[0])
+        self.assertEqual(deleted, 2)
+        raw = self.transcripts_path.read_bytes()
+        self.assertNotIn(b"USER1-SECRET-TEXT", raw)
+        self.assertNotIn(b"USER1-SECOND-TEXT", raw)
+        # 他者行は生バイトのまま不変。
+        self.assertEqual(raw, other_line[0])
+        self.assertFalse(self.runner.is_consented("user-1"))
+        # 対象なしの再撤回はファイルへ触らない。
+        self.assertEqual(
+            self.runner.revoke_consent("user-1", now=self.clock[0] + 1),
+            0)
+        self.assertEqual(self.transcripts_path.read_bytes(), raw)
+
+    def test_member_deletion_erases_memory_and_transcripts(self):
+        self.seed()
+        self.runner.grant_consent("user-1", now=self.clock[0] - 200.0)
+        self.runner._memory.record(
+            TEXT_CHANNEL, "user-1", "USER1-MEMORY-TEXT", self.clock[0])
+        self.runner._memory.record(
+            TEXT_CHANNEL, "user-2", "USER2-MEMORY-TEXT", self.clock[0])
+        result = self.runner.request_member_deletion(
+            "user-1", now=self.clock[0])
+        self.assertEqual(result["status"], "completed")
+        # 記憶1件＋文字起こし2件。
+        self.assertEqual(result["deleted_count"], 3)
+        raw = self.transcripts_path.read_bytes()
+        self.assertNotIn(b"USER1-SECRET-TEXT", raw)
+        self.assertIn(b"USER2-KEEP-TEXT", raw)
+        self.assertEqual(self.runner._memory.count_user("user-1"), 0)
+        self.assertEqual(self.runner._memory.count_user("user-2"), 1)
+        self.assertFalse(self.runner.is_consented("user-1"))
+        # 台帳に件数だけ残り、本文は残らない。
+        ledger_raw = (self.state_dir
+                      / "verification-ledger.jsonl").read_bytes()
+        self.assertIn(b"member_deletion", ledger_raw)
+        self.assertNotIn(b"USER1-SECRET-TEXT", ledger_raw)
+
+    def test_retention_sweep_purges_expired_transcripts(self):
+        day = 86400.0
+        self.runner._transcripts.append({
+            "at": self.clock[0] - 181 * day, "request_id": "old",
+            "speaker_id": "user-1", "channel_id": VOICE_CHANNEL,
+            "text": "OLD-EXPIRED-TEXT", "speech_seconds": 1.0})
+        self.runner._transcripts.append({
+            "at": self.clock[0] - 180 * day, "request_id": "boundary",
+            "speaker_id": "user-1", "channel_id": VOICE_CHANNEL,
+            "text": "BOUNDARY-KEEP-TEXT", "speech_seconds": 1.0})
+        report = self.runner.run_retention_sweep(now=self.clock[0])
+        self.assertEqual(report["transcripts_deleted"], 1)
+        raw = self.transcripts_path.read_bytes()
+        self.assertNotIn(b"OLD-EXPIRED-TEXT", raw)
+        self.assertIn(b"BOUNDARY-KEEP-TEXT", raw)
 
 
 if __name__ == "__main__":

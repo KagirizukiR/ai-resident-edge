@@ -8,6 +8,7 @@ from edge.consent import ConsentStore
 from edge.memory import MemoryStore
 from edge.retention import DAY, RetentionSweeper
 from edge.voice import VoicePipeline, VoiceSegment
+from integration.verification_runner import TranscriptSink
 
 NOW = 1_700_000_000.0
 ROLE = "role-consent"
@@ -84,6 +85,45 @@ class TestRetention(unittest.TestCase):
             if wal.exists():
                 raw += wal.read_bytes()
             self.assertNotIn(MARKER.encode(), raw)
+
+
+    def test_deletion_and_sweep_include_transcripts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            transcripts = TranscriptSink(
+                pathlib.Path(tmp) / "transcripts.jsonl")
+            transcripts.append({
+                "at": NOW, "request_id": "r1", "speaker_id": "u1",
+                "channel_id": "vc1", "text": MARKER,
+                "speech_seconds": 1.0})
+            transcripts.append({
+                "at": NOW - 181 * DAY, "request_id": "r2",
+                "speaker_id": "u2", "channel_id": "vc1",
+                "text": "期限切れ", "speech_seconds": 1.0})
+            transcripts.append({
+                "at": NOW, "request_id": "r3", "speaker_id": "u2",
+                "channel_id": "vc1", "text": "他人の記録",
+                "speech_seconds": 1.0})
+            memory = MemoryStore()
+            memory.record("c1", "u1", "記憶", NOW)
+            consent = ConsentStore()
+            consent.grant("u1", "voice_transcription", NOW)
+            sweeper = RetentionSweeper(
+                memory, consent, transcripts=transcripts)
+
+            sweeper.request_deletion("u1", NOW)
+            completed = sweeper.process_deletion_requests(NOW + 60)
+            self.assertEqual(completed[0].status, "completed")
+            # 記憶1件＋文字起こし1件。消し残し確認にも含まれる。
+            self.assertEqual(completed[0].deleted_count, 2)
+            self.assertEqual(transcripts.count_user("u1"), 0)
+            self.assertEqual(transcripts.count_user("u2"), 2)
+            raw = (pathlib.Path(tmp)
+                   / "transcripts.jsonl").read_bytes()
+            self.assertNotIn(MARKER.encode(), raw)
+
+            report = sweeper.run_sweep(NOW)
+            self.assertEqual(report.transcripts_deleted, 1)
+            self.assertEqual(transcripts.count_user("u2"), 1)
 
     def test_sweep_and_backup_rotation_30_days(self):
         with tempfile.TemporaryDirectory() as tmp:

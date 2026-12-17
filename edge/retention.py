@@ -18,6 +18,10 @@
 メンバー削除請求では会話・記憶を消し、同意は撤回して以後の
 記録対象から外す。同意記録自体は同意の証明として契約期間中＋
 終了後90日まで保持し、保持期間切れの定期削除で消す。
+文字起こし記録（transcripts）が注入された場合は、削除請求と
+保持期間切れ（会話・記憶と同じ180日）の両方で対象分を消し、
+消し残し確認にも含める。同意撤回そのものによる過去文字起こし
+削除は、撤回を受ける側（runner等）が同じ delete_user を呼ぶ。
 """
 from __future__ import annotations
 
@@ -34,6 +38,12 @@ VOICE_CONSENT_SCOPE = "voice_transcription"
 
 
 class MemoryLike(Protocol):
+    def purge_expired(self, now: float, retention_seconds: float) -> int: ...
+    def delete_user(self, author_id: str) -> int: ...
+    def count_user(self, author_id: str) -> int: ...
+
+
+class TranscriptsLike(Protocol):
     def purge_expired(self, now: float, retention_seconds: float) -> int: ...
     def delete_user(self, author_id: str) -> int: ...
     def count_user(self, author_id: str) -> int: ...
@@ -58,6 +68,7 @@ class RetentionPolicy:
 @dataclass(frozen=True)
 class SweepReport:
     memory_deleted: int = 0
+    transcripts_deleted: int = 0
     consent_deleted: int = 0
     backups_deleted: int = 0
     deletion_requests_completed: int = 0
@@ -80,9 +91,11 @@ class RetentionSweeper:
                  policy: RetentionPolicy | None = None,
                  db_path: str = ":memory:",
                  consent_scopes: tuple[str, ...] = (VOICE_CONSENT_SCOPE,),
+                 transcripts: TranscriptsLike | None = None,
                  ) -> None:
         self._memory = memory
         self._consent = consent
+        self._transcripts = transcripts
         self._policy = policy or RetentionPolicy()
         self._scopes = consent_scopes
         self._lock = threading.Lock()
@@ -114,9 +127,10 @@ class RetentionSweeper:
     def process_deletion_requests(self, now: float) -> list[DeletionRequest]:
         """未処理の削除請求を即時実行する。
 
-        記憶を消し、同意を撤回して以後の記録対象から外す。
-        削除後に残件が0であることを確認してから完了にする。
-        消し残しがあれば例外にして完了扱いにしない。
+        記憶と文字起こし記録を消し、同意を撤回して以後の記録対象
+        から外す。削除後に残件が0であることを確認してから完了に
+        する。消し残しがあれば例外にして完了扱いにしない。
+        deleted_count は記憶＋文字起こしの合計。
         """
         with self._lock:
             rows = self._conn.execute(
@@ -125,10 +139,14 @@ class RetentionSweeper:
         completed: list[DeletionRequest] = []
         for user_id, requested_at, due_at in rows:
             deleted = self._memory.delete_user(user_id)
+            if self._transcripts is not None:
+                deleted += self._transcripts.delete_user(user_id)
             for scope in self._scopes:
                 if self._consent.is_consented(user_id, scope):
                     self._consent.revoke(user_id, scope, float(now))
             remaining = self._memory.count_user(user_id)
+            if self._transcripts is not None:
+                remaining += self._transcripts.count_user(user_id)
             if remaining:
                 raise RuntimeError(
                     f"deletion incomplete for {user_id}: {remaining} rows")
@@ -184,12 +202,17 @@ class RetentionSweeper:
         completed = self.process_deletion_requests(now)
         memory_deleted = self._memory.purge_expired(
             now, self._policy.memory_retention_seconds)
+        transcripts_deleted = (
+            self._transcripts.purge_expired(
+                now, self._policy.memory_retention_seconds)
+            if self._transcripts is not None else 0)
         consent_deleted = self._consent.purge_expired(
             now, contract_ended_at, self._policy.consent_grace_seconds)
         backups_deleted = (self.rotate_backups(backup_dir, now)
                            if backup_dir else 0)
         return SweepReport(
             memory_deleted=memory_deleted,
+            transcripts_deleted=transcripts_deleted,
             consent_deleted=consent_deleted,
             backups_deleted=backups_deleted,
             deletion_requests_completed=len(completed))

@@ -25,6 +25,10 @@ DiscordLiveTransport、Core到達は client.http_client の向こう側だけ。
    VoicePipeline（区間全体の同意を再照会）＋LocalTranscriber。
    Discord形式PCM（48kHz stereo）を16kHz monoへ変換するのはここ。
    文字起こしモデル未配置ならVC拝聴自体を無効にし、合格扱いにしない。
+   撤回時は溜まった音声に加え、過去の transcripts.jsonl 記録も
+   対象者分だけ消す。メンバー削除請求・保持期間削除は
+   edge.retention.RetentionSweeper（記憶＋同意＋transcripts注入）
+   の既存経路をそのまま使う。
 
 秘密情報: Botトークン・顧客トークンは環境変数名だけを保持し、実値は
 開始時に環境から読む。台帳・metrics・通知へ本文・トークンを書かない
@@ -55,6 +59,7 @@ from edge.egress import Egress
 from edge.guard import Guard
 from edge.memory import MemoryStore
 from edge.observe import HeartbeatSender, PermissionPreflight
+from edge.retention import RetentionSweeper
 from edge.resource_metrics import ResourceSampler
 from edge.transcribe_local import (FasterWhisperBackend, LocalTranscriber,
                                    SileroVadOnnxBackend,
@@ -214,6 +219,84 @@ class JsonlSink:
                        if line.strip())
 
 
+class TranscriptSink(JsonlSink):
+    """transcripts.jsonl の所有者。追記に加え対象者分だけの削除を持つ。
+
+    削除は残す行を生バイトのまま一時ファイルへ書き、fsync後に
+    os.replace で原子的に差し替える。削除対象行の本文は差し替え後の
+    ファイル生バイトに残らない。他者行は再直列化せず不変。削除対象が
+    無ければファイルへ触らない。JSONとして読めない行は主体を特定
+    できないため残す（他者分の誤削除を避ける側に倒す）。
+    RetentionSweeper の transcripts 注入面（delete_user / count_user /
+    purge_expired）と同型で、保持期間は呼び出し側ポリシーが決める。
+    """
+
+    def _rewrite(self, drop) -> int:
+        """drop(record)->bool の行を消し、削除件数を返す。"""
+        with self._lock:
+            if not self._path.exists():
+                return 0
+            raw_lines = self._path.read_bytes().splitlines(keepends=True)
+            kept: list[bytes] = []
+            deleted = 0
+            for raw in raw_lines:
+                record = None
+                if raw.strip():
+                    try:
+                        record = json.loads(raw.decode("utf-8"))
+                    except (ValueError, UnicodeDecodeError):
+                        record = None
+                if isinstance(record, dict) and drop(record):
+                    deleted += 1
+                else:
+                    kept.append(raw)
+            if not deleted:
+                return 0
+            tmp = self._path.with_name(self._path.name + ".tmp")
+            with tmp.open("wb") as fh:
+                fh.writelines(kept)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self._path)
+            return deleted
+
+    def delete_user(self, speaker_id: str) -> int:
+        """対象者の過去文字起こし記録だけを消し、件数を返す。"""
+        target = str(speaker_id)
+        return self._rewrite(
+            lambda record: str(record.get("speaker_id", "")) == target)
+
+    def count_user(self, speaker_id: str) -> int:
+        target = str(speaker_id)
+        with self._lock:
+            if not self._path.exists():
+                return 0
+            count = 0
+            for line in self._path.read_text(
+                    encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(record, dict) and \
+                        str(record.get("speaker_id", "")) == target:
+                    count += 1
+            return count
+
+    def purge_expired(self, now: float,
+                      retention_seconds: float) -> int:
+        """保持期間を過ぎた記録を消す。境界ちょうどは保持（記憶と同型）。"""
+        cutoff = float(now) - float(retention_seconds)
+
+        def expired(record: dict) -> bool:
+            at = record.get("at")
+            return isinstance(at, (int, float)) and float(at) < cutoff
+
+        return self._rewrite(expired)
+
+
 @dataclass
 class VerificationRunner:
     """部品を束ねた検証runner。start系は非同期、部品操作は同期面を持つ。
@@ -247,7 +330,11 @@ class VerificationRunner:
     _ledger: JsonlSink = field(init=False, repr=False)
     _metrics_sink: JsonlSink = field(init=False, repr=False)
     _notifications: JsonlSink = field(init=False, repr=False)
-    _transcripts: JsonlSink = field(init=False, repr=False)
+    _transcripts: TranscriptSink = field(init=False, repr=False)
+    _memory: MemoryStore | None = field(init=False, default=None,
+                                        repr=False)
+    _retention: RetentionSweeper | None = field(
+        init=False, default=None, repr=False)
     _lock: threading.Lock = field(init=False, repr=False)
     _assembled: bool = field(init=False, default=False, repr=False)
     _bot_id: str = field(init=False, default="", repr=False)
@@ -282,7 +369,7 @@ class VerificationRunner:
         self._metrics_sink = JsonlSink(self._state_dir / METRICS_FILENAME)
         self._notifications = JsonlSink(
             self._state_dir / NOTIFICATIONS_FILENAME)
-        self._transcripts = JsonlSink(
+        self._transcripts = TranscriptSink(
             self._state_dir / TRANSCRIPTS_FILENAME)
         self._lock = threading.Lock()
         self._counts = {"detected": 0, "posted": 0, "results": {},
@@ -352,11 +439,15 @@ class VerificationRunner:
             # 同じ単一reporter契約で、記録可否はCore側設定が決める。
             self._escalation_reporter = EdgeEscalationReporter(
                 ack_outbox.enqueue_edge_escalation)
+            self._memory = MemoryStore(cfg.db_path)
+            self._retention = RetentionSweeper(
+                self._memory, self._consent, db_path=cfg.db_path,
+                transcripts=self._transcripts)
             adapter = IntegrationAdapter(
                 extractor=CandidateExtractor(
                     set(cfg.text_channel_ids),
                     self_author_id=self._bot_id, db_path=cfg.db_path),
-                memory=MemoryStore(cfg.db_path),
+                memory=self._memory,
                 consent=self._consent,
                 guard=self._guard,
                 egress=self._egress,
@@ -676,15 +767,66 @@ class VerificationRunner:
                      scope=VOICE_CONSENT_SCOPE)
 
     def revoke_consent(self, user_id: str,
-                       now: float | None = None) -> None:
+                       now: float | None = None) -> int:
+        """撤回を記録し、溜まった音声と過去文字起こし記録を消す。
+
+        戻り値は消した過去文字起こし件数。同意記録自体は証明として
+        保持期間（契約期間中＋終了後90日）まで残る。
+        """
         now = float(self.now_fn() if now is None else now)
         self.assemble(self._bot_id)
         self._consent.revoke(str(user_id), VOICE_CONSENT_SCOPE, now)
         if self._voice_buffer is not None:
             # 溜まっている分も即座に消す（次のパケットを待たない）。
             self._voice_buffer.drop_user(str(user_id))
+        transcripts_deleted = self._transcripts.delete_user(str(user_id))
         self._record("consent_revoke", now, user_id=str(user_id),
-                     scope=VOICE_CONSENT_SCOPE)
+                     scope=VOICE_CONSENT_SCOPE,
+                     transcripts_deleted=transcripts_deleted)
+        return transcripts_deleted
+
+    def request_member_deletion(self, user_id: str,
+                                now: float | None = None) -> dict:
+        """メンバー削除請求を受け付け、既存経路で即時実行する。
+
+        RetentionSweeper が記憶＋過去文字起こしを消し、同意を撤回し、
+        消し残し0を確認してから完了にする。溜まった音声も消す。
+        """
+        now = float(self.now_fn() if now is None else now)
+        self.assemble(self._bot_id)
+        if self._voice_buffer is not None:
+            self._voice_buffer.drop_user(str(user_id))
+        self._retention.request_deletion(str(user_id), now)
+        completed = self._retention.process_deletion_requests(now)
+        mine = [r for r in completed if r.user_id == str(user_id)]
+        result = {
+            "user_id": str(user_id),
+            "status": mine[-1].status if mine else "pending",
+            "deleted_count": mine[-1].deleted_count if mine else 0,
+            "due_at": mine[-1].due_at if mine else None,
+        }
+        self._record("member_deletion", now, **result)
+        return result
+
+    def run_retention_sweep(self, now: float | None = None, *,
+                            contract_ended_at: float | None = None,
+                            backup_dir: str | None = None) -> dict:
+        """保持期間削除を1回実行する（記憶・文字起こし180日等）。"""
+        now = float(self.now_fn() if now is None else now)
+        self.assemble(self._bot_id)
+        report = self._retention.run_sweep(
+            now, contract_ended_at=contract_ended_at,
+            backup_dir=backup_dir)
+        result = {
+            "memory_deleted": report.memory_deleted,
+            "transcripts_deleted": report.transcripts_deleted,
+            "consent_deleted": report.consent_deleted,
+            "backups_deleted": report.backups_deleted,
+            "deletion_requests_completed":
+                report.deletion_requests_completed,
+        }
+        self._record("retention_sweep", now, **result)
+        return result
 
     def is_consented(self, user_id: str) -> bool:
         self.assemble(self._bot_id)
@@ -781,6 +923,7 @@ class VerificationRunner:
             "ledger_lines": self._ledger.count(),
             "metrics_lines": self._metrics_sink.count(),
             "notification_lines": self._notifications.count(),
+            "transcript_lines": self._transcripts.count(),
         }
 
     def _periodic_tasks(self) -> ResidentWorker:

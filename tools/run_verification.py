@@ -36,10 +36,14 @@ if __package__ in (None, ""):  # direct script execution
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from edge.consent import ConsentStore
+from edge.memory import MemoryStore
+from edge.retention import RetentionSweeper
 from edge.voice import VOICE_CONSENT_SCOPE
 from integration.live_preflight import (offline_preflight,
                                         online_preflight)
-from integration.verification_runner import (VerificationConfig,
+from integration.verification_runner import (TRANSCRIPTS_FILENAME,
+                                             TranscriptSink,
+                                             VerificationConfig,
                                              VerificationRunner)
 from shared.config import ConfigError, load_config
 
@@ -49,23 +53,60 @@ def _load_runner(config_path: str) -> VerificationRunner:
     return VerificationRunner(config)
 
 
+def _transcripts(config: VerificationConfig) -> TranscriptSink:
+    return TranscriptSink(
+        Path(config.state_dir).expanduser() / TRANSCRIPTS_FILENAME)
+
+
 def _consent_command(args) -> int:
     config = VerificationConfig.from_config_dict(
         load_config(args.config))
     store = ConsentStore(config.db_path)
     try:
+        transcripts_deleted = 0
         if args.action == "grant":
             store.grant(args.user_id, VOICE_CONSENT_SCOPE, time.time())
         elif args.action == "revoke":
             store.revoke(args.user_id, VOICE_CONSENT_SCOPE, time.time())
+            # 過去文字起こし記録も対象者分だけ消す（runner撤回と同型）。
+            transcripts_deleted = _transcripts(config).delete_user(
+                args.user_id)
         print(json.dumps({
             "user_id": args.user_id, "scope": VOICE_CONSENT_SCOPE,
             "consented": store.is_consented(args.user_id,
-                                            VOICE_CONSENT_SCOPE)},
+                                            VOICE_CONSENT_SCOPE),
+            "transcripts_deleted": transcripts_deleted},
             ensure_ascii=False))
         return 0
     finally:
         store.close()
+
+
+def _deletion_command(args) -> int:
+    """メンバー削除請求: 既存RetentionSweeper経路で即時実行する。"""
+    config = VerificationConfig.from_config_dict(
+        load_config(args.config))
+    memory = MemoryStore(config.db_path)
+    consent = ConsentStore(config.db_path)
+    sweeper = RetentionSweeper(
+        memory, consent, db_path=config.db_path,
+        transcripts=_transcripts(config))
+    try:
+        now = time.time()
+        sweeper.request_deletion(args.user_id, now)
+        completed = sweeper.process_deletion_requests(now)
+        mine = [r for r in completed if r.user_id == args.user_id]
+        print(json.dumps({
+            "user_id": args.user_id,
+            "status": mine[-1].status if mine else "pending",
+            "deleted_count": mine[-1].deleted_count if mine else 0,
+            "due_at": mine[-1].due_at if mine else None},
+            ensure_ascii=False))
+        return 0 if mine else 2
+    finally:
+        sweeper.close()
+        consent.close()
+        memory.close()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -96,10 +137,18 @@ def main(argv: list[str] | None = None) -> int:
                                 choices=["grant", "revoke", "status"])
     consent_parser.add_argument("--config", required=True)
     consent_parser.add_argument("--user-id", required=True)
+    deletion_parser = sub.add_parser(
+        "deletion",
+        help="メンバー削除請求を即時実行する（記憶＋過去文字起こし"
+             "削除＋同意撤回、消し残し確認付き）")
+    deletion_parser.add_argument("--config", required=True)
+    deletion_parser.add_argument("--user-id", required=True)
     args = parser.parse_args(argv)
     try:
         if args.command == "consent":
             return _consent_command(args)
+        if args.command == "deletion":
+            return _deletion_command(args)
         if args.command == "preflight":
             config = load_config(args.config)
             if not args.online:
