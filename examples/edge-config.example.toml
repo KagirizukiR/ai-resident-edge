@@ -40,6 +40,8 @@ use_tls = true
 # サーバーの実物に差し替える。Botトークンは環境変数参照だけを書く。
 [edge.discord]
 guild_id = "333333333333333333"
+# Application（Botユーザー）ID。設定時はセッション確認で一致を必須にする。
+# application_id = "333333333333333334"
 # 18歳以上確認済みロール。未設定・未付与の話者はVC対象にならない。
 adult_role_id = "444444444444444444"
 discord_token = "env:AI_RESIDENT_DISCORD_TOKEN"
@@ -76,6 +78,10 @@ preflight_interval_seconds = 30
 # mode = "discord": Discord実接続へ送信する。Botトークン
 #   （edge.discord.discord_token のenv）が未設定なら、モック送信で
 #   起動し明示ログを出す（Discordへの投稿は行われない）。
+# mode = "shadow": 影武者。Gateway受信・生成・判断記録は実接続で
+#   回すが、送信先はモックsinkだけでありDiscordへ投稿・DM・
+#   ロール操作・VC接続を一切行わない。Botトークン未設定・
+#   guild_id未設定では起動を拒否する（モックへ倒さない）。
 # mode = "mock": ローカルのモックsink（本文なし・文字数とsha256だけ）
 #   へ書き、入力は mock_inbox_path のJSONL（1行1イベント）を読む。
 #   合成イベントでの1周確認用。外部へは何も出ない。

@@ -25,6 +25,7 @@ start_recording の存在を確認したが、録音ファイル単位の受け�
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import threading
@@ -99,6 +100,16 @@ class DiscordLiveConfig:
     # 同意案内チャンネル。設定時はボタン/リアクション操作をこの
     # チャンネル分だけ同意導線へ流す（他チャンネルの操作は拾わない）。
     consent_guide_channel_id: str = ""
+    # 影武者（shadow）: Gateway受信・生成・記録は通常どおり行うが、
+    # Discordへの書き込み（投稿・DM・ロール付与/剥奪・同意確認の
+    # ephemeral返信・VC接続）を接続境界自体で構造的に止める。
+    # transport()/role_request() は実clientへ触れず記録だけを返し、
+    # connect_voice() は拒否する。入口側のsink注入と二重に閉じる。
+    shadow_mode: bool = False
+    # Application（Botユーザー）IDのピン留め。設定時はセッション
+    # 確認で /users/@me の id 一致を必須にし、別Botのトークンを
+    # 掴んだまま影武者観測を始めない。
+    application_id: str = ""
     token_env: str = "AI_RESIDENT_DISCORD_TOKEN"
     send_timeout_seconds: float = 10.0
 
@@ -168,6 +179,11 @@ def check_bot_session(
     if not isinstance(data, dict):
         return BotSessionHealth(
             {"status": "network_error", "error": "InvalidResponse"}, 3)
+    if cfg.application_id and str(data.get("id") or "") != cfg.application_id:
+        return BotSessionHealth(
+            {"status": "application_mismatch", "bot_id": data.get("id"),
+             "expected_application_id": cfg.application_id,
+             "portal_login_needed": False}, 3)
     return BotSessionHealth(
         {"status": "healthy", "bot_id": data.get("id"),
          "bot_username": data.get("username"),
@@ -290,8 +306,11 @@ def normalize_message(message, *, self_author_id: str = "") -> dict:
     is_dm = str(getattr(channel_type, "name", channel_type)) == "private" \
         or type(channel).__name__ in ("DMChannel", "PartialMessageable") \
         and getattr(channel, "guild", None) is None
+    guild = getattr(message, "guild", None) or getattr(
+        channel, "guild", None)
     return {
         "event_id": _attr_id(message),
+        "guild_id": _attr_id(guild),
         "channel_id": _attr_id(channel),
         "author_id": _attr_id(author),
         "text": str(getattr(message, "content", "") or ""),
@@ -329,6 +348,8 @@ def normalize_interaction(interaction) -> dict:
         else float(created or 0.0)
     return {
         "event_id": _attr_id(interaction),
+        "guild_id": _attr_id(getattr(interaction, "guild", None))
+        or str(getattr(interaction, "guild_id", "") or ""),
         "channel_id": _attr_id(channel) or str(
             getattr(interaction, "channel_id", "") or ""),
         "author_id": _attr_id(user),
@@ -354,6 +375,7 @@ def normalize_reaction(payload, *, removed: bool = False) -> dict:
     kind = "reaction_remove" if removed else "reaction_add"
     return {
         "event_id": f"reaction:{message_id}:{user_id}:{emoji_text}:{kind}",
+        "guild_id": str(getattr(payload, "guild_id", "") or ""),
         "channel_id": channel_id,
         "author_id": user_id,
         "kind": kind,
@@ -738,6 +760,36 @@ def consent_reply_text(result: dict | None) -> str:
     return "操作を受け付けました。"
 
 
+class ShadowSinkTransport:
+    """影武者用transport。実clientへ触れず記録だけを返す。
+
+    DiscordSendRequest の本文は保持せず、宛先・文字数・sha256だけを
+    メタデータとして数える。send_message / send_message_async の
+    どちらから呼ばれても外部送信能力を持たない。
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.records: list[dict] = []
+
+    def send_message(self, request: DiscordSendRequest) -> DiscordSendResult:
+        with self._lock:
+            self.records.append({
+                "channel_id": str(request.channel_id),
+                "text_chars": len(request.content),
+                "text_sha256": hashlib.sha256(
+                    request.content.encode("utf-8")).hexdigest(),
+            })
+            seq = len(self.records)
+        return DiscordSendResult(
+            message_id=f"shadow-{seq}",
+            channel_id=str(request.channel_id))
+
+    async def send_message_async(
+            self, request: DiscordSendRequest) -> DiscordSendResult:
+        return self.send_message(request)
+
+
 @dataclass
 class DiscordLiveAdapter:
     """Gateway常駐の組み立て。開始・停止・VC接続の入口を持つ。"""
@@ -751,12 +803,22 @@ class DiscordLiveAdapter:
     health: GatewayHealth = field(default_factory=GatewayHealth)
     _client: object | None = field(default=None, repr=False)
     _voice_client: object | None = field(default=None, repr=False)
+    _shadow_sink: ShadowSinkTransport | None = field(
+        default=None, repr=False)
+    shadow_role_requests: int = field(default=0, repr=False)
+    shadow_dropped_other_guild: int = field(default=0, repr=False)
 
     @property
     def client(self):
         return self._client
 
-    def transport(self) -> DiscordLiveTransport:
+    def transport(self):
+        if self.config.shadow_mode:
+            # 影武者: 実transport自体を渡さない。呼び出し側が誤って
+            # 注入しても投稿経路が存在しない形にする。
+            if self._shadow_sink is None:
+                self._shadow_sink = ShadowSinkTransport()
+            return self._shadow_sink
         return DiscordLiveTransport(
             client_getter=lambda: self._client,
             loop_getter=lambda: getattr(self._client, "loop", None))
@@ -764,6 +826,15 @@ class DiscordLiveAdapter:
     def self_author_id(self) -> str:
         user = getattr(self._client, "user", None)
         return _attr_id(user)
+
+    def _other_guild(self, event: dict) -> bool:
+        """設定guild外のイベントか。guild不明（DM等）は対象外。"""
+        pinned = self.config.guild_id
+        seen = str(event.get("guild_id") or "")
+        if pinned and seen and seen != pinned:
+            self.shadow_dropped_other_guild += 1
+            return True
+        return False
 
     def build_client(self):
         require_discord()
@@ -784,6 +855,8 @@ class DiscordLiveAdapter:
                 time.time(), getattr(client, "latency", None))
             event = normalize_message(
                 message, self_author_id=adapter.self_author_id())
+            if adapter._other_guild(event):
+                return
             guide = adapter.config.consent_guide_channel_id
             if guide and event["channel_id"] == guide:
                 # 同意コマンドはロール要求の同期待ちを含むため、
@@ -799,6 +872,8 @@ class DiscordLiveAdapter:
             if adapter.on_consent_event is None:
                 return
             event = normalize_interaction(interaction)
+            if adapter._other_guild(event):
+                return
             guide = adapter.config.consent_guide_channel_id
             if guide and event["channel_id"] != guide:
                 return
@@ -806,6 +881,10 @@ class DiscordLiveAdapter:
             # ループ上から直接呼ぶと詰まる。必ずスレッドへ逃がす。
             result = await asyncio.to_thread(
                 adapter.on_consent_event, event)
+            if adapter.config.shadow_mode:
+                # ephemeral確認返信もDiscordへの書き込みであり、
+                # 影武者では送らない（同意記録自体は導線側で済む）。
+                return
             response = getattr(interaction, "response", None)
             if response is not None and not response.is_done():
                 try:
@@ -819,6 +898,8 @@ class DiscordLiveAdapter:
             if adapter.on_consent_event is None:
                 return
             event = normalize_reaction(payload, removed=False)
+            if adapter._other_guild(event):
+                return
             guide = adapter.config.consent_guide_channel_id
             if guide and event["channel_id"] != guide:
                 return
@@ -829,6 +910,8 @@ class DiscordLiveAdapter:
             if adapter.on_consent_event is None:
                 return
             event = normalize_reaction(payload, removed=True)
+            if adapter._other_guild(event):
+                return
             guide = adapter.config.consent_guide_channel_id
             if guide and event["channel_id"] != guide:
                 return
@@ -854,6 +937,9 @@ class DiscordLiveAdapter:
 
     async def connect_voice(self):
         """VCへ接続し、同意限定sinkで受信を始める。発話はしない。"""
+        if self.config.shadow_mode:
+            raise RuntimeError(
+                "voice connect is disabled in shadow mode")
         require_voice_recv()
         if self.voice_buffer is None:
             raise RuntimeError("voice_buffer is not configured")
@@ -879,6 +965,10 @@ class DiscordLiveAdapter:
         request: action=grant_role|revoke_role, user_id, role_id。
         本文・理由文に個人情報は入れない。失敗は種別だけを例外にする。
         """
+        if self.config.shadow_mode:
+            self.shadow_role_requests += 1
+            return {"ok": True, "status": "shadow_recorded",
+                    "mock": True}
         client = self._client
         if client is None:
             raise DiscordTransportError("discord client not connected",
@@ -918,6 +1008,10 @@ class DiscordLiveAdapter:
         ループスレッド上から呼んではならない（待ち先が同じループで
         詰まる）。同意操作ハンドラは asyncio.to_thread で逃がす。
         """
+        if self.config.shadow_mode:
+            self.shadow_role_requests += 1
+            return {"ok": True, "status": "shadow_recorded",
+                    "mock": True}
         client = self._client
         loop = getattr(client, "loop", None) if client is not None else None
         if loop is None or not loop.is_running():

@@ -30,6 +30,14 @@ egress送信先は設定 ``edge.egress.mode`` で切り替える:
   文字数とsha256だけ）。入力は ``edge.egress.mock_inbox_path`` の
   JSONL（1行1イベント、候補抽出の入力形）を常駐ワーカーが読む。
   合成イベントでの1周実測・導入前確認用であり、外部へは何も出ない。
+- ``shadow``（影武者）: Gateway受信は実接続で行い候補抽出・生成・
+  判断記録まで通常どおり回すが、送信先はモックsinkだけであり
+  Discordへ投稿・DM・ロール付与/剥奪・同意確認返信・VC接続を
+  一切行わない。入口が実transportを注入しないことに加え、
+  DiscordLiveAdapter自体も shadow_mode で書き込み経路を持たない
+  （二重の構造担保）。Botトークン未設定・guild_id未設定では
+  黙ってモックへ倒さず起動を拒否する（観測していない影武者を
+  稼働中と偽らない）。VC経路は egress_mode_shadow で無効化する。
 
 kill switchは ``edge.kill_switch_file``（既定: DBと同じディレクトリの
 ``KILL_SWITCH``）の有無を1秒間隔でguardへ反映する。ファイルを作れば
@@ -172,7 +180,7 @@ from shared.wire import GenerationKind, QuotaExceededError
 
 LogFn = Callable[[dict], None]
 
-EGRESS_MODES = ("discord", "mock")
+EGRESS_MODES = ("discord", "mock", "shadow")
 DEFAULT_CORE_HOST = "127.0.0.1"
 DEFAULT_CORE_PORT = 8443
 
@@ -284,7 +292,22 @@ def _egress_settings(config: dict,
     if requested == "discord" and not token_present:
         mode = "mock"
         fallback_reason = "discord_token_unset"
+    guild_id = str(discord_cfg.get("guild_id", "") or "")
+    application_id = str(discord_cfg.get("application_id", "") or "")
+    if requested == "shadow":
+        # 影武者は実受信が前提。トークン・対象guildが無ければ
+        # 観測ゼロのまま「影武者稼働中」になるため起動を拒否する。
+        if not token_present:
+            raise ConfigError(
+                "edge.egress.mode=shadow requires the Discord bot "
+                "token env to be set (no silent mock fallback)")
+        if not guild_id:
+            raise ConfigError(
+                "edge.egress.mode=shadow requires "
+                "edge.discord.guild_id (observation target pin)")
     return {
+        "guild_id": guild_id,
+        "application_id": application_id,
         "requested_mode": requested,
         "mode": mode,
         "fallback_reason": fallback_reason,
@@ -321,7 +344,7 @@ def _voice_settings(config: dict, environ: Mapping[str, str],
 
     無効理由は最初に当たったもの1つを返す（fail-closed）:
     config_disabled / discord_token_unset / egress_mode_mock /
-    consent_role_missing / voice_channel_missing /
+    egress_mode_shadow / consent_role_missing / voice_channel_missing /
     adult_role_missing / transcriber_model_unset。
     """
     edge = config.get("edge") or {}
@@ -354,6 +377,8 @@ def _voice_settings(config: dict, environ: Mapping[str, str],
         reason = "config_disabled"
     elif not egress["discord_token_present"]:
         reason = "discord_token_unset"
+    elif egress["mode"] == "shadow":
+        reason = "egress_mode_shadow"
     elif egress["mode"] != "discord":
         reason = "egress_mode_mock"
     elif not consent_role_id:
@@ -639,6 +664,9 @@ def check_service(role: str, config: dict,
         "egress_fallback_reason": egress["fallback_reason"],
         "discord_token_env": egress["discord_token_env"],
         "discord_token_present": egress["discord_token_present"],
+        "discord_guild_id": egress["guild_id"],
+        "discord_application_id": egress["application_id"],
+        "egress_shadow": egress["mode"] == "shadow",
         "voice_enabled": voice["enabled"],
         "voice_requested_enabled": voice["requested_enabled"],
         "voice_disabled_reason": voice["disabled_reason"],
@@ -880,11 +908,14 @@ class EdgeService:
         self._live_adapter: DiscordLiveAdapter | None = None
         self._mock_sink: _MockSink | None = None
         self._pipeline: EventPipeline | None = None
-        if self.egress_mode == "discord":
-            if not HAS_DISCORD:
+        if self.egress_mode in ("discord", "shadow"):
+            if self.egress_mode == "discord" and not HAS_DISCORD:
                 raise RuntimeError(
                     "discord.py is not installed; install "
                     "requirements.txt or set edge.egress.mode=mock")
+            # shadowは組み立て（設定検証・合成注入）だけなら
+            # discord.py無しでも行えるが、start()で導入必須を
+            # 強制し、受信できないまま常駐しない。
             discord_cfg = edge.get("discord") or {}
             self._live_adapter = DiscordLiveAdapter(
                 config=DiscordLiveConfig(
@@ -897,10 +928,20 @@ class EdgeService:
                     adult_role_id=self.voice_settings["adult_role_id"],
                     consent_guide_channel_id=self.consent_settings[
                         "guide_channel_id"],
+                    shadow_mode=self.egress_mode == "shadow",
+                    application_id=self.egress_settings[
+                        "application_id"],
                     token_env=self.egress_settings["discord_token_env"]),
                 on_event=self._on_discord_event,
                 on_consent_event=self._on_consent_event)
-            sender = make_sender(self._live_adapter.transport())
+            if self.egress_mode == "shadow":
+                # 実transportを注入しない。生成結果はsink記録だけ。
+                sink_path = self.egress_settings["mock_sink_path"] \
+                    or str(db_dir / "mock-egress.jsonl")
+                self._mock_sink = _MockSink(sink_path)
+                sender = self._mock_sink
+            else:
+                sender = make_sender(self._live_adapter.transport())
         else:
             sink_path = self.egress_settings["mock_sink_path"] or str(
                 db_dir / "mock-egress.jsonl")
@@ -1046,7 +1087,8 @@ class EdgeService:
                 self._live_adapter.voice_buffer = self.voice_buffer
         # 同意導線の組み立て。ロール要求は単一egress境界
         # （Discord接続境界）へ、トークン未設定時はモックsinkへ。
-        if self._live_adapter is not None:
+        if self._live_adapter is not None \
+                and self.egress_mode == "discord":
             role_egress = self._live_adapter.role_request
         else:
             role_sink_path = self.consent_settings[
@@ -1146,6 +1188,7 @@ class EdgeService:
             "egress_pending": len(self.egress.pending_outbox()),
             "kill_switch": self.guard.is_stopped(),
             "egress_mock": self.egress_mode == "mock",
+            "egress_shadow": self.egress_mode == "shadow",
             "voice_enabled": self.voice_enabled,
             "voice_transcribed": self._voice_counts["transcribed"],
             "voice_quarantined": self._voice_counts["quarantined"],
@@ -1202,6 +1245,10 @@ class EdgeService:
             "adapter_pending": self.adapter.pending_count,
             "ack_pending": self.ack_outbox.pending_count(),
             "mock_sent": self._mock_sink.sent if self._mock_sink else 0,
+            "egress_shadow": self.egress_mode == "shadow",
+            "discord_guild_id": self.egress_settings["guild_id"],
+            "discord_application_id":
+                self.egress_settings["application_id"],
             "worker": self.worker.stats(),
             "pipeline": self.pipeline.stats(),
             "voice": self.voice_status(),
@@ -2195,7 +2242,21 @@ class EdgeService:
     def start(self) -> None:
         if self._started:
             return
+        if self.egress_mode == "shadow" and not HAS_DISCORD:
+            raise RuntimeError(
+                "discord.py is not installed; shadow mode needs "
+                "Gateway ingress (install requirements.txt)")
         self._started = True
+        if self.egress_mode == "shadow":
+            self._log({
+                "event": "edge.egress.shadow",
+                "detail": "影武者: Gateway受信・生成・判断記録のみ。"
+                          "Discordへの投稿・DM・ロール操作・VC接続は"
+                          "構造的に行われない。",
+                "discord_guild_id": self.egress_settings["guild_id"],
+                "discord_application_id":
+                    self.egress_settings["application_id"],
+                "at": time.time()})
         self._started_at = time.time()
         if self.egress_settings["fallback_reason"]:
             self._log({

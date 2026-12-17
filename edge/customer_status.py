@@ -62,6 +62,8 @@ def build_customer_status_payload(*, tenant_id: str, at: float,
         reasons.append("core_unreachable")
     if operating.get("egress_mode") == "mock":
         reasons.append("egress_mock")
+    if operating.get("egress_mode") == "shadow":
+        reasons.append("egress_shadow")
     if usage is None:
         reasons.append("usage_unavailable")
     if kill_switch_stopped:
