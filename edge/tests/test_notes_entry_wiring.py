@@ -219,6 +219,103 @@ class TestNotesEntryDelivery(unittest.TestCase):
             finally:
                 service2.stop()
 
+    def test_periodic_crash_after_delivery_reconciled_once_on_restart(self):
+        """配送直後落下（計上・試行記録前）を入口再起動で1回だけ補正。
+
+        outboxはdeliveredのまま、summary分の計上マークをpendingへ
+        戻し投稿時刻とperiodic_generation記録を消して落下を模擬する。
+        再起動（build_edge_service）でadapter照合がperiodic scopeを
+        投稿時刻へ1回だけ戻し、guard頻度上限（2件/時）が効いて
+        再生成・再配送は起きない。もう一度再起動しても二重計上
+        しない。
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            seed_memory(tmp, NOW)
+            service = build_edge_service(
+                make_config(tmp), environ=ENV, log=lambda _e: None,
+                core_client=FakeCore())
+            result = service._notes_tick(NOW)
+            self.assertEqual(
+                [r["status"] for r in result["results"]],
+                ["delivered", "delivered"])
+            self.assertEqual(service.status()["mock_sent"], 2)
+            service.stop()
+
+            conn = sqlite3.connect(f"{tmp}/edge.db")
+            key = conn.execute(
+                "SELECT idempotency_key FROM edge_delivery_count_marks"
+                " WHERE scope = 'periodic'"
+                " AND idempotency_key LIKE 'periodic:summary:%'"
+            ).fetchone()[0]
+            conn.execute(
+                "UPDATE edge_delivery_count_marks SET counted = 0,"
+                " counted_at = 0 WHERE idempotency_key = ?", (key,))
+            conn.execute(
+                "DELETE FROM edge_post_times WHERE delivery_key = ?",
+                (key,))
+            conn.execute(
+                "DELETE FROM periodic_generation WHERE request_id = ?",
+                (key,))
+            conn.commit(); conn.close()
+            self.assertEqual(
+                query(tmp, "SELECT COUNT(*) FROM edge_post_times"),
+                [(1,)])
+
+            logs2 = []
+            core2 = FakeCore()
+            service2 = build_edge_service(
+                make_config(tmp), environ=ENV, log=logs2.append,
+                core_client=core2)
+            try:
+                reconciled = [
+                    e for e in logs2
+                    if e["event"] == "edge.activity_state.reconciled"]
+                self.assertEqual(len(reconciled), 1, logs2)
+                self.assertEqual(reconciled[0]["scope"], "periodic")
+                self.assertEqual(reconciled[0]["outcome"], "applied")
+                self.assertEqual(
+                    query(tmp, "SELECT COUNT(*) FROM edge_post_times"),
+                    [(2,)])
+                self.assertEqual(
+                    query(tmp, "SELECT COUNT(*) FROM"
+                               " edge_delivery_count_marks"
+                               " WHERE counted = 0"),
+                    [(0,)])
+                # 戻した投稿時刻でguard頻度上限が効き、記録が消えた
+                # summaryも再生成・再配送されない。
+                result2 = service2._notes_tick(NOW + 120)
+                by_kind = {r["kind"]: (r["status"], r["reason"])
+                           for r in result2["results"]}
+                self.assertEqual(by_kind["summary"],
+                                 ("skipped_guard", "frequency_limit"))
+                self.assertEqual(by_kind["long_note"][0],
+                                 "skipped_frequency")
+                self.assertEqual(core2.calls, [])
+                self.assertEqual(service2.status()["mock_sent"], 0)
+            finally:
+                service2.stop()
+
+            # 再々起動でも二重計上しない（照合ログなし・件数不変）。
+            logs3 = []
+            service3 = build_edge_service(
+                make_config(tmp), environ=ENV, log=logs3.append,
+                core_client=FakeCore())
+            try:
+                self.assertEqual(
+                    [e for e in logs3
+                     if e["event"]
+                     == "edge.activity_state.reconciled"], [])
+                self.assertEqual(
+                    query(tmp, "SELECT COUNT(*) FROM edge_post_times"),
+                    [(2,)])
+                self.assertEqual(
+                    query(tmp, "SELECT scope, counted FROM"
+                               " edge_delivery_count_marks"
+                               " ORDER BY scope"),
+                    [("periodic", 1), ("periodic", 1)])
+            finally:
+                service3.stop()
+
     def test_kill_switch_file_stops_periodic_generation(self):
         with tempfile.TemporaryDirectory() as tmp:
             seed_memory(tmp, NOW)
