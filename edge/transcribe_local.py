@@ -255,7 +255,14 @@ class SileroVadOnnxBackend:
 
         session = self._load()
         audio = numpy.asarray(samples, dtype=numpy.float32)
+        # Silero VAD ONNXは版で入出力が違う: v5系は state(2,1,128)+sr、
+        # v6系（faster-whisper同梱 silero_vad_v6.onnx）は h/c(1,1,128)で
+        # srなし。モデル実物の入力名で判定し、どちらでも動くようにする
+        # （顧客VMに置かれた版でVC経路が落ちないため。B第219波実測）。
+        input_names = {i.name for i in session.get_inputs()}
         state = numpy.zeros((2, 1, 128), dtype=numpy.float32)
+        h = numpy.zeros((1, 1, 128), dtype=numpy.float32)
+        c = numpy.zeros((1, 1, 128), dtype=numpy.float32)
         context = numpy.zeros((1, self._CONTEXT), dtype=numpy.float32)
         probabilities: list[float] = []
         with self._lock:
@@ -266,11 +273,19 @@ class SileroVadOnnxBackend:
                         window, (0, self._WINDOW - len(window)))
                 frame = numpy.concatenate(
                     [context, window.reshape(1, -1)], axis=1)
-                output, state = session.run(
-                    None, {"input": frame, "state": state,
-                           "sr": numpy.array(sample_rate,
-                                             dtype=numpy.int64)})
-                probabilities.append(float(output[0][0]))
+                if "state" in input_names:
+                    output, state = session.run(
+                        None, {"input": frame, "state": state,
+                               "sr": numpy.array(sample_rate,
+                                                 dtype=numpy.int64)})
+                elif "h" in input_names and "c" in input_names:
+                    output, h, c = session.run(
+                        None, {"input": frame, "h": h, "c": c})
+                else:
+                    raise RuntimeError(
+                        "unsupported silero vad model inputs: "
+                        + ",".join(sorted(input_names)))
+                probabilities.append(float(output.reshape(-1)[0]))
                 context = frame[:, -self._CONTEXT:]
         return self._timestamps_from_probabilities(probabilities)
 

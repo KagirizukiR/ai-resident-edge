@@ -201,5 +201,53 @@ class BackendContractTest(unittest.TestCase):
                          [])
 
 
+class _FakeInput:
+    def __init__(self, name):
+        self.name = name
+
+
+class _FakeVadSession:
+    """Silero VAD ONNXの版差（v5: state+sr / v6: h/c）を模す偽セッション。"""
+
+    def __init__(self, names):
+        self._names = names
+        self.feeds = []
+
+    def get_inputs(self):
+        return [_FakeInput(n) for n in self._names]
+
+    def run(self, _outputs, feed):
+        import numpy
+        self.feeds.append(sorted(feed))
+        prob = numpy.array([[0.9]], dtype=numpy.float32)
+        if "state" in feed:
+            return [prob, feed["state"]]
+        return [prob, feed["h"], feed["c"]]
+
+
+class VadModelVersionTest(unittest.TestCase):
+    """顧客VMに置かれたSileroモデルの版でVC経路が落ちないこと（B第219波）。
+
+    faster-whisper同梱の silero_vad_v6.onnx は入力 h/c(1,1,128)・srなしで、
+    従来の state(2,1,128)+sr 前提では初回推論で落ちた実測がある。
+    """
+
+    def _spans(self, names):
+        vad = SileroVadOnnxBackend("/nonexistent/silero_vad.onnx")
+        vad._session = _FakeVadSession(names)
+        spans = vad.speech_timestamps([0.1] * 16000, 16000)
+        return spans, vad._session.feeds
+
+    def test_v5_state_interface(self):
+        spans, feeds = self._spans(["input", "state", "sr"])
+        self.assertEqual(len(spans), 1)
+        self.assertTrue(all(f == ["input", "sr", "state"] for f in feeds))
+
+    def test_v6_hc_interface(self):
+        spans, feeds = self._spans(["input", "h", "c"])
+        self.assertEqual(len(spans), 1)
+        self.assertTrue(all(f == ["c", "h", "input"] for f in feeds))
+
+
 if __name__ == "__main__":
     unittest.main()
