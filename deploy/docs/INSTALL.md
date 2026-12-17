@@ -19,12 +19,22 @@
   オフライン束を使わず、ネットワーク経路で
   `requirements.txt`（版範囲固定）を入れる。
 - VM最小要件（実測値。詳細は `deploy/CUSTOMER_README.md`）:
-  textのみはRAM最低512MB／推奨1GB、CPU 1コア、空き1GB以上。
+  textのみはRAM最低512MB／推奨1GB、CPU 1コア、
+  ディスク空き最低1.5GB／推奨2GB。
   VC文字起こし併用はRAM最低2GB／推奨4GB（他サービス同居時）、
-  CPU最低1専有コア／推奨2コア、空き2GB以上（VM全体10GB級）。
+  CPU最低1専有コア／推奨2コア、ディスク空き最低2GB／推奨2.5GB
+  （VM全体10GB級）。
   文字起こし実行中のプロセス合計は約722MiB、仮想メモリ
   ピーク約1.26GiBのため、RAM 1GBへ文字起こし込みで
-  導入しない。
+  導入しない。ディスクは導入中約1,190MB（依存束tar＋展開先＋
+  設置先。導入後は依存束tarと展開先を削除可）、12か月運用
+  （DB約104.5MB＋暗号化世代7件）定常約1,303MB・バックアップ
+  一時ファイル込み約1,512MBが根拠。DB成長は約8.7MB／月
+  （月3,000生成前提）、世代1件≒DB同サイズのため世代数に
+  比例する（3世代なら12か月定常約885MB）。大規模DBの
+  バックアップ作成／復元はメモリピークがDBの約4.1倍
+  （12か月相当で約405〜414MiB）になるため、常駐停止中か
+  閑散時刻に実行する。
 - 専用ユーザー `ai-resident` を作る。rootで常駐させない。
 - 配置先は `/opt/ai-resident`、設定は `/etc/ai-resident`、
   データは `/var/lib/ai-resident`、ログは journald を使う。
@@ -68,6 +78,12 @@
    # 失敗する）。ログはjournaldのみで/var/logは使わない。
    sudo chown -R ai-resident:ai-resident \
      /opt/ai-resident /var/lib/ai-resident
+   # 導入完了後、依存束tarと展開先は削除してよい（約722MB解放。
+   # 再導入・依存更新時は依存束を再取得する）。導入中は
+   # tar＋展開先＋設置先で約1,190MBを使うため、空き1.5GB未満の
+   # VMへは導入しない。
+   sudo rm -rf /opt/ai-resident-deps \
+     ai-resident-edge-offline-deps-<版>.tar.gz
    ```
 
 2. 設定ファイルを作る。`examples/edge-config.example.toml` を
