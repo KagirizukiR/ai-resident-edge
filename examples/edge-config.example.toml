@@ -63,3 +63,18 @@ mode = "discord"
 [edge.worker]
 pending_interval_seconds = 30
 heartbeat_interval_seconds = 60
+
+# VC経路（tools/run_service.py が読む）。同意ロール必須・同意記録は
+# edge.dbのconsentテーブル・撤回即時反映。文字起こしはローカル
+# （Silero VAD＋faster-whisper、モデル配置先はenv雛形参照）。
+# Botトークン未設定時はVC経路を無効化し edge.voice.disabled を
+# 明示ログに出す（VCへ接続しない）。同意ロール・VCチャンネル・
+# 成人ロール・モデルのいずれかが欠けても理由付きで無効化する。
+[edge.voice]
+enabled = true
+# channel_id = "222222222222222222"        # 省略時はkind="voice"の先頭
+# consent_role_id = "000000000000000000"   # 省略時は edge.consent_role_id
+# adult_role_id = "444444444444444444"     # 省略時は edge.discord.adult_role_id
+# response_channel_id = "111111111111111111"  # 省略時は先頭テキスト
+# vad_model_env = "AI_RESIDENT_SILERO_VAD_MODEL"
+# whisper_model_env = "AI_RESIDENT_WHISPER_MODEL"

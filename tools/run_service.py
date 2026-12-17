@@ -30,6 +30,21 @@ kill switchは ``edge.kill_switch_file``（既定: DBと同じディレクトリ
 ``KILL_SWITCH``）の有無を1秒間隔でguardへ反映する。ファイルを作れば
 投稿は止まり、消せば再開する。
 
+VC経路（``edge.voice``）もこの入口が組み立てる: 同意ロール必須の
+ConsentVoiceBuffer（同意外PCMはバッファへ入れず破棄）→
+VoicePipeline（区間全体の同意をSQL同意記録で再照会）→
+LocalTranscriber（Silero VAD＋faster-whisper、ローカル実行・
+音声を外部へ送らない）→ 文字起こしを ``voice_transcript`` 候補
+として検知・生成パイプラインへ流す（応答先は
+``edge.voice.response_channel_id``、既定は先頭テキストチャンネル）。
+同意の付与/撤回は ConsentStore（同一edge.dbのconsentテーブル）へ
+記録し、撤回は溜まっている音声も即座に消す。
+**Botトークン未設定時はVC経路を無効化し ``edge.voice.disabled``
+（reason=discord_token_unset）を明示ログに出す**（VCへ接続せず
+受信sinkも付けない）。同意ロール・VCチャンネル・成人ロール・
+文字起こしモデルのいずれかが欠けても同様に理由付きで無効化し、
+テキスト経路だけを続ける（合格扱いにしない）。
+
 Edgeが持つ秘密は顧客トークンとBotトークンだけであり、署名秘密鍵は
 持たない。秘密は設定へ直書きさせず env:NAME 参照だけを許可し
 （shared.configが機械拒否する）、実値はログ・heartbeat・モックsinkへ
@@ -56,12 +71,16 @@ from client.http_client import HttpCoreClient
 from edge.candidate import CandidateExtractor
 from edge.consent import ConsentStore
 from edge.discord_adapter import make_sender
-from edge.discord_live import (HAS_DISCORD, DiscordLiveAdapter,
-                               DiscordLiveConfig)
+from edge.discord_live import (HAS_DISCORD, ConsentVoiceBuffer,
+                               DiscordLiveAdapter, DiscordLiveConfig)
 from edge.egress import Egress
 from edge.guard import Guard
 from edge.memory import MemoryStore
 from edge.observe import HeartbeatSender
+from edge.transcribe_local import (FasterWhisperBackend, LocalTranscriber,
+                                   SileroVadOnnxBackend,
+                                   pcm16_stereo_48k_to_mono_16k)
+from edge.voice import VOICE_CONSENT_SCOPE, VoicePipeline, VoiceSegment
 from integration.adapter import IntegrationAdapter
 from integration.event_pipeline import EventPipeline
 from integration.resident_worker import ResidentWorker
@@ -194,6 +213,94 @@ def _egress_settings(config: dict,
     }
 
 
+DEFAULT_VAD_MODEL_ENV = "AI_RESIDENT_SILERO_VAD_MODEL"
+DEFAULT_WHISPER_MODEL_ENV = "AI_RESIDENT_WHISPER_MODEL"
+
+
+def _voice_channel_id(config: dict) -> str:
+    edge = config.get("edge") or {}
+    voice_cfg = edge.get("voice") or {}
+    discord_cfg = edge.get("discord") or {}
+    channel_id = str(voice_cfg.get("channel_id", "") or
+                     discord_cfg.get("voice_channel_id", "") or "")
+    if not channel_id:
+        for channel in edge.get("channels") or []:
+            if isinstance(channel, dict) \
+                    and str(channel.get("kind", "")) == "voice" \
+                    and channel.get("channel_id"):
+                channel_id = str(channel["channel_id"])
+                break
+    return channel_id
+
+
+def _voice_settings(config: dict, environ: Mapping[str, str],
+                    egress: dict, text_channels: list[str]) -> dict:
+    """VC経路の有効/無効決定。秘密の実値は結果へ含めない。
+
+    無効理由は最初に当たったもの1つを返す（fail-closed）:
+    config_disabled / discord_token_unset / egress_mode_mock /
+    consent_role_missing / voice_channel_missing /
+    adult_role_missing / transcriber_model_unset。
+    """
+    edge = config.get("edge") or {}
+    voice_cfg = edge.get("voice") or {}
+    discord_cfg = edge.get("discord") or {}
+    requested = voice_cfg.get("enabled", True)
+    if not isinstance(requested, bool):
+        raise ConfigError("edge.voice.enabled must be a boolean")
+    consent_role_id = str(voice_cfg.get("consent_role_id", "") or
+                          edge.get("consent_role_id", "") or "")
+    adult_role_id = str(voice_cfg.get("adult_role_id", "") or
+                        discord_cfg.get("adult_role_id", "") or "")
+    voice_channel_id = _voice_channel_id(config)
+    response_channel_id = str(
+        voice_cfg.get("response_channel_id", "") or "")
+    if response_channel_id and response_channel_id not in text_channels:
+        raise ConfigError(
+            "edge.voice.response_channel_id must be a text channel: "
+            f"{response_channel_id!r}")
+    vad_env = str(voice_cfg.get("vad_model_env", "") or
+                  DEFAULT_VAD_MODEL_ENV)
+    whisper_env = str(voice_cfg.get("whisper_model_env", "") or
+                      DEFAULT_WHISPER_MODEL_ENV)
+    vad_model = str(voice_cfg.get("vad_model_path", "") or
+                    environ.get(vad_env, "") or "").strip()
+    whisper_model = str(voice_cfg.get("whisper_model_path", "") or
+                        environ.get(whisper_env, "") or "").strip()
+    reason = ""
+    if not requested:
+        reason = "config_disabled"
+    elif not egress["discord_token_present"]:
+        reason = "discord_token_unset"
+    elif egress["mode"] != "discord":
+        reason = "egress_mode_mock"
+    elif not consent_role_id:
+        reason = "consent_role_missing"
+    elif not voice_channel_id:
+        reason = "voice_channel_missing"
+    elif not adult_role_id:
+        reason = "adult_role_missing"
+    elif not vad_model or not whisper_model:
+        reason = "transcriber_model_unset"
+    return {
+        "requested_enabled": requested,
+        "enabled": not reason,
+        "disabled_reason": reason,
+        "consent_role_id": consent_role_id,
+        "adult_role_id": adult_role_id,
+        "voice_channel_id": voice_channel_id,
+        "response_channel_id": response_channel_id or
+        (text_channels[0] if text_channels else ""),
+        "vad_model_env": vad_env,
+        "whisper_model_env": whisper_env,
+        "vad_model_present": bool(vad_model),
+        "whisper_model_present": bool(whisper_model),
+        # 実パスは組み立て専用。check/status/ログへは出さない。
+        "_vad_model": vad_model,
+        "_whisper_model": whisper_model,
+    }
+
+
 def check_service(role: str, config: dict,
                   environ: Mapping[str, str] | None = None) -> dict:
     """Edge起動前チェック。秘密の実値は結果へ含めない。"""
@@ -207,6 +314,7 @@ def check_service(role: str, config: dict,
     secret_ref = str(require(config, "edge.tenant_token"))
     _require_env_value(secret_ref, env)  # 実値は捨てる。解決可否だけ確認。
     egress = _egress_settings(config, env)
+    voice = _voice_settings(config, env, egress, _text_channels(config))
     result = {
         "role": "edge",
         "tenant_id": tenant_id,
@@ -219,6 +327,14 @@ def check_service(role: str, config: dict,
         "egress_fallback_reason": egress["fallback_reason"],
         "discord_token_env": egress["discord_token_env"],
         "discord_token_present": egress["discord_token_present"],
+        "voice_enabled": voice["enabled"],
+        "voice_requested_enabled": voice["requested_enabled"],
+        "voice_disabled_reason": voice["disabled_reason"],
+        "voice_channel_id": voice["voice_channel_id"],
+        "voice_consent_role_id": voice["consent_role_id"],
+        "voice_response_channel_id": voice["response_channel_id"],
+        "voice_vad_model_present": voice["vad_model_present"],
+        "voice_whisper_model_present": voice["whisper_model_present"],
         **check_database(db_path),
     }
     return result
@@ -268,10 +384,17 @@ class EdgeService:
                  environ: Mapping[str, str] | None = None,
                  log: LogFn | None = None,
                  heartbeat_file: str = "",
-                 interval_seconds: float = 10.0) -> None:
+                 interval_seconds: float = 10.0,
+                 transcriber=None,
+                 member_info=None) -> None:
+        # transcriber / member_info はテスト注入用（偽transport・
+        # 合成メンバー）。実運用ではモデル配置から LocalTranscriber
+        # を作り、メンバー情報は接続済みDiscord clientから読む。
         self._log = log or _stdout_log
         env = dict(os.environ if environ is None else environ)
         self._environ = env
+        self._injected_transcriber = transcriber
+        self._injected_member_info = member_info
         edge = config.get("edge") or {}
         self.tenant_id = str(require(config, "tenant_id"))
         self.db_path = str(require(config, "edge.db_path"))
@@ -285,6 +408,16 @@ class EdgeService:
         self.text_channels = text_channels
         self.egress_settings = _egress_settings(config, env)
         self.egress_mode = self.egress_settings["mode"]
+        self.voice_settings = _voice_settings(
+            config, env, self.egress_settings, text_channels)
+        if transcriber is not None and \
+                self.voice_settings["disabled_reason"] == \
+                "transcriber_model_unset":
+            # 注入された文字起こし器がある場合はモデル配置不足を
+            # 理由にしない（テスト・差し替え接続点）。
+            self.voice_settings["disabled_reason"] = ""
+            self.voice_settings["enabled"] = True
+        self.voice_enabled = bool(self.voice_settings["enabled"])
         self.kill_switch_file = str(
             edge.get("kill_switch_file", "") or db_dir / "KILL_SWITCH")
         self._heartbeat_file = heartbeat_file or str(
@@ -326,12 +459,11 @@ class EdgeService:
                 config=DiscordLiveConfig(
                     guild_id=str(discord_cfg.get("guild_id", "") or ""),
                     text_channel_ids=tuple(text_channels),
-                    voice_channel_id=str(
-                        discord_cfg.get("voice_channel_id", "") or ""),
-                    consent_role_id=str(
-                        edge.get("consent_role_id", "") or ""),
-                    adult_role_id=str(
-                        discord_cfg.get("adult_role_id", "") or ""),
+                    voice_channel_id=self.voice_settings[
+                        "voice_channel_id"],
+                    consent_role_id=self.voice_settings[
+                        "consent_role_id"],
+                    adult_role_id=self.voice_settings["adult_role_id"],
                     token_env=self.egress_settings["discord_token_env"]),
                 on_event=self._on_discord_event)
             sender = make_sender(self._live_adapter.transport())
@@ -373,6 +505,29 @@ class EdgeService:
         self.pipeline = EventPipeline(
             self.adapter, on_result=self._on_result)
         self._pipeline = self.pipeline
+        # VC経路の組み立て。無効時（トークン未設定等）も同意記録・
+        # 同意判定・文字起こし接続点は組み立て、Discord VCへの
+        # 接続と受信sink取り付けだけを行わない。
+        self._voice_counts = {"transcribed": 0, "quarantined": 0,
+                              "submitted": 0}
+        self.transcriber = self._build_transcriber()
+        self.voice_pipeline: VoicePipeline | None = None
+        self.voice_buffer: ConsentVoiceBuffer | None = None
+        if self.voice_settings["consent_role_id"] and \
+                self.voice_settings["voice_channel_id"]:
+            self.voice_pipeline = VoicePipeline(
+                self.consent.is_consented,
+                consent_role_id=self.voice_settings["consent_role_id"],
+                allowed_channels={
+                    self.voice_settings["voice_channel_id"]})
+            self.voice_buffer = ConsentVoiceBuffer(
+                channel_id=self.voice_settings["voice_channel_id"],
+                consent_role_id=self.voice_settings["consent_role_id"],
+                consent_checker=self.consent.is_consented,
+                member_info=self._member_info,
+                on_segment=self._on_voice_segment)
+            if self.voice_enabled and self._live_adapter is not None:
+                self._live_adapter.voice_buffer = self.voice_buffer
         self.pending_worker = PendingWorker(
             adapter=self.adapter, egress=self.egress,
             ack_outbox=self.ack_outbox, ack_transport=self.core_client)
@@ -388,6 +543,8 @@ class EdgeService:
         self.worker.add_task("kill_switch", 1.0, self._sync_kill_switch)
         if self.egress_mode == "mock":
             self.worker.add_task("mock_inbox", 0.5, self._poll_mock_inbox)
+        if self.voice_buffer is not None:
+            self.worker.add_task("voice_flush", 1.0, self.flush_voice)
         self._kill_by_file = False
         self._discord_thread: threading.Thread | None = None
         self._discord_loop: asyncio.AbstractEventLoop | None = None
@@ -402,6 +559,9 @@ class EdgeService:
             "egress_pending": len(self.egress.pending_outbox()),
             "kill_switch": self.guard.is_stopped(),
             "egress_mock": self.egress_mode == "mock",
+            "voice_enabled": self.voice_enabled,
+            "voice_transcribed": self._voice_counts["transcribed"],
+            "voice_quarantined": self._voice_counts["quarantined"],
         }
 
     def status(self) -> dict:
@@ -419,7 +579,162 @@ class EdgeService:
             "mock_sent": self._mock_sink.sent if self._mock_sink else 0,
             "worker": self.worker.stats(),
             "pipeline": self.pipeline.stats(),
+            "voice": self.voice_status(),
         }
+
+    # -- VC経路 ---------------------------------------------------------
+    def _build_transcriber(self):
+        if self._injected_transcriber is not None:
+            return self._injected_transcriber
+        vad_model = self.voice_settings["_vad_model"]
+        whisper_model = self.voice_settings["_whisper_model"]
+        if not vad_model or not whisper_model:
+            return None  # モデル未配置: VC拝聴は無効（合格扱いにしない）
+        return LocalTranscriber(SileroVadOnnxBackend(vad_model),
+                                FasterWhisperBackend(whisper_model))
+
+    def voice_status(self) -> dict:
+        return {
+            "enabled": self.voice_enabled,
+            "requested_enabled":
+                self.voice_settings["requested_enabled"],
+            "disabled_reason": self.voice_settings["disabled_reason"],
+            "voice_channel_id": self.voice_settings["voice_channel_id"],
+            "consent_role_id": self.voice_settings["consent_role_id"],
+            "response_channel_id":
+                self.voice_settings["response_channel_id"],
+            "transcriber_present": self.transcriber is not None,
+            "buffer_present": self.voice_buffer is not None,
+            "counts": dict(self._voice_counts),
+            "buffer": self.voice_buffer.stats()
+            if self.voice_buffer is not None else {},
+            "pipeline": self.voice_pipeline.stats()
+            if self.voice_pipeline is not None else {},
+        }
+
+    def grant_voice_consent(self, user_id: str,
+                            now: float | None = None) -> None:
+        """同意をSQLへ記録する。ロール付与そのものはDiscord側の操作。"""
+        at = time.time() if now is None else float(now)
+        self.consent.grant(str(user_id), VOICE_CONSENT_SCOPE, at)
+        self._log({"event": "edge.voice.consent_grant",
+                   "user_id": str(user_id), "scope": VOICE_CONSENT_SCOPE,
+                   "at": at})
+
+    def revoke_voice_consent(self, user_id: str,
+                             now: float | None = None) -> None:
+        """撤回をSQLへ記録し、溜まっている音声も即座に消す。"""
+        at = time.time() if now is None else float(now)
+        self.consent.revoke(str(user_id), VOICE_CONSENT_SCOPE, at)
+        dropped = self.voice_buffer.drop_user(str(user_id)) \
+            if self.voice_buffer is not None else False
+        self._log({"event": "edge.voice.consent_revoke",
+                   "user_id": str(user_id), "scope": VOICE_CONSENT_SCOPE,
+                   "buffer_dropped": bool(dropped), "at": at})
+
+    def is_voice_consented(self, user_id: str) -> bool:
+        return self.consent.is_consented(str(user_id), VOICE_CONSENT_SCOPE)
+
+    def _member_info(self, user_id: str) -> tuple[frozenset[str], bool]:
+        """ロールと18歳以上確認を読む。取れなければ確認なし（fail-closed）。"""
+        if self._injected_member_info is not None:
+            roles, adult = self._injected_member_info(str(user_id))
+            return frozenset(roles), bool(adult)
+        adapter = self._live_adapter
+        client = getattr(adapter, "client", None) \
+            if adapter is not None else None
+        guild_id = str(getattr(
+            getattr(adapter, "config", None), "guild_id", "") or "") \
+            if adapter is not None else ""
+        if client is None or not guild_id:
+            return frozenset(), False
+        try:
+            guild = client.get_guild(int(guild_id))
+            member = guild.get_member(int(user_id)) if guild else None
+        except (TypeError, ValueError):
+            return frozenset(), False
+        if member is None:
+            return frozenset(), False
+        roles = frozenset(str(role.id)
+                          for role in getattr(member, "roles", []) or [])
+        adult_role = self.voice_settings["adult_role_id"]
+        return roles, bool(adult_role) and adult_role in roles
+
+    def submit_voice_pcm(self, user_id: str, pcm: bytes,
+                         now: float | None = None) -> None:
+        """VC受信sinkの接続点。pcmはDiscord形式48kHz stereo PCM16。
+
+        実接続では ConsentVoiceBuffer へ付けたsinkだけがここへ
+        流す。同意ロール・同意記録・成人確認が欠ける話者の音声は
+        バッファへ入らずその場で捨てられる。
+        """
+        if self.voice_buffer is None:
+            return
+        self.voice_buffer.write_pcm(
+            str(user_id), bytes(pcm),
+            time.time() if now is None else float(now))
+
+    def flush_voice(self, now: float | None = None) -> int:
+        if self.voice_buffer is None:
+            return 0
+        return self.voice_buffer.flush_expired(
+            time.time() if now is None else float(now))
+
+    def _on_voice_segment(self, segment: VoiceSegment) -> None:
+        now = time.time()
+        try:
+            converted = pcm16_stereo_48k_to_mono_16k(bytes(segment.audio))
+        except ValueError:
+            segment.wipe_audio()
+            self._voice_counts["quarantined"] += 1
+            self._log({"event": "edge.voice.quarantined",
+                       "segment_id": segment.segment_id,
+                       "speaker_id": segment.speaker_id,
+                       "reason": "invalid_pcm", "at": now})
+            return
+        segment.wipe_audio()
+        segment.audio = bytearray(converted)
+        assert self.voice_pipeline is not None
+        result = self.voice_pipeline.process(segment, now)
+        if result.status != "accepted" or result.request is None:
+            self._voice_counts["quarantined"] += 1
+            self._log({"event": "edge.voice.quarantined",
+                       "segment_id": segment.segment_id,
+                       "speaker_id": segment.speaker_id,
+                       "reason": result.reason, "at": now})
+            return
+        if self.transcriber is None:
+            result.request.discard()
+            self._voice_counts["quarantined"] += 1
+            self._log({"event": "edge.voice.quarantined",
+                       "segment_id": segment.segment_id,
+                       "speaker_id": segment.speaker_id,
+                       "reason": "transcriber_unavailable", "at": now})
+            return
+        transcript = self.transcriber.transcribe_request(result.request)
+        self._voice_counts["transcribed"] += 1
+        # 本文はログへ出さない。文字数と発話秒数だけを残す。
+        self._log({"event": "edge.voice.transcribed",
+                   "segment_id": segment.segment_id,
+                   "speaker_id": segment.speaker_id,
+                   "text_chars": len(transcript.text),
+                   "speech_seconds": transcript.speech_seconds,
+                   "at": now})
+        if not transcript.text.strip():
+            return
+        event = {
+            "event_id": transcript.request_id,
+            "channel_id": self.voice_settings["response_channel_id"],
+            "author_id": transcript.speaker_id,
+            "text": transcript.text,
+            "created_at": segment.started_at,
+            "kind": "voice_transcript",
+        }
+        outcome = self.pipeline.submit(event, now=now)
+        self._voice_counts["submitted"] += 1
+        self._log({"event": "edge.voice.submitted",
+                   "segment_id": segment.segment_id,
+                   "outcome": outcome, "at": now})
 
     def _on_result(self, event: dict, detected_at: float, result) -> None:
         self._log({
@@ -504,6 +819,22 @@ class EdgeService:
                 "discord_token_env":
                     self.egress_settings["discord_token_env"],
                 "at": time.time()})
+        if self.voice_enabled:
+            self._log({"event": "edge.voice.enabled",
+                       "voice_channel_id":
+                           self.voice_settings["voice_channel_id"],
+                       "consent_role_id":
+                           self.voice_settings["consent_role_id"],
+                       "response_channel_id":
+                           self.voice_settings["response_channel_id"],
+                       "at": time.time()})
+        else:
+            self._log({
+                "event": "edge.voice.disabled",
+                "reason": self.voice_settings["disabled_reason"],
+                "detail": "VC経路は無効化されている。VCへの接続・"
+                          "音声受信は行われない。",
+                "at": time.time()})
         self._sync_kill_switch(time.time())
         self.pipeline.start()
         self.worker.start()
@@ -523,13 +854,41 @@ class EdgeService:
             "mock_sink_path": self.mock_sink_path,
             "mock_inbox_path": self.mock_inbox_path
             if self.egress_mode == "mock" else "",
+            "voice_enabled": self.voice_enabled,
+            "voice_disabled_reason":
+                self.voice_settings["disabled_reason"],
             "at": time.time()})
+
+    async def _connect_voice_when_ready(self) -> None:
+        """Gateway ready後にVCへ接続する（voice有効時のみ呼ばれる）。"""
+        assert self._live_adapter is not None
+        for _ in range(120):
+            health = self._live_adapter.health.status(time.time())
+            if health.get("connected"):
+                break
+            await asyncio.sleep(0.5)
+        else:
+            self._log({"event": "edge.voice.connect_skipped",
+                       "reason": "gateway_not_ready", "at": time.time()})
+            return
+        try:
+            await self._live_adapter.connect_voice()
+        except Exception as exc:  # 接続失敗は可視化して常駐は続ける
+            self._log({"event": "edge.voice.connect_error",
+                       "error": type(exc).__name__, "at": time.time()})
+            return
+        self._log({"event": "edge.voice.connected",
+                   "voice_channel_id":
+                       self.voice_settings["voice_channel_id"],
+                   "at": time.time()})
 
     def _run_discord(self) -> None:
         assert self._live_adapter is not None
         loop = asyncio.new_event_loop()
         self._discord_loop = loop
         asyncio.set_event_loop(loop)
+        if self.voice_enabled:
+            loop.create_task(self._connect_voice_when_ready())
         try:
             loop.run_until_complete(
                 self._live_adapter.start(self._environ))
@@ -553,6 +912,11 @@ class EdgeService:
                 self._log({"event": "edge.discord.close_error",
                            "error": type(exc).__name__,
                            "at": time.time()})
+        if self.voice_buffer is not None:
+            try:
+                self.voice_buffer.flush_all()
+            except Exception:
+                pass
         worker_stopped = self.worker.stop(timeout=10.0)
         pipeline_stopped = self.pipeline.stop(timeout=10.0)
         status = self.status()
@@ -569,7 +933,8 @@ class EdgeService:
             k: status[k] for k in (
                 "egress_mode", "kill_switch", "adapter_pending",
                 "ack_pending", "mock_sent", "worker_stopped",
-                "pipeline_stopped")}, "at": time.time()})
+                "pipeline_stopped")},
+            "voice": self.voice_status(), "at": time.time()})
         return status
 
     def run(self, once: bool = False) -> int:
