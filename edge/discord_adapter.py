@@ -90,6 +90,14 @@ def normalize_gateway_event(raw: dict, *, self_author_id: str = "") -> dict:
         str(referenced_author.get("id", "")) == self_author_id,
         "reply_to": (str(referenced["id"]) if referenced.get("id")
                      else raw.get("reply_to")),
+        # メンション先の主体ID一覧。第三者申告の主体は自由文の
+        # 名前推測ではなく、この機械的なメンションでだけ決める。
+        "mention_ids": [str(m.get("id")) for m in mentions
+                        if isinstance(m, dict) and m.get("id")]
+                       or [str(m) for m in
+                           (raw.get("mention_ids") or []) if m],
+        "is_dm": bool(raw.get("is_dm"))
+                 or str(raw.get("channel_id", "")).startswith("dm:"),
     }
 
 
@@ -107,9 +115,14 @@ def instruction_to_request(instruction: Instruction,
 
 def make_sender(transport: DiscordTransport,
                 timeout_seconds: float = 10.0
-                ) -> Callable[[Instruction], None]:
-    """egressへ注入するsenderを作る。送信経路はegressだけに保つ。"""
-    def sender(instruction: Instruction) -> None:
-        transport.send_message(
+                ) -> Callable[[Instruction], str]:
+    """egressへ注入するsenderを作る。送信経路はegressだけに保つ。
+
+    戻り値は配送先で採番されたメッセージID。egressがAckへ載せ、
+    確認質問への返信照合（reply_to）に使う。
+    """
+    def sender(instruction: Instruction) -> str:
+        result = transport.send_message(
             instruction_to_request(instruction, timeout_seconds))
+        return str(getattr(result, "message_id", "") or "")
     return sender

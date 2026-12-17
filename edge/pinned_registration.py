@@ -160,7 +160,7 @@ class PinnedFactRegistry:
             return {"decision": "reject", "category": result.category,
                     "fact_id": None, "candidate_id": None,
                     "reasons": result.reasons}
-        if result.decision == "auto":
+        if result.decision == "auto" and proposer_id == subject_id:
             fact_id = self._memory.pin_fact(
                 channel_id, subject_id, result.category, text, now,
                 expires_at=expires_at)
@@ -172,6 +172,12 @@ class PinnedFactRegistry:
                     "fact_id": fact_id, "candidate_id": None,
                     "reasons": result.reasons}
         # confirm: 否定発言は既存事実への解除候補として積む。
+        # 第三者申告は判定器が auto を返してもここで確認待ちへ
+        # 倒す。確定は本人の定型回答だけであり、第三者だけでは
+        # 構造的に確定しない（判定器の変更にも依存しない）。
+        reasons = result.reasons
+        if result.decision == "auto":
+            reasons = reasons + ("third_party_needs_subject_confirmation",)
         kind = "pin"
         target = None
         if "route:unpin_or_correct" in result.reasons:
@@ -188,16 +194,16 @@ class PinnedFactRegistry:
                 " reasons, status, created_at, expires_at)"
                 " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
                 (channel_id, subject_id, proposer_id, result.category,
-                 text.strip(), kind, target, ",".join(result.reasons),
+                 text.strip(), kind, target, ",".join(reasons),
                  float(now), float(now) + self._ttl))
             candidate_id = int(cur.lastrowid)
             self._conn.commit()
             self._audit(now, proposer_id, "confirm_requested", channel_id,
                         subject_id, result.category, target, candidate_id,
-                        text, ",".join(result.reasons))
+                        text, ",".join(reasons))
         return {"decision": "confirm", "category": result.category,
                 "fact_id": None, "candidate_id": candidate_id,
-                "reasons": result.reasons,
+                "reasons": reasons,
                 "confirmation_prompt": self._prompt(result.category,
                                                     text.strip(), kind)}
 

@@ -23,6 +23,11 @@
 経路（確認待ちのまま失効）を運用側が候補一覧で拾える形にする。
 配送失敗（egress dead letter等）は提示回数に数えず、1時間後に
 再試行する。失敗5回で打ち切り status=failed として可視化する。
+
+提示メッセージIDの台帳（pinned_presentations）も所有する。確認待ち
+候補が複数あるとき、本人の定型回答は返信先（reply_to）メッセージID
+で対象候補を一意に照合する。IDだけを持ち本文は持たない。再提示の
+たびに新しい提示IDが同じ候補へ紐付く（古い提示への返信も照合できる）。
 """
 from __future__ import annotations
 
@@ -76,6 +81,15 @@ class ConfirmationDeliveryLane:
                     " created_at REAL NOT NULL,"
                     " expires_at REAL NOT NULL,"
                     " last_result TEXT NOT NULL DEFAULT '')",
+                ]),
+                (2, [
+                    "CREATE TABLE IF NOT EXISTS pinned_presentations ("
+                    " message_id TEXT PRIMARY KEY,"
+                    " candidate_id INTEGER NOT NULL,"
+                    " presented_at REAL NOT NULL)",
+                    "CREATE INDEX IF NOT EXISTS"
+                    " idx_pinned_presentations_candidate"
+                    " ON pinned_presentations(candidate_id)",
                 ]),
             ], namespace="edge.pinned_delivery")
 
@@ -192,6 +206,46 @@ class ConfirmationDeliveryLane:
             self._conn.commit()
             return {**self._row_locked(candidate_id), "outcome": outcome}
 
+    # -- 提示メッセージID（reply_to照合） ------------------------------
+    def record_presentation(self, candidate_id: int, message_id: str,
+                            now: float) -> None:
+        """配送済み確認質問のメッセージIDを候補へ紐付ける。
+
+        同じメッセージIDが別候補へ付け替わることはない（先勝ち）。
+        空ID（送信先がIDを返さない）は記録しない。その提示への
+        返信は照合できず、回答は安全側に倒れる。
+        """
+        mid = str(message_id or "").strip()
+        if not mid:
+            return
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO pinned_presentations"
+                " (message_id, candidate_id, presented_at)"
+                " VALUES (?, ?, ?)",
+                (mid, int(candidate_id), float(now)))
+            self._conn.commit()
+
+    def candidate_for_message(self, message_id: str) -> int | None:
+        """返信先メッセージIDに対応する候補ID。無ければ None。"""
+        mid = str(message_id or "").strip()
+        if not mid:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT candidate_id FROM pinned_presentations"
+                " WHERE message_id = ?", (mid,)).fetchone()
+        return int(row[0]) if row is not None else None
+
+    def presentations_of(self, candidate_id: int) -> tuple[str, ...]:
+        """候補へ紐付いた提示メッセージID（古い順）。観測・検証用。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT message_id FROM pinned_presentations"
+                " WHERE candidate_id = ? ORDER BY presented_at, message_id",
+                (int(candidate_id),)).fetchall()
+        return tuple(str(r[0]) for r in rows)
+
     # -- 終了・削除 ------------------------------------------------------
     def close(self, candidate_id: int, reason: str = "closed") -> None:
         """候補の確定・棄却に合わせて配送を止める。"""
@@ -203,8 +257,12 @@ class ConfirmationDeliveryLane:
             self._conn.commit()
 
     def delete_subject(self, subject_id: str) -> int:
-        """削除請求: 本人宛ての配送台帳行を消す。"""
+        """削除請求: 本人宛ての配送台帳行と提示ID紐付けを消す。"""
         with self._lock:
+            self._conn.execute(
+                "DELETE FROM pinned_presentations WHERE candidate_id IN"
+                " (SELECT candidate_id FROM pinned_delivery"
+                "  WHERE subject_id = ?)", (subject_id,))
             cur = self._conn.execute(
                 "DELETE FROM pinned_delivery WHERE subject_id = ?",
                 (subject_id,))

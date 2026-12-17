@@ -46,10 +46,14 @@ LocalTranscriber（Silero VAD＋faster-whisper、ローカル実行・
 テキスト経路だけを続ける（合格扱いにしない）。
 
 固定事実の確認質問レーンもこの入口が組み立てる: テキストチャンネル
-の人間発言を上限付きキューへ積み、常駐ワーカーが機械判定
+と本人DMの人間発言を上限付きキューへ積み、常駐ワーカーが機械判定
 （integration.pinned_lane.handle_message、LLMなし）で提案・確定し、
 確認質問は機械署名→guard→単一egressで提示、配送結果は ack outbox
 経由でCoreへ返す。再提示（1日後・3日後）も同じ周期タスクが回す。
+他人へのメンションが1人の発言は第三者申告として投入され、確認質問
+は本人DMへ提示され、本人の定型回答だけで確定する。複数確認待ちでは
+定型回答の返信先（reply_to）提示メッセージIDで候補を一意照合し、
+reply_toなし・不一致では誤確定しない。
 
 同意導線（``edge.consent_guide``）もこの入口が組み立てる: 同意案内
 チャンネルでの明示操作（ボタン custom_id／リアクション／コマンド）
@@ -468,8 +472,15 @@ class _MockSink:
         self._lock = threading.Lock()
         self.sent = 0
 
-    def __call__(self, instruction) -> None:
+    def __call__(self, instruction) -> str:
+        # モックでも配送先メッセージIDを採番して返す。確認質問への
+        # 返信照合（reply_to）を合成実測で通すためであり、本文は
+        # 従来どおり持たない。
+        with self._lock:
+            self.sent += 1
+            message_id = f"mock-{self.sent}"
         record = {
+            "message_id": message_id,
             "channel_id": instruction.channel_id,
             "action": instruction.action,
             "idempotency_key": instruction.idempotency_key,
@@ -482,7 +493,7 @@ class _MockSink:
         with self._lock:
             with self.path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-            self.sent += 1
+        return message_id
 
 
 class _MockRoleEgress:
@@ -1010,19 +1021,32 @@ class EdgeService:
         """人間発言を固定事実の機械判定キューへ積む（本文は保持しない
         形では判定できないため、キュー内だけに置き処理後に捨てる）。
 
-        対象はテキストチャンネルの人間発言だけ。同意案内チャンネル・
-        bot・自分・文字起こし候補は対象外。再配送された同一event_idは
-        二重に提案しない（直近4096件の写しで判定）。
+        対象はテキストチャンネルと本人DMの人間発言だけ。第三者申告の
+        確認質問は本人DMへ提示されるため、DMでの定型回答もここで
+        受け付ける。同意案内チャンネル・bot・自分・文字起こし候補は
+        対象外。再配送された同一event_idは二重に提案しない（直近
+        4096件の写しで判定）。メンション先IDと返信先IDは主体特定と
+        回答照合の機械判定に使うためキューへ一緒に渡す。
         """
         channel_id = str(event.get("channel_id", ""))
         author_id = str(event.get("author_id", ""))
         text = str(event.get("text", "") or "").strip()
-        if channel_id not in self.text_channels or not author_id \
-                or not text or event.get("is_bot") \
+        is_dm = bool(event.get("is_dm")) \
+            or channel_id.startswith("dm:")
+        if (channel_id not in self.text_channels and not is_dm) \
+                or not author_id or not text or event.get("is_bot") \
                 or str(event.get("kind", "")) == "voice_transcript":
             return
         if self._self_author_id and author_id == self._self_author_id:
             return
+        if is_dm:
+            # DMの実チャンネルIDではなく本人DM宛先へ正規化する。
+            # 本人申告の確認質問も同じDMへ戻り、guardの宛先契約
+            # （許可チャンネルか dm:<subject_id>）を通る。
+            channel_id = f"dm:{author_id}"
+        mention_ids = [str(m) for m in (event.get("mention_ids") or [])
+                       if str(m)]
+        reply_to = str(event.get("reply_to") or "") or None
         event_id = str(event.get("event_id", ""))
         with self._pinned_lock:
             if event_id and event_id in self._pinned_seen:
@@ -1036,7 +1060,8 @@ class EdgeService:
                     self._pinned_seen.pop(next(iter(self._pinned_seen)))
             self._pinned_queue.append({
                 "channel_id": channel_id, "author_id": author_id,
-                "text": text})
+                "text": text, "mention_ids": mention_ids,
+                "reply_to": reply_to})
             self._pinned_counts["queued"] += 1
 
     def _pinned_tick(self, now: float) -> dict:
@@ -1049,7 +1074,9 @@ class EdgeService:
             try:
                 result = self.pinned_lane.handle_message(
                     item["channel_id"], item["author_id"],
-                    item["text"], now)
+                    item["text"], now,
+                    reply_to=item.get("reply_to"),
+                    mention_ids=item.get("mention_ids") or ())
             except Exception as exc:  # 1件の失敗で後続を止めない
                 self._log({"event": "edge.pinned.error",
                            "error": type(exc).__name__, "at": now})
@@ -1064,6 +1091,8 @@ class EdgeService:
                     "decision": str(result.get("decision", "")),
                     "category": str(result.get("category") or ""),
                     "candidate_id": result.get("candidate_id"),
+                    "reason": str(result.get("reason", "")),
+                    "matched_by": str(result.get("matched_by", "")),
                     "delivery_outcome": str(
                         delivery.get("outcome", "")),
                     "at": now})

@@ -99,6 +99,11 @@ class Ack:
     status: str  # "delivered" | "duplicate" | "rejected" | "dead_letter" | "retry"
     detail: str = ""
     attempts: int = 0
+    # 配送先で採番されたメッセージID（Discord等）。確認質問への
+    # 返信（reply_to）を候補へ一意に照合するために使う。送信先が
+    # IDを返さない場合は空文字であり、その提示への返信照合は
+    # できない（誤確定させず安全側へ倒す）。
+    message_id: str = ""
 
 
 @dataclass(frozen=True)

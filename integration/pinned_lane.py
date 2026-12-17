@@ -28,18 +28,35 @@ ack outbox へ結果を預け、Core側に配送結果不明の滞留を作ら�
 無いためackを返さない。
 
 入口は handle_message: 通常発言を機械判定して提案し、確認質問への
-定型回答（「登録してよい」／「解除してよい」）は本人の確認待ち候補
-のうち最も古い一致分を確定する。機械経路にLLMは置かない。
+定型回答（「登録してよい」／「解除してよい」）で確定する。機械経路に
+LLMは置かない。
+
+第三者申告の投入経路: 他人へのメンション（mention_ids または本文の
+<@id>）がちょうど1人だけある発言は、その他人を主体とする第三者
+申告として投入する。主体は自由文の名前から推測しない。メンションが
+複数他人へ及ぶ発言、主体未特定の第三者表現（「彼は」等）は誤帰属を
+避けて投入しない。第三者申告は自動登録されず、確認質問が本人DMへ
+提示され、確定は本人の定型回答だけが行う。申告者本人・他人・自由文
+（定型の完全一致でない文）では確定しない。
+
+複数確認待ちの回答照合: 定型回答に返信先（reply_to）がある場合は、
+提示メッセージID台帳で対象候補を一意に照合し、その候補だけを確定
+する。reply_to が台帳に無い／他人の候補／種別不一致（登録回答を
+解除候補へ等）では何も確定しない（最古一致へのフォールバックは
+しない）。reply_to が無い場合は、種別一致の確認待ちがちょうど1件の
+時だけその1件を確定し、複数ある時は曖昧として確定しない
+（最古一致フォールバックは廃止し安全側へ倒す）。
 """
 from __future__ import annotations
 
-from typing import Callable, Protocol
+import re
+from typing import Callable, Iterable, Protocol
 
 from edge.contracts import Instruction as EdgeInstruction
 from edge.contracts import verify_signature
 from edge.egress import Egress
 from edge.guard import Guard
-from edge.pinned_classifier import classify
+from edge.pinned_classifier import classify, has_third_party_marker
 from edge.pinned_delivery import ConfirmationDeliveryLane
 from edge.pinned_registration import PinnedFactRegistry
 from shared.wire import (PinnedRegistrationBudgetExceededError,
@@ -67,6 +84,13 @@ AckSink = Callable[[str, bool, str, int, float], None]
 CONFIRM_ANSWER = "登録してよい"
 UNPIN_ANSWER = "解除してよい"
 
+# Discordのユーザーメンション表記。ロールメンション <@&id> は含まない。
+_MENTION_RE = re.compile(r"<@!?(\d+)>")
+
+
+def _mention_ids_in_text(text: str) -> list[str]:
+    return _MENTION_RE.findall(text or "")
+
 
 class PinnedConfirmationLane:
     """確認質問の提示と確定/棄却を束ねる接続役。stateは持たない。"""
@@ -78,7 +102,8 @@ class PinnedConfirmationLane:
                  verify_public_key: bytes | str,
                  tenant_id: str, token: str,
                  budget_alert_sink: BudgetAlertSink | None = None,
-                 ack_sink: AckSink | None = None) -> None:
+                 ack_sink: AckSink | None = None,
+                 self_author_id: str = "") -> None:
         self._registry = registry
         self._delivery = delivery
         self._core = core
@@ -89,36 +114,107 @@ class PinnedConfirmationLane:
         self._token = token
         self._budget_alert_sink = budget_alert_sink
         self._ack_sink = ack_sink
+        # 自分（Bot）へのメンションは主体指定ではないため除外する。
+        self._self_author_id = str(self_author_id or "")
 
     # -- 入口: 通常発言の提案と確認質問への回答 -------------------------
     def handle_message(self, channel_id: str, author_id: str,
-                       text: str, now: float) -> dict:
+                       text: str, now: float,
+                       reply_to: str | None = None,
+                       mention_ids: Iterable[str] = ()) -> dict:
         """入口配線用: 1発言を機械判定し、必要なら提案／確定する。
 
-        - 定型回答は、本人の確認待ち候補のうち種別（pin/unpin）が
-          一致する最も古い1件を確定する。一致が無ければ何もしない
-          （通常発言として扱い、同意を推測しない）。
+        - 定型回答（完全一致のみ）は本人の確認待ち候補を確定する。
+          reply_to があれば提示メッセージIDで一意照合し、不一致・
+          他人の候補・種別不一致では確定しない。reply_to が無ければ
+          種別一致がちょうど1件の時だけ確定し、複数では確定しない。
+        - 他人へのメンションがちょうど1人の発言は第三者申告として
+          投入する（主体=メンション先、申告者=発言者）。確認質問は
+          本人DMへ提示され、申告者だけでは確定しない。
         - それ以外は本人申告として機械判定し、reject（通常発言）は
           監査台帳へ残さず閉じる。auto/confirm だけ registry へ渡す。
         戻り値はメタデータのみで本文を含まない。
         """
         body = (text or "").strip()
+        author_id = str(author_id)
         if body in (CONFIRM_ANSWER, UNPIN_ANSWER):
-            kind = "pin" if body == CONFIRM_ANSWER else "unpin"
-            pending = [c for c in
-                       self._registry.pending_candidates_for_subject(
-                           author_id, now)
-                       if c["kind"] == kind]
-            if not pending:
-                return {"decision": "no_pending_candidate",
+            return self._handle_answer(author_id, body, now, reply_to)
+        others: list[str] = []
+        mentioned = [str(m) for m in (mention_ids or ())]
+        for mid in mentioned + _mention_ids_in_text(body):
+            if mid and mid != author_id \
+                    and mid != self._self_author_id \
+                    and mid not in others:
+                others.append(mid)
+        if len(others) > 1:
+            # 主体が一意に決まらない。誰の事実か推測して投入しない。
+            return {"decision": "reject", "category": None,
+                    "reason": "ambiguous_subject",
+                    "candidate_id": None, "delivery": None}
+        if len(others) == 1:
+            subject_id = others[0]
+            # メンション表記は候補本文へ残さず「対象者」へ置き換える
+            # （本人DMの確認質問で読み取れる形にし、ID表記を晒さない）。
+            cleaned = _MENTION_RE.sub("対象者", body).strip()
+            verdict = classify(cleaned, actor_role="third_party")
+            if verdict.decision == "reject":
+                return {"decision": "reject",
+                        "category": verdict.category,
                         "candidate_id": None, "delivery": None}
-            result = self.confirm(int(pending[0]["id"]), author_id, now)
-            return {**result, "delivery": None}
+            result = self.propose(channel_id, author_id, subject_id,
+                                  cleaned, now)
+            return {**result, "subject_id": subject_id,
+                    "proposer_id": author_id}
+        if has_third_party_marker(body):
+            # 「彼は…」等で主体が特定できない。発言者本人の事実へ
+            # 誤帰属させず、メンション付きの申告だけを受け付ける。
+            verdict = classify(body, actor_role="third_party")
+            if verdict.decision != "reject":
+                return {"decision": "reject",
+                        "category": verdict.category,
+                        "reason": "subject_unidentified",
+                        "candidate_id": None, "delivery": None}
+            return {"decision": "reject", "category": verdict.category,
+                    "candidate_id": None, "delivery": None}
         verdict = classify(body, actor_role="self")
         if verdict.decision == "reject":
             return {"decision": "reject", "category": verdict.category,
                     "candidate_id": None, "delivery": None}
         return self.propose(channel_id, author_id, author_id, body, now)
+
+    def _handle_answer(self, author_id: str, body: str, now: float,
+                       reply_to: str | None) -> dict:
+        """定型回答の照合。確定できるのは本人の候補だけ。
+
+        reply_to あり: 提示ID台帳で一意照合。不一致は無確定。
+        reply_to なし: 種別一致が1件だけなら確定、複数は無確定
+        （最古一致フォールバックはしない）。
+        """
+        kind = "pin" if body == CONFIRM_ANSWER else "unpin"
+        pending = [c for c in
+                   self._registry.pending_candidates_for_subject(
+                       author_id, now)
+                   if c["kind"] == kind]
+        reply_id = str(reply_to or "").strip()
+        if reply_id:
+            candidate_id = self._delivery.candidate_for_message(reply_id)
+            matched = [c for c in pending
+                       if int(c["id"]) == candidate_id]
+            if candidate_id is None or not matched:
+                return {"decision": "reply_to_unmatched",
+                        "candidate_id": None, "delivery": None}
+            result = self.confirm(int(matched[0]["id"]), author_id, now)
+            return {**result, "delivery": None,
+                    "matched_by": "reply_to"}
+        if not pending:
+            return {"decision": "no_pending_candidate",
+                    "candidate_id": None, "delivery": None}
+        if len(pending) > 1:
+            return {"decision": "ambiguous_pending_reply_required",
+                    "candidate_id": None, "delivery": None,
+                    "pending_count": len(pending)}
+        result = self.confirm(int(pending[0]["id"]), author_id, now)
+        return {**result, "delivery": None, "matched_by": "single_pending"}
 
     def _record_ack(self, request_id: str, ok: bool, status: str,
                     attempts: int, now: float) -> None:
@@ -205,6 +301,10 @@ class PinnedConfirmationLane:
         self._record_ack(request_id, ack.ok, ack.status,
                          ack.attempts, now)
         if ack.ok and ack.status in ("delivered", "duplicate"):
+            # 提示メッセージIDを候補へ紐付け、本人の返信（reply_to）
+            # で対象候補を一意に照合できるようにする。
+            self._delivery.record_presentation(
+                candidate_id, ack.message_id, now)
             return "delivered"
         return f"egress:{ack.status}"
 

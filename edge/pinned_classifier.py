@@ -83,6 +83,15 @@ def _hits(text: str, words: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(w for w in words if w in text)
 
 
+def has_third_party_marker(text: str) -> bool:
+    """「彼は」「友達が」等、主体が発言者でないことを示す言い方か。
+
+    入口が主体（メンション）未特定のまま発言者本人の候補へ
+    誤帰属させないための機械判定。主体の特定自体はしない。
+    """
+    return bool(_hits((text or "").strip(), _THIRD_PARTY))
+
+
 def classify(text: str, actor_role: str = "self") -> Classification:
     """発言1件を判定する。actor_role: self / operator / system / third_party。
 

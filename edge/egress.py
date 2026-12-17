@@ -24,7 +24,10 @@ from shared.storage import connect, migrate
 
 from .contracts import Ack, Instruction, verify_signature
 
-Sender = Callable[[Instruction], None]  # 失敗時は例外を投げる
+# 失敗時は例外を投げる。戻り値は配送先のメッセージID（返せない
+# 送信先は None / 空文字でよい。その場合その提示への返信照合は
+# できず、確認回答は安全側に倒れる）。
+Sender = Callable[[Instruction], "str | None"]
 
 _MIGRATIONS = [(1, [
     "CREATE TABLE IF NOT EXISTS outbox ("
@@ -35,6 +38,10 @@ _MIGRATIONS = [(1, [
     " attempts INTEGER NOT NULL DEFAULT 0,"
     " next_attempt_at REAL NOT NULL DEFAULT 0,"
     " updated_at REAL NOT NULL DEFAULT 0)",
+]), (2, [
+    # 配送先メッセージID。確認質問への返信（reply_to）を候補へ
+    # 一意に照合するために保持する（本文ではない）。
+    "ALTER TABLE outbox ADD COLUMN message_id TEXT NOT NULL DEFAULT ''",
 ])]
 
 
@@ -67,10 +74,11 @@ class Egress:
         assert self._conn is not None
         for row in self._conn.execute(
                 "SELECT instruction_json, status, detail, attempts,"
-                " next_attempt_at FROM outbox"):
+                " next_attempt_at, message_id FROM outbox"):
             instruction = Instruction(**json.loads(row[0]))
             ack = Ack(row[1] == "delivered", instruction.idempotency_key,
-                      row[1], row[2], int(row[3]))
+                      row[1], row[2], int(row[3]),
+                      message_id=str(row[5] or ""))
             self._ledger[instruction.idempotency_key] = ack
             if row[1] == "dead_letter":
                 self._dead.append(instruction)
@@ -100,21 +108,26 @@ class Egress:
             return
         self._conn.execute(
             "INSERT INTO outbox(idempotency_key, instruction_json, status,"
-            " detail, attempts, next_attempt_at, updated_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)"
+            " detail, attempts, next_attempt_at, updated_at, message_id)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
             " ON CONFLICT(idempotency_key) DO UPDATE SET"
             " instruction_json=excluded.instruction_json,"
             " status=excluded.status, detail=excluded.detail,"
             " attempts=excluded.attempts,"
             " next_attempt_at=excluded.next_attempt_at,"
-            " updated_at=excluded.updated_at",
+            " updated_at=excluded.updated_at,"
+            # 既に採番されたメッセージIDは空で上書きしない。
+            " message_id=CASE WHEN excluded.message_id != ''"
+            " THEN excluded.message_id ELSE outbox.message_id END",
             (instruction.idempotency_key,
              json.dumps(asdict(instruction), ensure_ascii=False),
-             ack.status, ack.detail, ack.attempts, next_at, now))
+             ack.status, ack.detail, ack.attempts, next_at, now,
+             ack.message_id))
         self._conn.commit()
 
-    def _mock_send(self, instruction: Instruction) -> None:
+    def _mock_send(self, instruction: Instruction) -> str:
         self._sent.append(instruction)
+        return f"mock-{len(self._sent)}"
 
     @property
     def sent(self) -> list[Instruction]:
@@ -133,10 +146,12 @@ class Egress:
         prior = self._ledger.get(instruction.idempotency_key)
         if prior is not None and prior.status == "delivered":
             return Ack(True, instruction.idempotency_key, "duplicate",
-                       "already_delivered", prior.attempts)
+                       "already_delivered", prior.attempts,
+                       message_id=prior.message_id)
         if prior is not None and prior.status == "dead_letter":
             return Ack(False, instruction.idempotency_key, "dead_letter",
-                       prior.detail, prior.attempts)
+                       prior.detail, prior.attempts,
+                       message_id=prior.message_id)
         if not verify_signature(instruction, self._public_keys):
             ack = Ack(False, instruction.idempotency_key, "rejected",
                       "bad_signature")
@@ -163,9 +178,10 @@ class Egress:
         while attempts < self._max_attempts:
             attempts += 1
             try:
-                self._sender(instruction)
+                message_id = self._sender(instruction)
                 ack = Ack(True, instruction.idempotency_key,
-                          "delivered", "", attempts)
+                          "delivered", "", attempts,
+                          message_id=str(message_id or ""))
                 self._persist_locked(instruction, ack, now)
                 return ack
             except Exception as exc:  # 配送失敗は台帳へ記録して続ける

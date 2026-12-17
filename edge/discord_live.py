@@ -200,6 +200,11 @@ def normalize_message(message, *, self_author_id: str = "") -> dict:
     reference = getattr(message, "reference", None)
     resolved = getattr(reference, "resolved", None) if reference else None
     resolved_author = getattr(resolved, "author", None) if resolved else None
+    # DM判定: discord.py の ChannelType.private / DMChannel。
+    channel_type = getattr(channel, "type", None)
+    is_dm = str(getattr(channel_type, "name", channel_type)) == "private" \
+        or type(channel).__name__ in ("DMChannel", "PartialMessageable") \
+        and getattr(channel, "guild", None) is None
     return {
         "event_id": _attr_id(message),
         "channel_id": _attr_id(channel),
@@ -212,6 +217,11 @@ def normalize_message(message, *, self_author_id: str = "") -> dict:
         "reply_to_self": bool(self_author_id) and
         _attr_id(resolved_author) == self_author_id,
         "reply_to": _attr_id(resolved) or None,
+        # メンション先の主体ID一覧。第三者申告の主体は自由文の
+        # 名前推測ではなく、この機械的なメンションでだけ決める。
+        "mention_ids": [mid for mid in
+                        (_attr_id(m) for m in mentions) if mid],
+        "is_dm": bool(is_dm),
     }
 
 
@@ -570,9 +580,23 @@ class DiscordLiveTransport:
         if client is None:
             raise DiscordTransportError("discord client not connected",
                                         retryable=True)
-        channel = client.get_channel(int(request.channel_id))
-        if channel is None:
-            channel = await client.fetch_channel(int(request.channel_id))
+        if str(request.channel_id).startswith("dm:"):
+            # 本人DM宛て（第三者申告の確認質問等）。dm:<user_id> を
+            # ユーザーのDMチャンネルへ解決する。公開チャンネルへは
+            # 出さない宛先契約を実送信でも守る。
+            user_id = int(str(request.channel_id)[3:])
+            user = None
+            get_user = getattr(client, "get_user", None)
+            if get_user is not None:
+                user = get_user(user_id)
+            if user is None:
+                user = await client.fetch_user(user_id)
+            channel = await user.create_dm()
+        else:
+            channel = client.get_channel(int(request.channel_id))
+            if channel is None:
+                channel = await client.fetch_channel(
+                    int(request.channel_id))
         kwargs: dict = {}
         if request.nonce:
             # Discordのnonceは最大25文字。冪等キーを切り詰めて渡す。
@@ -581,18 +605,21 @@ class DiscordLiveTransport:
             if _discord is not None:
                 kwargs["reference"] = _discord.MessageReference(
                     message_id=int(request.reply_to_message_id),
-                    channel_id=int(request.channel_id),
+                    channel_id=int(_attr_id(channel)
+                                   or request.channel_id),
                     fail_if_not_exists=False)
             else:
                 kwargs["reference"] = {
                     "message_id": request.reply_to_message_id,
-                    "channel_id": request.channel_id}
+                    "channel_id": _attr_id(channel)
+                    or request.channel_id}
         try:
             sent = await channel.send(request.content, **kwargs)
         except Exception as exc:
             raise _map_send_error(exc) from exc
-        return DiscordSendResult(message_id=_attr_id(sent),
-                                 channel_id=request.channel_id)
+        return DiscordSendResult(
+            message_id=_attr_id(sent),
+            channel_id=_attr_id(channel) or request.channel_id)
 
     def send_message(self, request: DiscordSendRequest) -> DiscordSendResult:
         loop = self._loop_getter()
