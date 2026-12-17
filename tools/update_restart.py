@@ -32,8 +32,14 @@ CLI（systemd等から呼ばれる監督入口）:
 
 --package-dir 省略時は通常の監督（子プロセス起動＋シグナル転送）
 だけを行う。--once は更新フロー後に子プロセスを止めて結果JSONを
-出して終了する（導入確認・実測用）。パッケージの配布経路
-（どこから package-dir へ置くか）は本モジュールの責務外。
+出して終了する（導入確認・実測用）。
+
+配布経路（tools.update_distribution）: --distribution-source-dir
+または環境変数 AI_RESIDENT_UPDATE_SOURCE_DIR を設定すると、起動時
+と --update-poll-seconds 周期で配布元を確認し、新しい署名付き
+パッケージがあれば取得→検証→カナリア適用→再起動まで進める。
+未設定（空）なら通常監督だけを行い、従来の直接起動と等価になる。
+これが systemd unit の切替点（EnvironmentFile で切り替える）。
 """
 from __future__ import annotations
 
@@ -241,6 +247,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--install-dir", default=".")
     parser.add_argument("--package-dir", default="",
                         help="更新パッケージdir。省略時は監督のみ")
+    parser.add_argument("--distribution-source-dir", default="",
+                        help="配布元dir。省略時は環境変数"
+                             " AI_RESIDENT_UPDATE_SOURCE_DIR。"
+                             "未設定なら配布経路は無効（監督のみ）")
+    parser.add_argument("--distribution-staging-dir", default="",
+                        help="取得パッケージのstaging dir")
+    parser.add_argument("--update-poll-seconds", type=float, default=0.0,
+                        help="配布元確認周期（秒）。0なら起動時のみ")
     parser.add_argument("--tenant-id", default="")
     parser.add_argument("--canary-tenant", action="append", default=[])
     parser.add_argument("--current-version", default="")
@@ -287,6 +301,36 @@ def main(argv: list[str] | None = None) -> int:
                 health_timeout_seconds=args.health_timeout_seconds,
                 stop_timeout_seconds=args.stop_timeout_seconds)
             _stdout_log({"event": "update_restart.result", **result})
+        # 配布経路: 設定があれば起動時に1回確認する。拒否・
+        # パッケージ無しでは子プロセスへ触らず監督を続ける
+        # （systemd の Restart ループにしない）。
+        from tools.update_distribution import updater_from_env
+        updater = updater_from_env(
+            service, args.install_dir, environ=os.environ,
+            source_dir=args.distribution_source_dir,
+            staging_dir=args.distribution_staging_dir,
+            tenant_id=args.tenant_id,
+            canary_tenants=args.canary_tenant,
+            current_version_fallback=args.current_version,
+            verify_public_key_env=args.verify_public_key_env,
+            heartbeat_file=args.heartbeat_file,
+            health_timeout_seconds=args.health_timeout_seconds,
+            stop_timeout_seconds=args.stop_timeout_seconds,
+            log=_stdout_log)
+        poll_seconds = args.update_poll_seconds or float(
+            os.environ.get("AI_RESIDENT_UPDATE_POLL_SECONDS", "")
+            or 0)
+        if updater is not None:
+            if not args.package_dir:
+                initial_healthy = service.wait_healthy(
+                    args.heartbeat_file,
+                    timeout_seconds=args.health_timeout_seconds)
+                _stdout_log(
+                    {"event": "update_restart.initial_health",
+                     "healthy": initial_healthy, "pid": service.pid})
+            result = updater.poll_once()
+            _stdout_log({"event": "update_restart.distribution",
+                         **result})
         if args.once:
             exit_code = service.stop(
                 timeout_seconds=args.stop_timeout_seconds)
@@ -294,7 +338,8 @@ def main(argv: list[str] | None = None) -> int:
                          "action": result["action"],
                          "child_exit_code": exit_code})
             return 0 if result["action"] in (
-                "applied", "supervise_only") else 1
+                "applied", "supervise_only", "no_package",
+                "up_to_date", "already_attempted") else 1
         # 監督継続: SIGTERM/SIGINTを子プロセスへ転送して待つ。
         stopped = {"flag": False}
 
@@ -303,7 +348,15 @@ def main(argv: list[str] | None = None) -> int:
 
         signal.signal(signal.SIGTERM, _forward)
         signal.signal(signal.SIGINT, _forward)
+        next_poll = (time.time() + poll_seconds
+                     if updater is not None and poll_seconds > 0
+                     else None)
         while service.running and not stopped["flag"]:
+            if next_poll is not None and time.time() >= next_poll:
+                poll_result = updater.poll_once()
+                _stdout_log({"event": "update_restart.distribution",
+                             **poll_result})
+                next_poll = time.time() + poll_seconds
             time.sleep(0.2)
         if stopped["flag"]:
             return int(service.stop(

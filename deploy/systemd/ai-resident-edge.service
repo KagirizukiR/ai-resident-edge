@@ -11,16 +11,33 @@ Group=ai-resident
 WorkingDirectory=/opt/ai-resident
 EnvironmentFile=/etc/ai-resident/edge.env
 ExecStartPre=/usr/bin/python3 -m tools.run_service --role edge --config /etc/ai-resident/edge-config.toml --check
-ExecStart=/usr/bin/python3 -m tools.run_service --role edge --config /etc/ai-resident/edge-config.toml --heartbeat-file /var/lib/ai-resident/edge-heartbeat.json
+# 常駐は監督入口（tools.update_restart）経由で起動する。監督入口が
+# tools.run_service を子プロセスとして所有し、署名付き更新の
+# 取得→検証→カナリア適用→再起動（失敗時ロールバック＋旧版再起動）
+# を行う。配布経路の切替は EnvironmentFile 側で行う:
+#   AI_RESIDENT_UPDATE_SOURCE_DIR が空  = 配布経路無効（監督のみ。
+#                                         従来の直接起動と等価）
+#   AI_RESIDENT_UPDATE_SOURCE_DIR 設定  = 配布元dirを起動時と
+#     AI_RESIDENT_UPDATE_POLL_SECONDS 周期で確認し、新パッケージを
+#     取得→staging→検証→カナリア適用→再起動する
+# tenant・カナリア・検証公開鍵の環境変数名は deploy/env/edge.env.example
+# を参照。設定が欠けたまま配布元だけ設定すると起動時に可視失敗する。
+ExecStart=/usr/bin/python3 -m tools.update_restart --config /etc/ai-resident/edge-config.toml --install-dir /opt/ai-resident --heartbeat-file /var/lib/ai-resident/edge-heartbeat.json
 Restart=on-failure
 RestartSec=5
-TimeoutStopSec=15
+# 停止は監督入口へ SIGTERM を送り、監督入口が子プロセスを安全停止
+# する（KillMode=mixed で子へ直接シグナルを送らない）。猶予は
+# 子停止タイムアウト（既定10秒）より長く取る。
+KillMode=mixed
+TimeoutStopSec=30
 KillSignal=SIGTERM
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/ai-resident /var/log/ai-resident
+# 更新適用は設置先 /opt/ai-resident のファイルを原子的に置き換える
+# ため書込可能にする。staging・heartbeat は /var/lib/ai-resident。
+ReadWritePaths=/opt/ai-resident /var/lib/ai-resident /var/log/ai-resident
 UMask=0077
 
 [Install]

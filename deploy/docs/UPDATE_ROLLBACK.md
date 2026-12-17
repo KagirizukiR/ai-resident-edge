@@ -3,7 +3,38 @@
 更新は署名付きmanifestの検証を通った版だけを適用する。
 検証ロジックは `edge.update.UpdateManager`（署名・期限・版・
 ファイルハッシュ、health判定によるロールバック判定）にある。
-実ファイル置き換えと再起動はこの手順が行う。配置時は
+実ファイル置き換えは `edge.update_package.apply_package()`、
+再起動は監督入口 `tools.update_restart`（常駐入口を子プロセス
+所有）、配布経路は `tools/update_distribution.py` が行う。
+
+## 配布経路（実配線）
+
+systemd unit は監督入口経由で起動する。EnvironmentFile
+（`deploy/env/edge.env.example` 参照）で切り替える:
+
+- `AI_RESIDENT_UPDATE_SOURCE_DIR` が空: 配布経路無効。監督入口は
+  常駐入口の起動・シグナル転送だけを行い、従来の直接起動と等価。
+- 設定あり: 起動時と `AI_RESIDENT_UPDATE_POLL_SECONDS` 周期で
+  配布元ディレクトリを確認する。配布元は「1パッケージ
+  （manifest.json + files/）」か「版ごとのパッケージディレクトリ
+  の並び」で、最新版を1つだけ選ぶ。取得物は
+  `AI_RESIDENT_UPDATE_STAGING_DIR` へ原子的に写してから、
+  署名・期限・版・ハッシュ検証とカナリア判定
+  （`AI_RESIDENT_TENANT_ID` が
+  `AI_RESIDENT_UPDATE_CANARY_TENANTS` に含まれる場合だけ適用）を
+  通ったものだけを適用し、子プロセスを再起動して heartbeat で
+  health を確認する。health 失敗時はファイル復旧後に旧版で
+  再起動する。改ざん・署名不一致・非カナリア・期限切れは
+  稼働中プロセスと設置ファイルに触れずに拒否し、同じ
+  パッケージは再試行しない。
+- Edge 自身はネットワーク取得を行わない。配布元へパッケージを
+  置く手段（手動配置・別経路の同期）は運用側の責務であり、
+  取得元の差し替え点は `DistributionSource` プロトコルである。
+- 現在版は設置先 `VERSION` マーカーから読む
+  （`AI_RESIDENT_UPDATE_CURRENT_VERSION` は fallback）。
+
+以下の手作業手順は、配布経路を使わない場合と障害時の
+フォールバックとして残す。配置時は
 ai-resident-edge一式とai-resident-shared一式を同じリリースへ
 統合した版を使う。
 
