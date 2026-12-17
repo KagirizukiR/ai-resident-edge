@@ -104,6 +104,10 @@ class Ack:
     # IDを返さない場合は空文字であり、その提示への返信照合は
     # できない（誤確定させず安全側へ倒す）。
     message_id: str = ""
+    # 配送成立時刻（outboxのupdated_at）。配送直後落下の照合で、
+    # 人間のリセット保存と配送の前後を機械判定するために使う。
+    # 未配送は0。
+    delivered_at: float = 0.0
 
 
 @dataclass(frozen=True)

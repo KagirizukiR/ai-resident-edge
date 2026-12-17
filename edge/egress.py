@@ -9,6 +9,8 @@ db_path指定時はSQLiteへ永続化し、再起動後も二重投稿防止と
 dead letter・未配送outboxが残る。
 公開API: deliver(instruction, now) -> Ack / status(idempotency_key)
          / dead_letters() / pending_outbox() / retry_pending(now)
+status の Ack.delivered_at は outbox の配送成立時刻であり、配送
+直後落下の活動計上照合（edge.activity_state）が前後判定に使う。
 """
 from __future__ import annotations
 
@@ -74,11 +76,13 @@ class Egress:
         assert self._conn is not None
         for row in self._conn.execute(
                 "SELECT instruction_json, status, detail, attempts,"
-                " next_attempt_at, message_id FROM outbox"):
+                " next_attempt_at, message_id, updated_at FROM outbox"):
             instruction = Instruction(**json.loads(row[0]))
             ack = Ack(row[1] == "delivered", instruction.idempotency_key,
                       row[1], row[2], int(row[3]),
-                      message_id=str(row[5] or ""))
+                      message_id=str(row[5] or ""),
+                      delivered_at=float(row[6] or 0.0)
+                      if row[1] == "delivered" else 0.0)
             self._ledger[instruction.idempotency_key] = ack
             if row[1] == "dead_letter":
                 self._dead.append(instruction)
@@ -147,7 +151,8 @@ class Egress:
         if prior is not None and prior.status == "delivered":
             return Ack(True, instruction.idempotency_key, "duplicate",
                        "already_delivered", prior.attempts,
-                       message_id=prior.message_id)
+                       message_id=prior.message_id,
+                       delivered_at=prior.delivered_at)
         if prior is not None and prior.status == "dead_letter":
             return Ack(False, instruction.idempotency_key, "dead_letter",
                        prior.detail, prior.attempts,
@@ -164,7 +169,7 @@ class Egress:
             return ack
         if instruction.action == "silence":
             ack = Ack(True, instruction.idempotency_key, "delivered",
-                      "silence_no_post")
+                      "silence_no_post", delivered_at=now)
             self._persist_locked(instruction, ack, now)
             return ack
 
@@ -181,7 +186,8 @@ class Egress:
                 message_id = self._sender(instruction)
                 ack = Ack(True, instruction.idempotency_key,
                           "delivered", "", attempts,
-                          message_id=str(message_id or ""))
+                          message_id=str(message_id or ""),
+                          delivered_at=now)
                 self._persist_locked(instruction, ack, now)
                 return ack
             except Exception as exc:  # 配送失敗は台帳へ記録して続ける

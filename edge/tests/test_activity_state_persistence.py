@@ -87,7 +87,7 @@ class TestActivityStateStore(unittest.TestCase):
                 "PRAGMA table_info(edge_activity_state)")]
             self.assertEqual(columns, ["channel_id", "last_activity_at",
                                        "consecutive_posts",
-                                       "updated_at"])
+                                       "updated_at", "updated_kind"])
 
     def test_corrupt_rows_fall_back_with_reason_only(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -96,10 +96,14 @@ class TestActivityStateStore(unittest.TestCase):
             conn = sqlite3.connect(db)
             # 型破損（本文が紛れ込んだ想定）・範囲破損を直接入れる。
             conn.execute(
-                "INSERT INTO edge_activity_state VALUES"
+                "INSERT INTO edge_activity_state"
+                " (channel_id, last_activity_at,"
+                "  consecutive_posts, updated_at) VALUES"
                 " ('c2', '本文らしき文字列', 1, ?)", (NOW,))
             conn.execute(
-                "INSERT INTO edge_activity_state VALUES"
+                "INSERT INTO edge_activity_state"
+                " (channel_id, last_activity_at,"
+                "  consecutive_posts, updated_at) VALUES"
                 " ('c3', ?, 'x', ?)", (NOW, NOW))
             conn.commit()
             states, corrupt = ActivityStateStore(db).load()
@@ -183,7 +187,9 @@ class TestAdapterRestartRestore(unittest.TestCase):
                 "c1", NOW + 10 * 365 * 86400, 5, NOW)  # 未来へ破損
             conn = sqlite3.connect(db)
             conn.execute(
-                "INSERT INTO edge_activity_state VALUES"
+                "INSERT INTO edge_activity_state"
+                " (channel_id, last_activity_at,"
+                "  consecutive_posts, updated_at) VALUES"
                 " ('c2', 'x', 1, ?)", (NOW,))
             conn.commit()
             logs = []
@@ -204,7 +210,19 @@ class TestAdapterRestartRestore(unittest.TestCase):
             def load(self):
                 return {}, []
 
-            def save(self, *args):
+            def load_post_times(self):
+                return {}, []
+
+            def pending_delivery_counts(self):
+                return [], []
+
+            def append_post_time(self, *args):
+                raise sqlite3.OperationalError("disk full")
+
+            def prune_post_times(self, *args):
+                raise sqlite3.OperationalError("disk full")
+
+            def save(self, *args, **kwargs):
                 raise sqlite3.OperationalError("disk full")
 
         with tempfile.TemporaryDirectory() as tmp:

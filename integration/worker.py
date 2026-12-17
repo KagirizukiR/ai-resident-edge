@@ -146,6 +146,10 @@ class PendingWorker:
     def run_once(self, now: float) -> dict:
         pending_results = self._adapter.retry_pending(now)
         egress_results = self._egress.retry_pending(now)
+        # egress再送で配送成立した分はadapterの活動計上へ照合する
+        # （配送直後落下・再送成立のどちらも1回だけ数える）。
+        reconcile = getattr(self._adapter, "reconcile_delivered", None)
+        activity_reconciled = bool(reconcile(now)) if reconcile else True
         # egress再送で生じたackも返却対象に含める。
         for ack in egress_results:
             self._ack_outbox.enqueue(ack.idempotency_key, ack.ok,
@@ -159,4 +163,5 @@ class PendingWorker:
             "ack_sent": flush.sent,
             "ack_retried": flush.retried,
             "ack_dead_lettered": flush.dead_lettered,
+            "activity_reconciled": activity_reconciled,
         }

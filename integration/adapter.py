@@ -170,7 +170,9 @@ class IntegrationAdapter:
         # チャンネルごとの最終活動時刻（人間の発言・自分の配送）。
         # hours_since_activity の実測元であり、本文は持たない。
         # activity_store接続時はSQLiteへ永続化し、再起動後に
-        # adapterの写しとguardの連続数を同じ値で復元する。
+        # adapterの写しとguardの連続数・頻度上限投稿時刻列を同じ値で
+        # 復元する。配送直後・保存前に落ちた分はegress outboxとの
+        # 照合で起動時に1回だけ補正する。
         self._last_activity_at: dict[str, float] = {}
         self._activity_store = activity_store
         self._activity_log = activity_log
@@ -190,12 +192,23 @@ class IntegrationAdapter:
                 pass  # ログ失敗で処理の閉じ方を変えない
 
     def _restore_activity_state(self) -> None:
-        """保存済み活動時刻・連続数を復元する。
+        """保存済み活動時刻・連続数・投稿時刻列を復元し照合する。
 
-        破損・欠落・読込失敗は初期値（活動なし・連続0）へ倒し、
-        理由コードだけをログへ明示する（実値は出さない）。
+        破損・欠落・読込失敗は初期値（活動なし・連続0・投稿時刻なし）
+        へ倒し、理由コードだけをログへ明示する（実値は出さない）。
+        復元後に配送計上マークとegress outboxを照合し、配送直後・
+        保存前に落ちた分を1回だけ補正する。
         """
         assert self._activity_store is not None
+        # guardの投稿時刻永続化を配線する（定期生成も同じguardを
+        # 使うため、その投稿時刻も同じ正本へ入る）。
+        if not self._guard.has_post_time_sink:
+            self._guard.set_post_time_sinks(
+                self._activity_store.append_post_time,
+                self._activity_store.prune_post_times,
+                self._log_activity)
+        states: dict = {}
+        corrupt: list = []
         try:
             states, corrupt = self._activity_store.load()
         except Exception as error:  # 読めないDBでも初期値で起動する
@@ -203,30 +216,151 @@ class IntegrationAdapter:
                 "event": "edge.activity_state.load_failed",
                 "reason": type(error).__name__,
                 "fallback": "initial_values"})
-            return
         for reason in corrupt:
             self._log_activity({
                 "event": "edge.activity_state.corrupt",
                 "reason": reason, "fallback": "initial_values"})
-        if not states and not corrupt:
-            self._log_activity({
-                "event": "edge.activity_state.missing",
-                "fallback": "initial_values"})
         for channel_id, state in states.items():
             self._last_activity_at[channel_id] = state.last_activity_at
             self._consecutive[channel_id] = state.consecutive_posts
         # guard側の連続制限も同じ値で戻す（写しの分岐を作らない）。
         self._guard.restore_consecutive(dict(self._consecutive))
-        if states:
+
+        post_times: dict = {}
+        try:
+            post_times, post_corrupt = \
+                self._activity_store.load_post_times()
+        except Exception as error:
+            self._log_activity({
+                "event": "edge.post_times.load_failed",
+                "reason": type(error).__name__,
+                "fallback": "initial_values"})
+            post_corrupt = []
+        for reason in post_corrupt:
+            self._log_activity({
+                "event": "edge.post_times.corrupt",
+                "reason": reason, "fallback": "initial_values"})
+        if post_times:
+            self._guard.restore_post_times(post_times)
+
+        if not states and not corrupt and not post_times \
+                and not post_corrupt:
+            self._log_activity({
+                "event": "edge.activity_state.missing",
+                "fallback": "initial_values"})
+        if states or post_times:
+            channels = {}
+            for channel_id in sorted(
+                    set(states) | set(post_times)):
+                entry: dict = {}
+                if channel_id in states:
+                    entry["last_activity_at"] = \
+                        states[channel_id].last_activity_at
+                    entry["consecutive_posts"] = \
+                        states[channel_id].consecutive_posts
+                entry["post_time_count"] = len(
+                    post_times.get(channel_id, []))
+                channels[channel_id] = entry
             self._log_activity({
                 "event": "edge.activity_state.restored",
-                "channels": {
-                    channel_id: {
-                        "last_activity_at": state.last_activity_at,
-                        "consecutive_posts": state.consecutive_posts}
-                    for channel_id, state in sorted(states.items())}})
+                "channels": channels})
+        # 配送直後・保存前に落ちた分をoutbox照合で補正する。
+        # 失敗しても起動は止めない（prepare/deliverで再試行し、
+        # 補正できるまで新しい活動遷移を閉じる）。
+        self._reconcile_pending_deliveries(None)
 
-    def _persist_activity(self, channel_id: str, now: float) -> bool:
+    def _reconcile_pending_deliveries(
+            self, now: float | None) -> bool:
+        """計上マークとegress outboxを照合し未計上配送を補正する。
+
+        outboxがdeliveredのpendingだけを1回だけ計上する。未配送
+        （記録なし・拒否・dead letter）は機械的に捨て、pending/
+        retryは配送確定まで残す。補正に失敗したら False を返し、
+        呼び出し側が新しい活動遷移を閉じる（順序の入れ替わりで
+        二重計上・リセット上書きを作らないため）。
+        """
+        if self._activity_store is None:
+            return True
+        try:
+            marks, corrupt = \
+                self._activity_store.pending_delivery_counts()
+        except Exception as error:
+            self._log_activity({
+                "event": "edge.activity_state.reconcile_failed",
+                "reason": type(error).__name__})
+            return False
+        for reason in corrupt:
+            self._log_activity({
+                "event": "edge.activity_state.corrupt",
+                "reason": reason, "fallback": "initial_values"})
+        ok = True
+        for mark in marks:
+            ack = self._egress.status(mark.idempotency_key)
+            if ack is None or ack.status in (
+                    "rejected", "dead_letter"):
+                try:
+                    self._activity_store.discard_delivery_count(
+                        mark.idempotency_key)
+                except Exception as error:
+                    self._log_activity({
+                        "event":
+                            "edge.activity_state.reconcile_failed",
+                        "channel_id": mark.channel_id,
+                        "reason": type(error).__name__})
+                    ok = False
+                    continue
+                self._log_activity({
+                    "event": "edge.activity_state.reconcile_discarded",
+                    "channel_id": mark.channel_id,
+                    "scope": mark.scope,
+                    "reason": "no_outbox_record" if ack is None
+                    else f"outbox_{ack.status}"})
+                continue
+            if ack.status != "delivered":
+                continue  # pending/retry: 配送確定まで残す
+            delivered_at = ack.delivered_at or mark.posted_at
+            try:
+                result = self._activity_store.reconcile_delivery_count(
+                    mark.idempotency_key, delivered_at,
+                    now if now and now > 0.0 else delivered_at)
+            except Exception as error:
+                self._log_activity({
+                    "event": "edge.activity_state.reconcile_failed",
+                    "channel_id": mark.channel_id,
+                    "reason": type(error).__name__})
+                ok = False
+                continue
+            # guardの頻度写しへ投稿時刻を戻す（キーの二重はguard側で防ぐ）。
+            self._guard.add_post_time(
+                mark.channel_id, mark.posted_at, mark.idempotency_key)
+            if mark.scope == "adapter" and result["outcome"] in (
+                    "applied", "superseded"):
+                if result["last_activity_at"] is not None:
+                    self._last_activity_at[mark.channel_id] = max(
+                        result["last_activity_at"],
+                        self._last_activity_at.get(
+                            mark.channel_id, 0.0))
+                if result["consecutive_posts"] is not None:
+                    self._consecutive[mark.channel_id] = \
+                        result["consecutive_posts"]
+                    self._guard.restore_consecutive(
+                        {mark.channel_id:
+                         result["consecutive_posts"]})
+            self._log_activity({
+                "event": "edge.activity_state.reconciled",
+                "channel_id": mark.channel_id,
+                "scope": mark.scope,
+                "outcome": result["outcome"],
+                "consecutive_posts": result["consecutive_posts"],
+                "last_activity_at": result["last_activity_at"]})
+        return ok
+
+    def reconcile_delivered(self, now: float) -> bool:
+        """egress再送後に未計上配送を照合する（worker用公開API）。"""
+        return self._reconcile_pending_deliveries(now)
+
+    def _persist_activity(self, channel_id: str, now: float,
+                          kind: str = "activity") -> bool:
         """現在の写しを保存する。未接続なら常に成功扱い。"""
         if self._activity_store is None:
             return True
@@ -236,7 +370,8 @@ class IntegrationAdapter:
                 self._last_activity_at[channel_id],
                 self._consecutive.get(channel_id, 0),
                 now if now > 0.0 else
-                self._last_activity_at[channel_id])
+                self._last_activity_at[channel_id],
+                kind=kind)
         except Exception as error:
             self._log_activity({
                 "event": "edge.activity_state.save_failed",
@@ -247,13 +382,17 @@ class IntegrationAdapter:
 
     def activity_snapshot(self) -> dict[str, dict]:
         """観測用の活動状態（時刻と数値のみ、本文なし）。"""
-        return {
-            channel_id: {
-                "last_activity_at": last_activity_at,
+        post_times = self._guard.post_times_snapshot()
+        snapshot: dict[str, dict] = {}
+        for channel_id in sorted(
+                set(self._last_activity_at) | set(post_times)):
+            snapshot[channel_id] = {
+                "last_activity_at":
+                    self._last_activity_at.get(channel_id),
                 "consecutive_posts":
-                    self._consecutive.get(channel_id, 0)}
-            for channel_id, last_activity_at
-            in sorted(self._last_activity_at.items())}
+                    self._consecutive.get(channel_id, 0),
+                "post_times": post_times.get(channel_id, [])}
+        return snapshot
 
     # -- 観測用 ---------------------------------------------------------
     @property
@@ -277,6 +416,12 @@ class IntegrationAdapter:
         if not candidates:
             return Result("ignored", "no_candidate")
         candidate = candidates[0]
+
+        # 配送済みなのに未計上の分があれば、活動遷移の前に補正する。
+        # 補正できない間は新しい遷移を閉じる（候補は処理済みに
+        # しないので再配送で再試行できる）。
+        if not self._reconcile_pending_deliveries(now):
+            return Result("rejected", "activity_state_save_failed")
 
         # 活動間隔の実測: 前回活動からこの発言までの空白を時間で測る。
         # 発言時刻が使える範囲ならそれを、無ければ検知時刻を使う。
@@ -313,7 +458,8 @@ class IntegrationAdapter:
         # 再供給しないためである。保存できなければCoreへ渡さず
         # 閉じ、写しも巻き戻す（候補は処理済みにしないので、
         # 再配送されれば同じ空白で再試行できる）。
-        if not self._persist_activity(candidate.channel_id, now):
+        if not self._persist_activity(candidate.channel_id, now,
+                                      kind="human"):
             if previous is None:
                 self._last_activity_at.pop(candidate.channel_id, None)
             else:
@@ -444,6 +590,40 @@ class IntegrationAdapter:
                 prepared, core_instruction, edge_instruction,
                 verdict.reason, now)
 
+        # 未計上配送の補正が済むまで新しい配送を閉じる。
+        if not self._reconcile_pending_deliveries(now):
+            return self._reject_after_decide(
+                prepared, core_instruction, edge_instruction,
+                "activity_state_save_failed", now)
+
+        # 自分の配送も活動として記録し、次の候補までの空白を測る。
+        if prepared.activity_at > 0.0:
+            activity_at = prepared.activity_at + max(
+                0.0, now - prepared.prepared_at)
+        else:
+            activity_at = now
+
+        # 配送前に計上マークを残す。配送直後・保存前に落ちても
+        # outbox照合で1回だけ補正できる。マークを残せない配送は
+        # 数え漏らすため、配送せず閉じる。
+        mark_state = None
+        if self._activity_store is not None \
+                and edge_instruction.action != "silence":
+            try:
+                mark_state = \
+                    self._activity_store.begin_delivery_count(
+                        edge_instruction.idempotency_key,
+                        candidate.channel_id, "adapter", now,
+                        activity_at, now)
+            except Exception as error:
+                self._log_activity({
+                    "event": "edge.activity_state.save_failed",
+                    "channel_id": candidate.channel_id,
+                    "reason": type(error).__name__})
+                return self._reject_after_decide(
+                    prepared, core_instruction, edge_instruction,
+                    "activity_state_save_failed", now)
+
         ack = self._egress.deliver(edge_instruction, now)
         self._record_ack(candidate.event_id, ack.ok, ack.status,
                          ack.attempts, now)
@@ -451,24 +631,51 @@ class IntegrationAdapter:
 
         if ack.ok and ack.status == "delivered" \
                 and edge_instruction.action != "silence":
-            self._guard.note_posted(candidate.channel_id, now)
+            self._guard.note_posted(
+                candidate.channel_id, now,
+                delivery_key=edge_instruction.idempotency_key)
             self._consecutive[candidate.channel_id] = \
                 self._consecutive.get(candidate.channel_id, 0) + 1
-            # 自分の配送も活動として記録し、次の候補までの空白を測る。
-            if prepared.activity_at > 0.0:
-                activity_at = prepared.activity_at + max(
-                    0.0, now - prepared.prepared_at)
-            else:
-                activity_at = now
             previous = self._last_activity_at.get(candidate.channel_id)
             self._last_activity_at[candidate.channel_id] = max(
                 activity_at, previous or activity_at)
-            # 配送済みの連続数・活動時刻を永続化する。失敗しても
-            # 配送は取り消せないため、メモリの写しは進めたまま
-            # ログへ明示する（再起動後は直前の保存値へ戻る）。
-            self._persist_activity(candidate.channel_id, now)
+            # 活動保存・投稿時刻・計上完了を同一トランザクションで
+            # 永続化する。失敗しても配送は取り消せないため、メモリの
+            # 写しは進めたままログへ明示し、pendingマークとoutbox
+            # 照合で次回prepare/deliver・再起動時に補正する。
+            if self._activity_store is None:
+                self._persist_activity(candidate.channel_id, now)
+            else:
+                try:
+                    self._activity_store.complete_delivery_count(
+                        edge_instruction.idempotency_key,
+                        candidate.channel_id,
+                        self._last_activity_at[candidate.channel_id],
+                        self._consecutive[candidate.channel_id],
+                        now, now)
+                except Exception as error:
+                    self._log_activity({
+                        "event": "edge.activity_state.save_failed",
+                        "channel_id": candidate.channel_id,
+                        "reason": type(error).__name__})
             self._memory.record(candidate.channel_id, self._self_author_id,
                                 edge_instruction.text, now)
+        elif ack.status == "duplicate" and mark_state == "pending":
+            # 既に配送済みだが未計上（落下窓の再試行）。照合で補正する。
+            self._reconcile_pending_deliveries(now)
+        elif self._activity_store is not None \
+                and edge_instruction.action != "silence" \
+                and ack.status in ("rejected", "dead_letter"):
+            # 未配送が確定したマークは捨てる（失敗しても次回照合で
+            # outbox状態から機械的に捨てられる）。
+            try:
+                self._activity_store.discard_delivery_count(
+                    edge_instruction.idempotency_key)
+            except Exception as error:
+                self._log_activity({
+                    "event": "edge.activity_state.save_failed",
+                    "channel_id": candidate.channel_id,
+                    "reason": type(error).__name__})
 
         if core_instruction.action is Action.SILENCE:
             status = "silence"

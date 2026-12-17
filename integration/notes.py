@@ -80,6 +80,7 @@ class PeriodicGenerator:
                  | None = None,
                  ack_sink=None,
                  budget_alert_sink=None,
+                 activity_store=None,
                  self_author_id: str = "self",
                  db_path: str = ":memory:") -> None:
         self._memory = memory
@@ -96,6 +97,11 @@ class PeriodicGenerator:
             context_char_limits or DEFAULT_CONTEXT_CHAR_LIMITS)
         self._ack_sink = ack_sink
         self._budget_alert_sink = budget_alert_sink
+        # 頻度上限投稿時刻の計上マーク正本（任意）。接続時は配送前に
+        # pendingを残し、配送直後落下でもoutbox照合で投稿時刻を
+        # 1回だけ補正する。未接続でもguard sink配線済みなら投稿時刻
+        # 自体は永続化される。
+        self._activity_store = activity_store
         self._self_author_id = self_author_id
         self._lock = threading.Lock()
         self._conn = connect(db_path)
@@ -110,6 +116,38 @@ class PeriodicGenerator:
                 "CREATE INDEX IF NOT EXISTS idx_periodic_kind_channel"
                 " ON periodic_generation(kind, channel_id, attempted_at)",
             ])], namespace="integration.notes")
+        self._reconcile_periodic_marks()
+
+    def _reconcile_periodic_marks(self) -> None:
+        """定期生成分の未計上配送をoutbox照合で補正する（起動時）。"""
+        if self._activity_store is None:
+            return
+        try:
+            marks, _corrupt = \
+                self._activity_store.pending_delivery_counts()
+        except Exception:
+            return
+        for mark in marks:
+            if mark.scope != "periodic":
+                continue
+            ack = self._egress.status(mark.idempotency_key)
+            if ack is None or ack.status in ("rejected", "dead_letter"):
+                try:
+                    self._activity_store.discard_delivery_count(
+                        mark.idempotency_key)
+                except Exception:
+                    pass
+            elif ack.status == "delivered":
+                try:
+                    self._activity_store.reconcile_delivery_count(
+                        mark.idempotency_key,
+                        ack.delivered_at or mark.posted_at,
+                        ack.delivered_at or mark.posted_at)
+                    self._guard.add_post_time(
+                        mark.channel_id, mark.posted_at,
+                        mark.idempotency_key)
+                except Exception:
+                    pass
 
     # -- 頻度判定 ---------------------------------------------------------
     def _history(self, kind: GenerationKind,
@@ -248,20 +286,63 @@ class PeriodicGenerator:
             return PeriodicResult("rejected", kind.value, channel_id,
                                   verdict.reason, request_id)
 
+        # 配送前に計上マークを残す（接続時のみ）。残せない配送は
+        # 頻度上限へ数え漏らすため、配送せず閉じてnackを返す。
+        if self._activity_store is not None \
+                and edge_instruction.action != "silence":
+            try:
+                self._activity_store.begin_delivery_count(
+                    edge_instruction.idempotency_key, channel_id,
+                    "periodic", now, now, now)
+            except Exception:
+                if self._ack_sink is not None:
+                    self._ack_sink(
+                        request_id, False,
+                        "rejected:activity_state_save_failed", 0, now)
+                self._record(request_id, kind, channel_id,
+                             "rejected", now)
+                return PeriodicResult(
+                    "rejected", kind.value, channel_id,
+                    "activity_state_save_failed", request_id)
         ack = self._egress.deliver(edge_instruction, now)
         if self._ack_sink is not None:
             self._ack_sink(request_id, ack.ok, ack.status,
                            ack.attempts, now)
         if instruction.action.value in ("silence", "defer"):
             status = instruction.action.value
+            if self._activity_store is not None:
+                try:
+                    self._activity_store.discard_delivery_count(
+                        edge_instruction.idempotency_key)
+                except Exception:
+                    pass
         elif ack.ok and ack.status in ("delivered", "duplicate"):
             status = "delivered"
             if ack.status == "delivered":
-                self._guard.note_posted(channel_id, now)
+                self._guard.note_posted(
+                    channel_id, now,
+                    delivery_key=edge_instruction.idempotency_key)
+                if self._activity_store is not None:
+                    try:
+                        self._activity_store.\
+                            complete_periodic_delivery_count(
+                                edge_instruction.idempotency_key,
+                                channel_id, now, now)
+                    except Exception:
+                        pass  # pendingが残り起動時照合で補正される
                 self._memory.record(channel_id, self._self_author_id,
                                     edge_instruction.text, now)
+            elif self._activity_store is not None:
+                self._reconcile_periodic_marks()
         else:
             status = "rejected"
+            if self._activity_store is not None \
+                    and ack.status in ("rejected", "dead_letter"):
+                try:
+                    self._activity_store.discard_delivery_count(
+                        edge_instruction.idempotency_key)
+                except Exception:
+                    pass
         self._record(request_id, kind, channel_id, status, now)
         return PeriodicResult(status, kind.value, channel_id,
                               ack.detail, request_id)
