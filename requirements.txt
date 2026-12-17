@@ -17,3 +17,7 @@ discord-ext-voice-recv==0.5.2a179
 # 別途配置し、実行時の自動ダウンロードはしない（local_files_only）。
 faster-whisper>=1.2,<2
 onnxruntime>=1.20,<2
+# numpy: edge/transcribe_local.py がVAD/ASRの入出力配列で直接importする
+# 直接依存（BSD-3-Clause）。faster-whisper/onnxruntimeの推移的依存に
+# 頼ると、未導入環境（CI等）でimportが落ちるため明示宣言する。
+numpy>=1.26,<3
