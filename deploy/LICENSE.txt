@@ -16,6 +16,13 @@ Copyright (c) 2026 All rights reserved.
     顧客VM導入時にalpha依存であることを明示します）
 - faster-whisper — MIT License
 - onnxruntime — MIT License
+- numpy — BSD-3-Clause License（同梱部品の表記はwheel内
+  ライセンスファイルに従います）
+
+推移的依存を含む全37件の固定版とライセンスは
+requirements-lock.txt と、別束オフライン依存束同梱の
+THIRD_PARTY_LICENSES.md に記録します。各wheel内の
+ライセンスファイルが正本です。
 
 モデル重み（Silero VAD / faster-whisper）は本配布物に含まれず、
 別途配置します。実行時の自動ダウンロードは行いません。

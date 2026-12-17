@@ -8,8 +8,14 @@
 ## 前提
 
 - Linux + systemd、Python 3.11以上（`tomllib` 使用のため必須。
-  3.10以下では起動しない）。実行時依存は配布物の
-  `requirements.txt`（版範囲固定）を導入時にインストールする。
+  3.10以下では起動しない）。実行時依存は導入時にインストール
+  する。標準経路は別束のオフライン依存束（wheelhouse、約207MB）
+  ＋配布物同梱 `requirements-lock.txt`（全37件・版固定・
+  sha256付き）で、顧客VM側のネットワークは不要。対象は
+  Linux x86_64 / glibc 2.28以上 / CPython 3.11・3.12。
+  対象外（arm64、glibc 2.28未満、Python 3.13以上等）では
+  オフライン束を使わず、ネットワーク経路で
+  `requirements.txt`（版範囲固定）を入れる。
 - VM最小要件（実測値。詳細は `deploy/CUSTOMER_README.md`）:
   textのみはRAM最低512MB／推奨1GB、CPU 1コア、空き1GB以上。
   VC文字起こし併用はRAM最低2GB／推奨4GB（他サービス同居時）、
@@ -44,7 +50,17 @@
    # externally-managed環境（Ubuntu/Debian系）で拒否される。
    # venv作成に失敗する場合は python3-venv を先に入れる。
    sudo python3 -m venv .venv
-   sudo .venv/bin/pip install -r requirements.txt
+   # 標準: オフライン依存束（別束）を展開し、ネットワークなしで
+   # 版固定・hash照合付き導入する。--no-index のため外部取得は
+   # 起きない。hash不一致・wheel欠落は失敗として可視化される。
+   sudo install -d -m 755 /opt/ai-resident-deps
+   sudo tar -xzf ai-resident-edge-offline-deps-<版>.tar.gz \
+     -C /opt/ai-resident-deps
+   sudo .venv/bin/pip install --no-index \
+     --find-links /opt/ai-resident-deps/wheelhouse \
+     --require-hashes -r requirements-lock.txt
+   # 対象外環境のみ（ネットワーク必須）:
+   # sudo .venv/bin/pip install -r requirements.txt
    # 署名付き更新は設置先ファイルを原子置換するため、/opt側も
    # 専用ユーザー所有にする（root所有だと更新適用が書込不可で
    # 失敗する）。ログはjournaldのみで/var/logは使わない。

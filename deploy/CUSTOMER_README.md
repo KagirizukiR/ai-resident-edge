@@ -23,7 +23,9 @@
 - `deploy/docs/UPDATE_ROLLBACK.md` — 更新とロールバック手順
 - `deploy/docs/INCIDENT.md` — 障害時の一次対応手順
 - `deploy/LICENSE.txt` — ライセンス表記
-- `requirements.txt` — 実行時依存（版範囲固定）
+- `requirements.txt` — 実行時依存（版範囲固定、オンライン経路用）
+- `requirements-lock.txt` — オフライン導入用の固定版lock
+  （全37件・sha256付き。別束のオフライン依存束と対で使う）
 - `VERSION` — 本配布物の版
 - `package-manifest.json` — 同梱ファイル一覧と各ファイルの
   sha256（改変・欠落の機械確認用）
@@ -69,7 +71,16 @@ CPUは専有1コアでも実時間の約1/3で文字起こしできるが、
    # 依存は設置先venvへ（OS標準pythonへのpip installは
    # externally-managed環境で拒否される。python3-venv前提）。
    sudo python3 -m venv .venv
-   sudo .venv/bin/pip install -r requirements.txt
+   # 標準はオフライン依存束（別束、約207MB。Linux x86_64 /
+   # glibc 2.28以上 / CPython 3.11・3.12）でネットワークなし導入。
+   sudo install -d -m 755 /opt/ai-resident-deps
+   sudo tar -xzf ai-resident-edge-offline-deps-<版>.tar.gz \
+     -C /opt/ai-resident-deps
+   sudo .venv/bin/pip install --no-index \
+     --find-links /opt/ai-resident-deps/wheelhouse \
+     --require-hashes -r requirements-lock.txt
+   # 対象外環境のみ（ネットワーク必須）:
+   # sudo .venv/bin/pip install -r requirements.txt
    # 更新適用が設置先を原子置換するため/optも専用ユーザー所有。
    sudo chown -R ai-resident:ai-resident \
      /opt/ai-resident /var/lib/ai-resident
