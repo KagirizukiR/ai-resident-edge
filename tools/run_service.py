@@ -965,7 +965,10 @@ class EdgeService:
             "consent_flow": self.consent_flow.stats()
             if self.consent_flow is not None else {},
             "pinned": {**self._pinned_counts,
-                       "queue": len(self._pinned_queue)},
+                       "queue": len(self._pinned_queue),
+                       # 照合報告ackの預け入れ失敗（確定は止めない）。
+                       "probe_match_report_failures":
+                           self.pinned_lane.probe_match_report_failures},
             "notes": self.notes_status(),
             "customer_status": {
                 "enabled": self.status_settings["enabled"],

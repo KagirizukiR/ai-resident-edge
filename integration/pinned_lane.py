@@ -39,6 +39,16 @@ LLMは置かない。
 提示され、確定は本人の定型回答だけが行う。申告者本人・他人・自由文
 （定型の完全一致でない文）では確定しない。
 
+照合報告（影武者probe照合の本番配線）: 候補が確定した直後、
+ack outboxへ照合報告ack（status=probe_matched、request_idは候補
+単位のprobe_id）を預ける。運ぶのは候補番号と時刻だけであり、本文・
+宛先・回答者は含めない。記録するか否かはCore側の設定
+（core.shadow_probe.enabled、既定無効、対象tenantのみ）が決め、
+無効時はCoreが受け付けて捨てる。Edge側に第二の切替は置かない
+（投入側と食い違うと照合だけ欠落して気付けないため）。報告の
+預け入れ失敗で確定は巻き戻さず、失敗件数を数えて可視化する
+（budget_alert_sinkと同じ既存契約）。
+
 複数確認待ちの回答照合: 定型回答に返信先（reply_to）がある場合は、
 提示メッセージID台帳で対象候補を一意に照合し、その候補だけを確定
 する。reply_to が台帳に無い／他人の候補／種別不一致（登録回答を
@@ -59,8 +69,9 @@ from edge.guard import Guard
 from edge.pinned_classifier import classify, has_third_party_marker
 from edge.pinned_delivery import ConfirmationDeliveryLane
 from edge.pinned_registration import PinnedFactRegistry
-from shared.wire import (PinnedRegistrationBudgetExceededError,
-                         WireInstruction)
+from shared.wire import (PROBE_MATCHED_ACK_STATUS,
+                         PinnedRegistrationBudgetExceededError,
+                         WireInstruction, probe_id_for_candidate)
 
 
 class MechanicalGatewayClient(Protocol):
@@ -114,6 +125,8 @@ class PinnedConfirmationLane:
         self._token = token
         self._budget_alert_sink = budget_alert_sink
         self._ack_sink = ack_sink
+        # 照合報告ackの預け入れ失敗件数（確定は止めず件数で可視化）。
+        self.probe_match_report_failures = 0
         # 自分（Bot）へのメンションは主体指定ではないため除外する。
         self._self_author_id = str(self_author_id or "")
 
@@ -316,6 +329,10 @@ class PinnedConfirmationLane:
         登録予算超過で閉じた場合は運用通知へメタデータを渡してから
         例外をそのまま返す。候補は確認待ちのまま残り、整理後に
         再確定できる（安全事実を空白にしない）。
+
+        確定直後に照合報告ackをack outboxへ預ける（影武者probe
+        照合の本番配線）。ack_sink未注入の組み立てでは報告しない。
+        預け入れ失敗で確定は巻き戻さず、失敗件数で可視化する。
         """
         try:
             result = self._registry.confirm(
@@ -324,6 +341,13 @@ class PinnedConfirmationLane:
             self._alert(exc, now)
             raise
         self._delivery.close(candidate_id, "confirmed")
+        if self._ack_sink is not None:
+            try:
+                self._ack_sink(
+                    probe_id_for_candidate(candidate_id), True,
+                    PROBE_MATCHED_ACK_STATUS, 0, now)
+            except Exception:
+                self.probe_match_report_failures += 1
         return result
 
     def reject(self, candidate_id: int, actor_id: str,

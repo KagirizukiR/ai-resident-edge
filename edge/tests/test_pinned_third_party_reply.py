@@ -119,9 +119,14 @@ class ThirdPartyIntakeTests(unittest.TestCase):
         self.assertEqual(out2["decision"], "confirmed")
         self.assertEqual(out2["matched_by"], "reply_to")
         self.assertEqual(len(memory.pinned_facts_for("c1", now=NOW)), 1)
-        # 提示のackは預け済み（滞留なしの材料）。
-        self.assertEqual(len(acks), 1)
-        self.assertTrue(acks[0][1])
+        # 提示のackと、確定直後の照合報告ack（probe_matched）が
+        # 預け済み（滞留なしの材料）。
+        self.assertEqual(len(acks), 2)
+        self.assertTrue(all(a[1] for a in acks))
+        self.assertEqual(
+            [a[2] for a in acks], ["delivered", "probe_matched"])
+        self.assertEqual(
+            acks[1][0], f"pinned-confirm-{out['candidate_id']}")
 
     def test_mention_ids_and_ambiguous_and_unidentified_subject(self):
         lane, registry, delivery, memory, sent, _ = make_lane()
@@ -240,9 +245,12 @@ class ReplyToMatchingTests(unittest.TestCase):
         self.assertEqual(out["decision"], "confirmed")
         self.assertEqual(out["matched_by"], "single_pending")
         self.assertEqual(len(memory.pinned_facts_for("c1", now=NOW)), 2)
-        # 提示2件分のackが預けられている。
-        self.assertEqual(len(acks), 2)
+        # 提示2件分のackと確定2件分の照合報告ackが預けられている。
+        self.assertEqual(len(acks), 4)
         self.assertTrue(all(a[1] for a in acks))
+        self.assertEqual(
+            sorted(a[2] for a in acks),
+            ["delivered", "delivered", "probe_matched", "probe_matched"])
 
     def test_reply_to_old_presentation_after_representation(self):
         lane, registry, delivery, memory, sent, _ = make_lane()
