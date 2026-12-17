@@ -18,7 +18,8 @@ from edge.update_package import VERSION_MARKER, build_package
 from shared.signing import derive_public_key
 from tools.update_restart import (ServiceProcess,
                                   apply_update_and_restart,
-                                  child_environ)
+                                  child_environ,
+                                  supervisor_exit_code)
 
 PRIVATE_KEY = hashlib.sha256(
     b"ai-resident-test-only-update-seed").digest()
@@ -221,6 +222,37 @@ class TestChildEnviron(unittest.TestCase):
                     os.environ.pop("PYTHONPATH", None)
                 else:
                     os.environ["PYTHONPATH"] = old_pythonpath
+
+
+class TestSupervisorExitCode(unittest.TestCase):
+    """子の自発終了を監督入口の非0終了へ写す（B224実測の回帰）。
+
+    子がSIGKILL等で死んでも監督入口が0で終わると systemd の
+    Restart=on-failure が発火せず、無言で停止したままになる。
+    """
+
+    def test_mapping(self):
+        self.assertEqual(supervisor_exit_code(None), 1)
+        self.assertEqual(supervisor_exit_code(0), 1)
+        self.assertEqual(supervisor_exit_code(3), 3)
+        self.assertEqual(supervisor_exit_code(-9), 137)
+        self.assertEqual(supervisor_exit_code(-15), 143)
+
+    def test_reaped_exit_code_records_child_death(self):
+        service = ServiceProcess(
+            [sys.executable, "-c", "import sys; sys.exit(3)"],
+            log=lambda _payload: None)
+        service.start()
+        deadline = time.time() + 5.0
+        code = None
+        while time.time() < deadline:
+            code = service.reaped_exit_code()
+            if code is not None:
+                break
+            time.sleep(0.05)
+        self.assertEqual(code, 3)
+        self.assertEqual(service.last_exit_code, 3)
+        self.assertEqual(supervisor_exit_code(code), 3)
 
 
 if __name__ == "__main__":

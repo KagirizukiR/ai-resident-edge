@@ -114,6 +114,21 @@ class ServiceProcess:
     def running(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
 
+    def reaped_exit_code(self) -> int | None:
+        """子が終了していればexit codeを記録して返す（稼働中はNone）。
+
+        running の poll だけでは last_exit_code が更新されず、子が
+        SIGKILL等で死んでも監督入口が0で終了して systemd の
+        Restart=on-failure が発火しなかった（B224実測）。監督終了
+        コード判定は必ずこの経路を通す。
+        """
+        if self._proc is None:
+            return self.last_exit_code
+        code = self._proc.poll()
+        if code is not None:
+            self.last_exit_code = code
+        return code
+
     def start(self) -> int:
         if self.running:
             return self._proc.pid
@@ -249,6 +264,20 @@ def apply_update_and_restart(
     return result
 
 
+def supervisor_exit_code(child_exit_code: int | None) -> int:
+    """子の異常終了を監督入口の非0終了へ写す。
+
+    子が0で自発終了した場合も常駐が消えた事実は異常であり、0を
+    返すと Restart=on-failure が発火せず無言で停止したままになる。
+    シグナル死（負値）は 128+signal へ写す。
+    """
+    if child_exit_code is None or child_exit_code == 0:
+        return 1
+    if child_exit_code < 0:
+        return 128 + abs(child_exit_code)
+    return int(child_exit_code)
+
+
 def edge_service_argv(config: str, heartbeat_file: str = "") -> list[str]:
     """常駐入口（tools.run_service）への固定argv。"""
     argv = [sys.executable, "-m", "tools.run_service",
@@ -298,6 +327,16 @@ def main(argv: list[str] | None = None) -> int:
         edge_service_argv(args.config, args.heartbeat_file),
         cwd=args.install_dir)
     result: dict = {"action": "supervise_only"}
+    # 停止シグナルは子起動・更新確認より前に受ける。登録が遅いと
+    # 起動直後の systemctl stop で監督だけが即死し、KillMode=mixed
+    # の子が取り残される。
+    stopped = {"flag": False}
+
+    def _forward(signum, frame):  # noqa: ARG001
+        stopped["flag"] = True
+
+    signal.signal(signal.SIGTERM, _forward)
+    signal.signal(signal.SIGINT, _forward)
     service.start()
     try:
         if args.package_dir:
@@ -367,14 +406,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if result["action"] in (
                 "applied", "supervise_only", "no_package",
                 "up_to_date", "already_attempted") else 1
-        # 監督継続: SIGTERM/SIGINTを子プロセスへ転送して待つ。
-        stopped = {"flag": False}
-
-        def _forward(signum, frame):  # noqa: ARG001
-            stopped["flag"] = True
-
-        signal.signal(signal.SIGTERM, _forward)
-        signal.signal(signal.SIGINT, _forward)
+        # 監督継続: SIGTERM/SIGINT（登録済み）を子停止へ写して待つ。
         next_poll = (time.time() + poll_seconds
                      if updater is not None and poll_seconds > 0
                      else None)
@@ -388,7 +420,9 @@ def main(argv: list[str] | None = None) -> int:
         if stopped["flag"]:
             return int(service.stop(
                 timeout_seconds=args.stop_timeout_seconds) or 0)
-        return int(service.last_exit_code or 0)
+        # 子の自発終了（正常0・異常・シグナル死すべて）は常駐喪失
+        # として非0で返し、systemd Restart=on-failure に復帰させる。
+        return supervisor_exit_code(service.reaped_exit_code())
     except (OSError, ValueError) as exc:
         service.stop(timeout_seconds=args.stop_timeout_seconds)
         _stdout_log({"ok": False, "error": type(exc).__name__,

@@ -60,13 +60,19 @@ CPUは専有1コアでも実時間の約1/3で文字起こしできるが、
 
    ```bash
    sudo useradd --system --home /var/lib/ai-resident ai-resident
-   sudo mkdir -p /opt/ai-resident /etc/ai-resident \
-     /var/lib/ai-resident /var/log/ai-resident
+   # 権限はumask任せにしない（umask 077では起動できない）。
+   sudo install -d -m 755 /opt/ai-resident /etc/ai-resident
+   sudo install -d -m 700 -o ai-resident -g ai-resident \
+     /var/lib/ai-resident
    sudo tar -xzf ai-resident-edge-<版>.tar.gz -C /opt/ai-resident
    cd /opt/ai-resident
-   sudo python3 -m pip install -r requirements.txt
+   # 依存は設置先venvへ（OS標準pythonへのpip installは
+   # externally-managed環境で拒否される。python3-venv前提）。
+   sudo python3 -m venv .venv
+   sudo .venv/bin/pip install -r requirements.txt
+   # 更新適用が設置先を原子置換するため/optも専用ユーザー所有。
    sudo chown -R ai-resident:ai-resident \
-     /var/lib/ai-resident /var/log/ai-resident
+     /opt/ai-resident /var/lib/ai-resident
    ```
 
 2. 設定を作ります。`examples/edge-config.example.toml` を
@@ -91,10 +97,12 @@ CPUは専有1コアでも実時間の約1/3で文字起こしできるが、
    ことを確認します。
 
    ```bash
+   # envは入口の --env-file で読ませる（xargs経由はコメント行で
+   # 壊れ秘密値がpsへ露出するため使わない）。
    cd /opt/ai-resident
-   sudo -u ai-resident env $(cat /etc/ai-resident/edge.env | xargs) \
-     python3 -m tools.run_service --role edge \
-     --config /etc/ai-resident/edge-config.toml --check
+   sudo -u ai-resident .venv/bin/python -m tools.run_service \
+     --role edge --config /etc/ai-resident/edge-config.toml \
+     --env-file /etc/ai-resident/edge.env --check
    ```
 
 5. systemd unitを入れて起動し、heartbeatを確認します。

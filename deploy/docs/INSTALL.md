@@ -33,12 +33,23 @@
 
    ```bash
    sudo useradd --system --home /var/lib/ai-resident ai-resident
-   sudo mkdir -p /opt/ai-resident /etc/ai-resident \
-     /var/lib/ai-resident /var/log/ai-resident
+   # ディレクトリ権限はumask任せにしない（umask 077環境では
+   # WorkingDirectoryへ入れず200/CHDIRで再起動ループになる）。
+   sudo install -d -m 755 /opt/ai-resident /etc/ai-resident
+   sudo install -d -m 700 -o ai-resident -g ai-resident \
+     /var/lib/ai-resident
    sudo tar -xzf ai-resident-edge-<版>.tar.gz -C /opt/ai-resident
    cd /opt/ai-resident
-   sudo python3 -m pip install -r requirements.txt
-   sudo chown -R ai-resident:ai-resident /var/lib/ai-resident /var/log/ai-resident
+   # 依存は設置先venvへ入れる。OS標準pythonへのpip installは
+   # externally-managed環境（Ubuntu/Debian系）で拒否される。
+   # venv作成に失敗する場合は python3-venv を先に入れる。
+   sudo python3 -m venv .venv
+   sudo .venv/bin/pip install -r requirements.txt
+   # 署名付き更新は設置先ファイルを原子置換するため、/opt側も
+   # 専用ユーザー所有にする（root所有だと更新適用が書込不可で
+   # 失敗する）。ログはjournaldのみで/var/logは使わない。
+   sudo chown -R ai-resident:ai-resident \
+     /opt/ai-resident /var/lib/ai-resident
    ```
 
 2. 設定ファイルを作る。`examples/edge-config.example.toml` を
@@ -63,10 +74,14 @@
    一致することを確認する。
 
    ```bash
+   # envファイルは入口の --env-file で読ませる（常駐時はunitの
+   # EnvironmentFileが読む）。`env $(cat ... | xargs)` は雛形の
+   # コメント行で壊れ、秘密値がプロセス引数（ps）にも露出する
+   # ため使わない。
    cd /opt/ai-resident
-   sudo -u ai-resident env $(cat /etc/ai-resident/edge.env | xargs) \
-     python3 -m tools.run_service --role edge \
-     --config /etc/ai-resident/edge-config.toml --check
+   sudo -u ai-resident .venv/bin/python -m tools.run_service \
+     --role edge --config /etc/ai-resident/edge-config.toml \
+     --env-file /etc/ai-resident/edge.env --check
    ```
 
 5. systemd unitを入れて起動する。

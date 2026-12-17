@@ -3,6 +3,10 @@ Description=AI Resident Customer Edge
 Documentation=file:/opt/ai-resident/deploy/docs/INSTALL.md
 After=network-online.target
 Wants=network-online.target
+# 設定誤り等で即死を繰り返す場合は無限再起動せず
+# failed として可視化する（直したら reset-failed）。
+StartLimitIntervalSec=300
+StartLimitBurst=10
 
 [Service]
 Type=simple
@@ -10,7 +14,9 @@ User=ai-resident
 Group=ai-resident
 WorkingDirectory=/opt/ai-resident
 EnvironmentFile=/etc/ai-resident/edge.env
-ExecStartPre=/usr/bin/python3 -m tools.run_service --role edge --config /etc/ai-resident/edge-config.toml --check
+# 実行時依存は設置先venvへ入れる（OS標準pythonへの
+# pip installはexternally-managed環境で拒否される）。
+ExecStartPre=/opt/ai-resident/.venv/bin/python -m tools.run_service --role edge --config /etc/ai-resident/edge-config.toml --check
 # 常駐は監督入口（tools.update_restart）経由で起動する。監督入口が
 # tools.run_service を子プロセスとして所有し、署名付き更新の
 # 取得→検証→カナリア適用→再起動（失敗時ロールバック＋旧版再起動）
@@ -22,7 +28,7 @@ ExecStartPre=/usr/bin/python3 -m tools.run_service --role edge --config /etc/ai-
 #     取得→staging→検証→カナリア適用→再起動する
 # tenant・カナリア・検証公開鍵の環境変数名は deploy/env/edge.env.example
 # を参照。設定が欠けたまま配布元だけ設定すると起動時に可視失敗する。
-ExecStart=/usr/bin/python3 -m tools.update_restart --config /etc/ai-resident/edge-config.toml --install-dir /opt/ai-resident --heartbeat-file /var/lib/ai-resident/edge-heartbeat.json
+ExecStart=/opt/ai-resident/.venv/bin/python -m tools.update_restart --config /etc/ai-resident/edge-config.toml --install-dir /opt/ai-resident --heartbeat-file /var/lib/ai-resident/edge-heartbeat.json
 Restart=on-failure
 RestartSec=5
 # 停止は監督入口へ SIGTERM を送り、監督入口が子プロセスを安全停止
@@ -37,7 +43,11 @@ ProtectSystem=strict
 ProtectHome=true
 # 更新適用は設置先 /opt/ai-resident のファイルを原子的に置き換える
 # ため書込可能にする。staging・heartbeat は /var/lib/ai-resident。
-ReadWritePaths=/opt/ai-resident /var/lib/ai-resident /var/log/ai-resident
+# ログはjournaldのみで /var/log は使わない（実在しない
+# パスをReadWritePathsへ書くとnamespace構築で失敗する）。
+StateDirectory=ai-resident
+StateDirectoryMode=0700
+ReadWritePaths=/opt/ai-resident /var/lib/ai-resident
 UMask=0077
 
 [Install]

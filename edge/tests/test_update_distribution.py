@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from edge.update_package import VERSION_MARKER, build_package, save_package
@@ -273,6 +274,70 @@ class TestUpdateDistribution(unittest.TestCase):
                 service.stop(timeout_seconds=5.0)
 
 
+class TestApplyFailureKeepsSupervising(unittest.TestCase):
+    """適用例外で監督を殺さない（B224: systemd再起動ループ防止）。"""
+
+    def test_apply_exception_refused_and_no_retry(self):
+        helper = TestUpdateDistribution()
+        with tempfile.TemporaryDirectory() as tmp:
+            root, install, heartbeat, service = helper._setup(tmp)
+            try:
+                source = root / "source"
+                helper._publish(source)
+                updater = helper._updater(
+                    root, install, heartbeat, service, source)
+                with mock.patch(
+                        "tools.update_distribution"
+                        ".apply_update_and_restart",
+                        side_effect=PermissionError("read-only")):
+                    result = updater.poll_once(now=NOW)
+                self.assertEqual(result["action"], "refused", result)
+                self.assertEqual(
+                    result["reason"], "apply_failed:PermissionError")
+                self.assertTrue(result["child_running"])
+                self.assertTrue(service.running)
+                # 同じ版+署名は再試行しない（子を止め続けない）。
+                again = updater.poll_once(now=NOW)
+                self.assertEqual(again["action"], "already_attempted")
+                self.assertTrue(service.running)
+            finally:
+                service.stop(timeout_seconds=5.0)
+
+
+class TestFetchFailureKeepsSupervising(unittest.TestCase):
+    """配布元が読めなくても監督を殺さない（B224実測の回帰）。"""
+
+    def test_fetch_permission_error_refused_child_untouched(self):
+        helper = TestUpdateDistribution()
+        with tempfile.TemporaryDirectory() as tmp:
+            root, install, heartbeat, service = helper._setup(tmp)
+            try:
+                class UnreadableSource:
+                    def fetch(self):
+                        raise PermissionError("manifest unreadable")
+
+                updater = DistributionUpdater(
+                    service, str(install), source=UnreadableSource(),
+                    staging_dir=str(root / "staging"),
+                    tenant_id="tenant-canary",
+                    canary_tenants=["tenant-canary"],
+                    verify_public_key=PUBLIC_KEY,
+                    heartbeat_file=heartbeat,
+                    health_timeout_seconds=5.0,
+                    stop_timeout_seconds=5.0,
+                    log=lambda _payload: None)
+                pid = service.pid
+                result = updater.poll_once(now=NOW)
+                self.assertEqual(result["action"], "refused", result)
+                self.assertEqual(result["reason"],
+                                 "fetch_failed:PermissionError")
+                self.assertFalse(result["child_touched"])
+                self.assertEqual(service.pid, pid)
+                self.assertTrue(service.running)
+            finally:
+                service.stop(timeout_seconds=5.0)
+
+
 class TestSystemdUnitSwitch(unittest.TestCase):
     """unit 雛形が監督入口経由起動へ切り替わり、env で無効化できる。"""
 
@@ -300,6 +365,17 @@ class TestSystemdUnitSwitch(unittest.TestCase):
         self.assertIn("KillMode=mixed", unit)
         self.assertIn("EnvironmentFile=/etc/ai-resident/edge.env",
                       unit)
+        # 依存は設置先venv（OS標準pythonへのpipは拒否される）。
+        self.assertTrue(exec_lines[0].startswith(
+            "ExecStart=/opt/ai-resident/.venv/bin/python "), unit)
+        self.assertTrue(pre_lines[0].startswith(
+            "ExecStartPre=/opt/ai-resident/.venv/bin/python "), unit)
+        # 状態dirはsystemdが作り、未使用の/var/logは書込範囲外。
+        self.assertIn("StateDirectory=ai-resident", unit)
+        self.assertNotIn("/var/log/ai-resident", unit)
+        # 即死ループは起動制限でfailedとして可視化する。
+        self.assertIn("StartLimitBurst=", unit)
+        self.assertIn("Restart=on-failure", unit)
 
     def test_env_example_has_distribution_switch(self):
         env = (self.ROOT / "deploy" / "env"

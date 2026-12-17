@@ -186,5 +186,42 @@ class TestMainOnce(unittest.TestCase):
             self.assertNotIn("test-tenant-token-value", out.getvalue())
 
 
+class TestEnvFileCheck(unittest.TestCase):
+    """--env-file: 手動--checkで秘密をargvへ出さずenvを読む。"""
+
+    def test_check_with_env_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "edge-config.json"
+            config_path.write_text(
+                json.dumps(make_config(tmp)), encoding="utf-8")
+            env_path = Path(tmp) / "edge.env"
+            env_path.write_text(
+                "# コメント行（雛形のまま）\n"
+                "AI_RESIDENT_TENANT_TOKEN=test-tenant-token-value\n"
+                f"AI_RESIDENT_VERIFY_PUBLIC_KEY="
+                f"{ENV['AI_RESIDENT_VERIFY_PUBLIC_KEY']}\n"
+                "AI_RESIDENT_DISCORD_TOKEN=\n",
+                encoding="utf-8")
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, {}, clear=True), \
+                    redirect_stdout(out):
+                code = run_service_main([
+                    "--role", "edge", "--config", str(config_path),
+                    "--env-file", str(env_path), "--check"])
+            self.assertEqual(code, 0, out.getvalue())
+            self.assertTrue(json.loads(out.getvalue())["ok"])
+            self.assertNotIn("test-tenant-token-value", out.getvalue())
+
+    def test_env_file_invalid_line_rejected_without_value(self):
+        from shared.config import ConfigError, load_env_file
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / "bad.env"
+            env_path.write_text("NOT AN ASSIGNMENT secret-value\n",
+                                encoding="utf-8")
+            with self.assertRaises(ConfigError) as ctx:
+                load_env_file(str(env_path), environ={})
+            self.assertNotIn("secret-value", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

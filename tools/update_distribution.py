@@ -284,6 +284,15 @@ class DistributionUpdater:
             result = {**base, "action": "refused", "reason": exc.reason}
             self._log({"event": "update_distribution.refused", **result})
             return result
+        except (OSError, ValueError) as exc:
+            # 配布元が読めない（配置権限不足等）・manifest破損で
+            # 監督入口ごと落とすと、systemd再起動のたびに子を
+            # 止め続ける。子に触らず可視失敗にし、直れば次周期で
+            # そのまま取得できる（attemptedへ入れない）。
+            result = {**base, "action": "refused",
+                      "reason": f"fetch_failed:{type(exc).__name__}"}
+            self._log({"event": "update_distribution.refused", **result})
+            return result
         if fetched is None:
             return {**base, "action": "no_package"}
         manifest, files = fetched
@@ -315,14 +324,30 @@ class DistributionUpdater:
             self._log({"event": "update_distribution.refused", **result})
             return result
         manager = UpdateManager(current, self._verify_public_key)
-        result = apply_update_and_restart(
-            self.service, self.install_dir, tenant_id=self.tenant_id,
-            canary_tenants=self.canary_tenants,
-            manifest=staged_manifest, files=staged_files,
-            manager=manager, now=now,
-            heartbeat_file=self.heartbeat_file,
-            health_timeout_seconds=self.health_timeout_seconds,
-            stop_timeout_seconds=self.stop_timeout_seconds)
+        try:
+            result = apply_update_and_restart(
+                self.service, self.install_dir, tenant_id=self.tenant_id,
+                canary_tenants=self.canary_tenants,
+                manifest=staged_manifest, files=staged_files,
+                manager=manager, now=now,
+                heartbeat_file=self.heartbeat_file,
+                health_timeout_seconds=self.health_timeout_seconds,
+                stop_timeout_seconds=self.stop_timeout_seconds)
+        except Exception as exc:  # noqa: BLE001 - 監督を殺さない境界
+            # 適用例外（設置先書込不可・ディスク不足等）で監督入口
+            # ごと落とすと、systemd再起動のたびに同じ適用を再試行
+            # して子を止め続ける再起動ループになる（attempted は
+            # プロセス内だけ）。旧版子は apply_update_and_restart が
+            # 再起動済みであり、ここでは可視失敗として記録して
+            # 監督を継続する。同じ版+署名は再試行しない。
+            result = {**base, "action": "refused",
+                      "reason": f"apply_failed:{type(exc).__name__}",
+                      "candidate_version": version,
+                      "child_touched": True,
+                      "child_running": self.service.running}
+            self._log({"event": "update_distribution.refused",
+                       **result})
+            return result
         result = dict(result)
         result.setdefault("child_touched",
                           result["action"] in ("applied", "rollback"))

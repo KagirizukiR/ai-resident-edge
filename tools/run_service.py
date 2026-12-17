@@ -144,7 +144,7 @@ from integration.notes import PeriodicGenerator
 from integration.pinned_lane import PinnedConfirmationLane
 from integration.resident_worker import ResidentWorker
 from integration.worker import AckOutbox, PendingWorker
-from shared.config import ConfigError, load_config, require
+from shared.config import ConfigError, load_config, require, load_env_file
 from shared.signing import key_fingerprint, normalize_public_keys
 from shared.wire import GenerationKind, QuotaExceededError
 
@@ -1964,6 +1964,10 @@ def service_main(role: str, check_fn, argv: list[str] | None = None,
         description="AI住人システム常駐入口（設定→部品組立→常駐→安全停止）")
     parser.add_argument("--role", choices=[role], default=role)
     parser.add_argument("--config", required=True)
+    parser.add_argument("--env-file", default="",
+                        help="systemd EnvironmentFile形式のenvファイル。"
+                             "手動--check用（常駐時はunitの"
+                             "EnvironmentFileが読む）")
     parser.add_argument("--heartbeat-file", default="")
     parser.add_argument("--interval-seconds", type=float, default=10.0)
     parser.add_argument("--check", action="store_true",
@@ -1974,6 +1978,8 @@ def service_main(role: str, check_fn, argv: list[str] | None = None,
     if args.interval_seconds <= 0:
         parser.error("--interval-seconds must be positive")
     try:
+        if args.env_file:
+            load_env_file(args.env_file)
         config = load_config(args.config)
         status = check_fn(config)
     except (ConfigError, ValueError, OSError, sqlite3.Error) as exc:
