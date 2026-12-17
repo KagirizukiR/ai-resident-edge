@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass
+from typing import Callable
 
 from edge.contracts import Candidate, verify_signature
 from edge.contracts import Instruction as EdgeInstruction
@@ -59,7 +60,8 @@ DEFAULT_CONTEXT_CHAR_LIMITS: dict[GenerationKind, int] = {
 @dataclass(frozen=True)
 class PeriodicResult:
     status: str  # delivered|silence|defer|rejected|skipped_frequency|
-    #              skipped_cooldown|skipped_no_context|core_unavailable
+    #              skipped_cooldown|skipped_no_context|skipped_guard|
+    #              core_unavailable
     kind: str
     channel_id: str
     reason: str = ""
@@ -81,6 +83,8 @@ class PeriodicGenerator:
                  ack_sink=None,
                  budget_alert_sink=None,
                  activity_store=None,
+                 consent_checker: Callable[[str, float], bool]
+                 | None = None,
                  self_author_id: str = "self",
                  db_path: str = ":memory:") -> None:
         self._memory = memory
@@ -102,6 +106,12 @@ class PeriodicGenerator:
         # 1回だけ補正する。未接続でもguard sink配線済みなら投稿時刻
         # 自体は永続化される。
         self._activity_store = activity_store
+        # 同意判定の注入点（channel_id, now -> bool）。未注入時は
+        # テキスト経路の既存契約（adapter._consent_ok: 同意記録の
+        # 照会が要るのは音声文字起こし候補だけ）どおり同意済みと
+        # する。注入された判定が False・例外なら fail-closed で
+        # guard の consent_missing として閉じる。
+        self._consent_checker = consent_checker
         self._self_author_id = self_author_id
         self._lock = threading.Lock()
         self._conn = connect(db_path)
@@ -209,6 +219,14 @@ class PeriodicGenerator:
             lines.pop(droppable)
         return "\n".join(lines)
 
+    def _consent_ok(self, channel_id: str, now: float) -> bool:
+        if self._consent_checker is None:
+            return True
+        try:
+            return bool(self._consent_checker(channel_id, now))
+        except Exception:
+            return False  # 判定不能は同意なしとして閉じる
+
     # -- 生成1回 ------------------------------------------------------------
     def generate_once(self, kind: GenerationKind, channel_id: str,
                       now: float) -> PeriodicResult:
@@ -221,6 +239,24 @@ class PeriodicGenerator:
         if reason == "retry_cooldown":
             return PeriodicResult("skipped_cooldown", kind.value,
                                   channel_id, reason)
+
+        # 生成前にguard事前判定（kill switch・チャンネル許可・
+        # 頻度上限・連続制限）と同意判定を通す。止まっている間は
+        # Coreへ生成を依頼せず、生成上限も試行記録も消費しない
+        # （decide未成立のためnackも不要）。生成中に状態が変わった
+        # 場合は配送直前のguard再検証が従来どおり閉じてnackを返す。
+        consent_ok = self._consent_ok(channel_id, now)
+        if not consent_ok:
+            return PeriodicResult("skipped_guard", kind.value,
+                                  channel_id, "consent_missing")
+        probe = Candidate(event_id="periodic-probe",
+                          channel_id=channel_id,
+                          author_id=self._self_author_id,
+                          kind="message", text="", created_at=now)
+        precheck = self._guard.precheck(probe, now)
+        if not precheck.allowed:
+            return PeriodicResult("skipped_guard", kind.value,
+                                  channel_id, precheck.reason)
 
         context = self._context_text(kind, channel_id, now)
         if not context.strip():
@@ -276,8 +312,10 @@ class PeriodicGenerator:
             self._record(request_id, kind, channel_id, "rejected", now)
             return PeriodicResult("rejected", kind.value, channel_id,
                                   "core_bad_signature", request_id)
-        verdict = self._guard.verify(edge_instruction, now,
-                                     consent_ok=True)
+        # 同意は配送直前にも再照会する（生成中の撤回を捕まえる）。
+        verdict = self._guard.verify(
+            edge_instruction, now,
+            consent_ok=self._consent_ok(channel_id, now))
         if not verdict.allowed:
             if self._ack_sink is not None:
                 self._ack_sink(request_id, False,
@@ -352,6 +390,23 @@ class PeriodicGenerator:
         return [self.generate_once(kind, channel_id, now)
                 for kind, channel_id in sorted(
                     self._channels.items(), key=lambda kv: kv[0].value)]
+
+    @property
+    def channels(self) -> dict[GenerationKind, str]:
+        return dict(self._channels)
+
+    def status(self, now: float) -> dict:
+        """種別ごとの宛先・期間内配送数・次回判定（本文なし）。"""
+        kinds = {}
+        for kind, channel_id in sorted(
+                self._channels.items(), key=lambda kv: kv[0].value):
+            kinds[kind.value] = {
+                "channel_id": channel_id,
+                "delivered_in_window":
+                    self.delivered_count(kind, channel_id, now),
+                "due_reason": self.due_reason(kind, channel_id, now),
+            }
+        return {"kinds": kinds}
 
     # -- 内部 ---------------------------------------------------------------
     def _request_id(self, kind: GenerationKind, channel_id: str,

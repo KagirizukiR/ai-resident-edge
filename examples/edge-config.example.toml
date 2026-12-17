@@ -94,6 +94,20 @@ channel_id = "555555555555555555"
 # grant_command = "/consent grant"      # コマンド完全一致
 # revoke_command = "/consent revoke"
 
+# 要約・ノート定期生成（tools/run_service.py が読む）。既定で有効。
+# 頻度上限はノート1日1回・要約週2回（最小間隔3.5日）で、配送は
+# kill switch・頻度上限・連続制限・チャンネル許可のguardと単一
+# egressを通る。素材が無い周期は生成せず上限も消費しない。
+# 宛先は許可テキストチャンネルのみ（省略時は先頭テキスト）。
+[edge.notes]
+enabled = true
+interval_seconds = 3600
+# summary_channel_id = "111111111111111111"
+# long_note_channel_id = "111111111111111111"
+# summary_enabled = true
+# long_note_enabled = true
+# retry_cooldown_seconds = 3600
+
 # 顧客向け状態表示（tools/run_service.py が読む）。loopback限定の
 # ローカルHTTP/JSON（GET /status.json）で稼働状態・使用量
 # （生成回数/文字起こし分）・上限残・kill switch状態を返す。

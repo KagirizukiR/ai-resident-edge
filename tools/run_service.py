@@ -55,6 +55,21 @@ LocalTranscriber（Silero VAD＋faster-whisper、ローカル実行・
 定型回答の返信先（reply_to）提示メッセージIDで候補を一意照合し、
 reply_toなし・不一致では誤確定しない。
 
+要約・ノート定期生成（``edge.notes``）もこの入口が組み立てる:
+PeriodicGenerator を常駐ワーカーの周期タスク（既定1時間間隔・
+起動直後に1回判定）として回し、宛先は種別ごとに設定できる
+（既定は先頭テキストチャンネル、許可チャンネル外は起動拒否）。
+頻度上限はノート1日1回・要約週2回（notes側の既定契約）で、
+生成はCoreの生成上限、配送は署名検証・guard（kill switch・
+頻度上限・連続制限・チャンネル許可・同意判定）・単一egressを
+通常経路と同じ順で通る。配送計上は adapter と同じ
+ActivityStateStore（同一edge.db）を activity_store として注入し、
+periodic scope の計上マーク・投稿時刻永続化・配送直後落下の
+outbox照合が通常配送と同じ正本で効く。ack/nackは通常経路と
+同じ ack outbox へ預ける。``edge.notes.enabled = false`` で
+無効化でき、その旨を明示ログに出す。素材が無い周期は生成せず
+上限も消費しない。
+
 同意導線（``edge.consent_guide``）もこの入口が組み立てる: 同意案内
 チャンネルでの明示操作（ボタン custom_id／リアクション／コマンド）
 だけを候補抽出し、18歳以上確認が取れた付与だけを同意記録SQLへ
@@ -125,12 +140,13 @@ from edge.transcribe_local import (FasterWhisperBackend, LocalTranscriber,
 from edge.voice import VOICE_CONSENT_SCOPE, VoicePipeline, VoiceSegment
 from integration.adapter import IntegrationAdapter
 from integration.event_pipeline import EventPipeline
+from integration.notes import PeriodicGenerator
 from integration.pinned_lane import PinnedConfirmationLane
 from integration.resident_worker import ResidentWorker
 from integration.worker import AckOutbox, PendingWorker
 from shared.config import ConfigError, load_config, require
 from shared.signing import key_fingerprint, normalize_public_keys
-from shared.wire import QuotaExceededError
+from shared.wire import GenerationKind, QuotaExceededError
 
 LogFn = Callable[[dict], None]
 
@@ -405,6 +421,66 @@ def _status_settings(config: dict) -> dict:
     return {"enabled": enabled, "host": host, "port": port}
 
 
+def _notes_settings(config: dict, text_channels: list[str]) -> dict:
+    """要約・ノート定期生成の設定決定。秘密は含まない。
+
+    既定は有効（要約・ノートとも先頭テキストチャンネル宛て、
+    1時間間隔で判定）。宛先が許可テキストチャンネル外なら
+    起動前に拒否する（guardのチャンネル許可を入口でも重ねる）。
+    種別ごとの頻度上限（ノート1日1回・要約週2回）は notes 側の
+    既定契約であり、ここでは上書きしない。
+    """
+    edge = config.get("edge") or {}
+    notes_cfg = edge.get("notes") or {}
+    if not isinstance(notes_cfg, dict):
+        raise ConfigError("edge.notes must be a table")
+
+    def _bool(key: str, default: bool) -> bool:
+        value = notes_cfg.get(key, default)
+        if not isinstance(value, bool):
+            raise ConfigError(f"edge.notes.{key} must be a boolean")
+        return value
+
+    def _positive(key: str, default: float) -> float:
+        try:
+            value = float(notes_cfg.get(key, default))
+        except (TypeError, ValueError):
+            raise ConfigError(f"edge.notes.{key} must be a number")
+        if value <= 0:
+            raise ConfigError(f"edge.notes.{key} must be positive")
+        return value
+
+    channels: dict[GenerationKind, str] = {}
+    for kind, enabled_key, channel_key in (
+            (GenerationKind.SUMMARY, "summary_enabled",
+             "summary_channel_id"),
+            (GenerationKind.LONG_NOTE, "long_note_enabled",
+             "long_note_channel_id")):
+        channel_id = str(notes_cfg.get(channel_key, "") or
+                         (text_channels[0] if text_channels else ""))
+        if channel_id and channel_id not in text_channels:
+            raise ConfigError(
+                f"edge.notes.{channel_key} must be a text channel: "
+                f"{channel_id!r}")
+        if _bool(enabled_key, True):
+            channels[kind] = channel_id
+    requested = _bool("enabled", True)
+    reason = ""
+    if not requested:
+        reason = "config_disabled"
+    elif not channels:
+        reason = "no_kinds_enabled"
+    return {
+        "requested_enabled": requested,
+        "enabled": not reason,
+        "disabled_reason": reason,
+        "interval_seconds": _positive("interval_seconds", 3600.0),
+        "retry_cooldown_seconds":
+            _positive("retry_cooldown_seconds", 3600.0),
+        "channels": channels,
+    }
+
+
 def check_service(role: str, config: dict,
                   environ: Mapping[str, str] | None = None) -> dict:
     """Edge起動前チェック。秘密の実値は結果へ含めない。"""
@@ -421,6 +497,7 @@ def check_service(role: str, config: dict,
     voice = _voice_settings(config, env, egress, _text_channels(config))
     consent_guide = _consent_settings(config, voice)
     status_cfg = _status_settings(config)
+    notes = _notes_settings(config, _text_channels(config))
     result = {
         "role": "edge",
         "tenant_id": tenant_id,
@@ -448,6 +525,13 @@ def check_service(role: str, config: dict,
         "status_enabled": status_cfg["enabled"],
         "status_host": status_cfg["host"],
         "status_port": status_cfg["port"],
+        "notes_enabled": notes["enabled"],
+        "notes_requested_enabled": notes["requested_enabled"],
+        "notes_disabled_reason": notes["disabled_reason"],
+        "notes_interval_seconds": notes["interval_seconds"],
+        "notes_channels": {kind.value: channel_id
+                           for kind, channel_id in
+                           notes["channels"].items()},
         **check_database(db_path),
     }
     return result
@@ -551,10 +635,12 @@ class EdgeService:
                  heartbeat_file: str = "",
                  interval_seconds: float = 10.0,
                  transcriber=None,
-                 member_info=None) -> None:
-        # transcriber / member_info はテスト注入用（偽transport・
-        # 合成メンバー）。実運用ではモデル配置から LocalTranscriber
-        # を作り、メンバー情報は接続済みDiscord clientから読む。
+                 member_info=None,
+                 core_client=None) -> None:
+        # transcriber / member_info / core_client はテスト注入用
+        # （偽transport・合成メンバー・偽Core）。実運用ではモデル
+        # 配置から LocalTranscriber を作り、メンバー情報は接続済み
+        # Discord clientから読み、CoreはHTTPクライアントで繋ぐ。
         self._log = log or _stdout_log
         env = dict(os.environ if environ is None else environ)
         self._environ = env
@@ -586,6 +672,11 @@ class EdgeService:
         self.consent_settings = _consent_settings(
             config, self.voice_settings)
         self.status_settings = _status_settings(config)
+        self.notes_settings = _notes_settings(config, text_channels)
+        self.notes_enabled = bool(self.notes_settings["enabled"])
+        self.periodic_generator: PeriodicGenerator | None = None
+        self._notes_counts = {"ticks": 0, "delivered": 0,
+                              "rejected": 0, "skipped": 0}
         self.consent_flow: ConsentFlow | None = None
         self._mock_role_egress: _MockRoleEgress | None = None
         self._status_server: CustomerStatusServer | None = None
@@ -607,7 +698,8 @@ class EdgeService:
         # Core接続（平文はloopback限定・TLSは証明書検証付きを
         # HttpCoreClientが強制する）。
         conn_cfg = edge.get("core_connection") or {}
-        self.core_client = HttpCoreClient(
+        self.core_client = core_client if core_client is not None \
+            else HttpCoreClient(
             tenant_id=self.tenant_id, token=tenant_token,
             host=str(conn_cfg.get("host", DEFAULT_CORE_HOST)),
             port=int(conn_cfg.get("port", DEFAULT_CORE_PORT)),
@@ -687,6 +779,26 @@ class EdgeService:
         self.pipeline = EventPipeline(
             self.adapter, on_result=self._on_result)
         self._pipeline = self.pipeline
+        # 要約・ノート定期生成。adapter組み立て後（活動状態・投稿
+        # 時刻の復元と計上マーク照合が済んだ後）に組み立てる。
+        # activity_storeはadapterと同じ正本を注入し、periodic
+        # scopeの計上・投稿時刻永続化・落下照合を通常配送と
+        # 同じedge.dbで効かせる。ack/nackは同じack outboxへ。
+        if self.notes_enabled:
+            self.periodic_generator = PeriodicGenerator(
+                memory=self.memory, guard=self.guard,
+                egress=self.egress, core=self.core_client,
+                verify_public_key=public_keys,
+                tenant_id=self.tenant_id, token=tenant_token,
+                channels=self.notes_settings["channels"],
+                retry_cooldown_seconds=self.notes_settings[
+                    "retry_cooldown_seconds"],
+                ack_sink=self.ack_outbox.enqueue,
+                activity_store=self.activity_state,
+                consent_checker=self._notes_consent_ok,
+                self_author_id=str(
+                    edge.get("self_author_id", "") or "self"),
+                db_path=self.db_path)
         # 固定事実の確認質問レーン。候補・配送台帳は同一DBの別
         # テーブルで各部品が所有し、配送結果は通常経路と同じ
         # ack outbox へ預けてCoreへ返す。発言の機械判定はGateway
@@ -783,6 +895,10 @@ class EdgeService:
                              self._heartbeat_tick)
         self.worker.add_task("kill_switch", 1.0, self._sync_kill_switch)
         self.worker.add_task("pinned", 1.0, self._pinned_tick)
+        if self.periodic_generator is not None:
+            self.worker.add_task(
+                "notes", self.notes_settings["interval_seconds"],
+                self._notes_tick)
         if self.egress_mode == "mock":
             self.worker.add_task("mock_inbox", 0.5, self._poll_mock_inbox)
         if self.voice_buffer is not None:
@@ -812,6 +928,9 @@ class EdgeService:
             "pinned_queued": len(self._pinned_queue),
             "pinned_confirmed": self._pinned_counts["confirmed"],
             "pinned_presented": self._pinned_counts["presented"],
+            "notes_enabled": self.notes_enabled,
+            "notes_delivered": self._notes_counts["delivered"],
+            "notes_rejected": self._notes_counts["rejected"],
         }
 
     def status(self) -> dict:
@@ -834,6 +953,7 @@ class EdgeService:
             if self.consent_flow is not None else {},
             "pinned": {**self._pinned_counts,
                        "queue": len(self._pinned_queue)},
+            "notes": self.notes_status(),
             "customer_status": {
                 "enabled": self.status_settings["enabled"],
                 "host": self.status_settings["host"],
@@ -1469,6 +1589,60 @@ class EdgeService:
         write_heartbeat(self._heartbeat_file, payload)
         return payload
 
+    def _notes_consent_ok(self, channel_id: str, now: float) -> bool:
+        """定期生成の同意判定（notesへ注入する接続点）。
+
+        既存契約では同意記録の照会が要るのは音声文字起こし候補
+        だけであり（adapter._consent_ok）、テキスト記憶からの
+        要約・ノートは同意済みとして扱う。宛先チャンネルの許可は
+        設定検証とguard.verifyの両方で閉じる。将来テキスト同意
+        scopeが導入されたら、ここで同意記録を照会する。
+        """
+        return channel_id in self.text_channels
+
+    def _notes_tick(self, now: float) -> dict:
+        """定期生成を1周期回し、結果をメタデータだけで記録する。"""
+        generator = self.periodic_generator
+        if generator is None:
+            return {"results": []}
+        # kill switchファイルの反映を生成判定より先に行う
+        # （1秒周期タスクの次回を待たずに停止を効かせる）。
+        self._sync_kill_switch(now)
+        results = generator.tick(now)
+        self._notes_counts["ticks"] += 1
+        payload = []
+        for result in results:
+            if result.status == "delivered":
+                self._notes_counts["delivered"] += 1
+            elif result.status.startswith("skipped"):
+                self._notes_counts["skipped"] += 1
+            else:
+                self._notes_counts["rejected"] += 1
+            payload.append({
+                "kind": result.kind, "channel_id": result.channel_id,
+                "status": result.status, "reason": result.reason,
+                "request_id": result.request_id})
+        self._log({"event": "edge.notes.tick", "results": payload,
+                   "at": now})
+        return {"results": payload}
+
+    def notes_status(self, now: float | None = None) -> dict:
+        at = time.time() if now is None else float(now)
+        status = {
+            "enabled": self.notes_enabled,
+            "requested_enabled":
+                self.notes_settings["requested_enabled"],
+            "disabled_reason": self.notes_settings["disabled_reason"],
+            "interval_seconds": self.notes_settings["interval_seconds"],
+            "channels": {kind.value: channel_id
+                         for kind, channel_id in
+                         self.notes_settings["channels"].items()},
+            "counts": dict(self._notes_counts),
+        }
+        if self.periodic_generator is not None:
+            status.update(self.periodic_generator.status(at))
+        return status
+
     def _sync_kill_switch(self, now: float) -> bool:
         present = Path(self.kill_switch_file).expanduser().exists()
         if present != self._kill_by_file:
@@ -1562,6 +1736,22 @@ class EdgeService:
                 "detail": "同意案内チャンネル未設定のため同意導線は"
                           "無効。明示操作からの同意記録は行われない。",
                 "at": time.time()})
+        if self.notes_enabled:
+            self._log({
+                "event": "edge.notes.enabled",
+                "channels": {kind.value: channel_id
+                             for kind, channel_id in
+                             self.notes_settings["channels"].items()},
+                "interval_seconds":
+                    self.notes_settings["interval_seconds"],
+                "at": time.time()})
+        else:
+            self._log({
+                "event": "edge.notes.disabled",
+                "reason": self.notes_settings["disabled_reason"],
+                "detail": "要約・ノート定期生成は無効化されている。"
+                          "定期生成・定期投稿は行われない。",
+                "at": time.time()})
         if self.status_settings["enabled"]:
             self._status_server = CustomerStatusServer(
                 self.customer_status,
@@ -1604,6 +1794,9 @@ class EdgeService:
             "consent_guide_disabled_reason":
                 self.consent_settings["disabled_reason"],
             "mock_role_sink_path": self.mock_role_sink_path,
+            "notes_enabled": self.notes_enabled,
+            "notes_disabled_reason":
+                self.notes_settings["disabled_reason"],
             "status_url": self._status_server.url
             if self._status_server is not None else "",
             "at": time.time()})
@@ -1683,6 +1876,8 @@ class EdgeService:
                    self.pinned_delivery.close_db]
         if self.consent_flow is not None:
             closers.append(self.consent_flow.close)
+        if self.periodic_generator is not None:
+            closers.append(self.periodic_generator.close)
         for closer in closers:
             try:
                 closer()

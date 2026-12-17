@@ -162,7 +162,11 @@ class TestNackAfterDecide(unittest.TestCase):
         self.assertEqual(acks, [("m1", False,
                                  "rejected:core_bad_signature", 0, NOW)])
 
-    def test_periodic_guard_reject_returns_nack(self):
+    def test_periodic_guard_block_skips_before_generation(self):
+        # 生成前のguard事前判定で止まるため、decide未成立で
+        # 生成上限を消費せず、nackも不要（滞留を作らない）。
+        # 生成中にkill switchが入った場合は配送直前の再検証が
+        # 閉じてnackを返す従来経路が残る。
         acks = []
         memory = MemoryStore()
         memory.record("c1", "u1", "今日の話題", NOW - 60)
@@ -176,11 +180,9 @@ class TestNackAfterDecide(unittest.TestCase):
             ack_sink=lambda *args: acks.append(args))
         result = generator.generate_once(
             GenerationKind.SUMMARY, "c1", NOW)
-        self.assertEqual(result.status, "rejected")
+        self.assertEqual(result.status, "skipped_guard")
         self.assertEqual(result.reason, "kill_switch")
-        self.assertEqual(len(acks), 1)
-        self.assertEqual(acks[0][1:], (False, "rejected:kill_switch",
-                                       0, NOW))
+        self.assertEqual(acks, [])
 
 
 if __name__ == "__main__":
