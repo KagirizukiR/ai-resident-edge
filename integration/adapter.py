@@ -26,6 +26,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable, Protocol
 
+from edge.activity_state import ActivityStateStore
 from edge.candidate import CandidateExtractor
 from edge.consent import ConsentStore
 from edge.contracts import Ack, Candidate, ContextPacket
@@ -109,6 +110,15 @@ class _PendingEntry:
 # ackをack outboxへ渡す受け口。(request_id, ok, status, attempts, now)
 AckSink = Callable[[str, bool, str, int, float], None]
 
+# 活動状態の復元・破損・欠落・保存失敗を運用ログへ出す受け口。
+# メタデータ dict だけを渡す（本文なし）。
+ActivityLog = Callable[[dict], None]
+
+# 復元した最終活動時刻が候補時刻よりこれ以上未来なら時計異常・
+# 破損として捨てる（発言時刻の許容幅と同値）。捨てた空白は
+# 回復として捏造せず、初期値（間隔0）へ倒してログへ明示する。
+FUTURE_ACTIVITY_TOLERANCE_SECONDS = 300.0
+
 
 class IntegrationAdapter:
     """イベント入力からackまでを1周させる接続役。
@@ -135,6 +145,8 @@ class IntegrationAdapter:
         pending_max_attempts: int = 5,
         pending_backoff_base_seconds: float = 30.0,
         budget_alert_sink=None,
+        activity_store: ActivityStateStore | None = None,
+        activity_log: ActivityLog | None = None,
     ) -> None:
         self._extractor = extractor
         self._memory = memory
@@ -157,11 +169,91 @@ class IntegrationAdapter:
         self._consecutive: dict[str, int] = {}
         # チャンネルごとの最終活動時刻（人間の発言・自分の配送）。
         # hours_since_activity の実測元であり、本文は持たない。
+        # activity_store接続時はSQLiteへ永続化し、再起動後に
+        # adapterの写しとguardの連続数を同じ値で復元する。
         self._last_activity_at: dict[str, float] = {}
+        self._activity_store = activity_store
+        self._activity_log = activity_log
+        if activity_store is not None:
+            self._restore_activity_state()
         self._pending: list[_PendingEntry] = []
         self._pending_ids: set[str] = set()
         self._pending_dead: list[dict] = []
         self._ack_log: list[_AckRecord] = []
+
+    # -- 活動状態の永続化 -------------------------------------------------
+    def _log_activity(self, payload: dict) -> None:
+        if self._activity_log is not None:
+            try:
+                self._activity_log(payload)
+            except Exception:
+                pass  # ログ失敗で処理の閉じ方を変えない
+
+    def _restore_activity_state(self) -> None:
+        """保存済み活動時刻・連続数を復元する。
+
+        破損・欠落・読込失敗は初期値（活動なし・連続0）へ倒し、
+        理由コードだけをログへ明示する（実値は出さない）。
+        """
+        assert self._activity_store is not None
+        try:
+            states, corrupt = self._activity_store.load()
+        except Exception as error:  # 読めないDBでも初期値で起動する
+            self._log_activity({
+                "event": "edge.activity_state.load_failed",
+                "reason": type(error).__name__,
+                "fallback": "initial_values"})
+            return
+        for reason in corrupt:
+            self._log_activity({
+                "event": "edge.activity_state.corrupt",
+                "reason": reason, "fallback": "initial_values"})
+        if not states and not corrupt:
+            self._log_activity({
+                "event": "edge.activity_state.missing",
+                "fallback": "initial_values"})
+        for channel_id, state in states.items():
+            self._last_activity_at[channel_id] = state.last_activity_at
+            self._consecutive[channel_id] = state.consecutive_posts
+        # guard側の連続制限も同じ値で戻す（写しの分岐を作らない）。
+        self._guard.restore_consecutive(dict(self._consecutive))
+        if states:
+            self._log_activity({
+                "event": "edge.activity_state.restored",
+                "channels": {
+                    channel_id: {
+                        "last_activity_at": state.last_activity_at,
+                        "consecutive_posts": state.consecutive_posts}
+                    for channel_id, state in sorted(states.items())}})
+
+    def _persist_activity(self, channel_id: str, now: float) -> bool:
+        """現在の写しを保存する。未接続なら常に成功扱い。"""
+        if self._activity_store is None:
+            return True
+        try:
+            self._activity_store.save(
+                channel_id,
+                self._last_activity_at[channel_id],
+                self._consecutive.get(channel_id, 0),
+                now if now > 0.0 else
+                self._last_activity_at[channel_id])
+        except Exception as error:
+            self._log_activity({
+                "event": "edge.activity_state.save_failed",
+                "channel_id": channel_id,
+                "reason": type(error).__name__})
+            return False
+        return True
+
+    def activity_snapshot(self) -> dict[str, dict]:
+        """観測用の活動状態（時刻と数値のみ、本文なし）。"""
+        return {
+            channel_id: {
+                "last_activity_at": last_activity_at,
+                "consecutive_posts":
+                    self._consecutive.get(channel_id, 0)}
+            for channel_id, last_activity_at
+            in sorted(self._last_activity_at.items())}
 
     # -- 観測用 ---------------------------------------------------------
     @property
@@ -194,15 +286,46 @@ class IntegrationAdapter:
         if not (0.0 < event_at <= now + 300.0):
             event_at = now
         previous = self._last_activity_at.get(candidate.channel_id)
+        if previous is not None and previous > \
+                event_at + FUTURE_ACTIVITY_TOLERANCE_SECONDS:
+            # 未来へ大きくずれた復元値は時計異常・破損として捨てる。
+            # 空白を捏造せず初期値（間隔0）へ倒し、ログへ明示する。
+            self._log_activity({
+                "event": "edge.activity_state.corrupt",
+                "channel_id": candidate.channel_id,
+                "reason": "last_activity_at_in_future",
+                "fallback": "initial_values"})
+            previous = None
         hours_since_activity = (
             max(0.0, event_at - previous) / 3600.0
             if previous is not None else 0.0)
+        previous_consecutive = self._consecutive.get(
+            candidate.channel_id)
         self._last_activity_at[candidate.channel_id] = max(
             event_at, previous or event_at)
 
         # 人間の発言で連続投稿カウントを戻す（Edge guardと写しを同期）。
         self._guard.note_human_activity(candidate.channel_id)
         self._consecutive[candidate.channel_id] = 0
+
+        # 新しい活動時刻をCoreへ渡す前に永続化する。Coreが空白を
+        # 休息として消費した後に落ちても、再起動後に同じ空白を
+        # 再供給しないためである。保存できなければCoreへ渡さず
+        # 閉じ、写しも巻き戻す（候補は処理済みにしないので、
+        # 再配送されれば同じ空白で再試行できる）。
+        if not self._persist_activity(candidate.channel_id, now):
+            if previous is None:
+                self._last_activity_at.pop(candidate.channel_id, None)
+            else:
+                self._last_activity_at[candidate.channel_id] = previous
+            if previous_consecutive is None:
+                self._consecutive.pop(candidate.channel_id, None)
+            else:
+                self._consecutive[candidate.channel_id] = \
+                    previous_consecutive
+            self._guard.restore_consecutive(
+                {candidate.channel_id: previous_consecutive or 0})
+            return Result("rejected", "activity_state_save_failed")
 
         consent_ok = self._consent_ok(candidate)
         if not consent_ok:
@@ -340,6 +463,10 @@ class IntegrationAdapter:
             previous = self._last_activity_at.get(candidate.channel_id)
             self._last_activity_at[candidate.channel_id] = max(
                 activity_at, previous or activity_at)
+            # 配送済みの連続数・活動時刻を永続化する。失敗しても
+            # 配送は取り消せないため、メモリの写しは進めたまま
+            # ログへ明示する（再起動後は直前の保存値へ戻る）。
+            self._persist_activity(candidate.channel_id, now)
             self._memory.record(candidate.channel_id, self._self_author_id,
                                 edge_instruction.text, now)
 

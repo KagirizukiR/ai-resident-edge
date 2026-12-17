@@ -43,6 +43,7 @@ from typing import Callable, Mapping
 
 from client.ack import MockAckTransport
 from client.http_client import HttpCoreClient
+from edge.activity_state import ActivityStateStore
 from edge.candidate import CandidateExtractor
 from edge.consent import ConsentStore
 from edge.discord_adapter import make_sender
@@ -355,7 +356,8 @@ class VerificationRunner:
                 tenant_id=cfg.tenant_id,
                 token=self._env.get(cfg.tenant_token_env, ""),
                 self_author_id=self._bot_id or "self",
-                ack_sink=ack_outbox.enqueue)
+                ack_sink=ack_outbox.enqueue,
+                activity_store=ActivityStateStore(cfg.db_path))
             self._integration = adapter
             self._ack_outbox = ack_outbox
             self._pipeline = EventPipeline(

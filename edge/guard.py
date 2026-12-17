@@ -6,7 +6,13 @@
 所有state: 上限カウンタ、連続投稿数、停止状態。
 公開API: precheck(candidate, now) / verify(instruction, now, consent_ok)
          / note_human_activity(channel_id) / note_posted(channel_id, now)
+         / restore_consecutive(mapping) / consecutive_snapshot()
          / set_kill_switch(on) / is_stopped()
+
+連続投稿数は edge.activity_state が永続化の正本であり、起動時に
+restore_consecutive で同じ値をここへ戻す（再起動で連続制限が
+初期化されて自走投稿が再び通る経路を閉じる）。頻度上限の投稿
+時刻列は永続化対象外であり、再起動後は空から数える。
 
 連続制限の契約: 宛先あり（メンション／自分への返信への応答）は
 連続制限の対象にしない。Core側の自由意志・沈黙一次判定が宛先ありを
@@ -59,6 +65,23 @@ class Guard:
             self._post_times.setdefault(channel_id, deque()).append(now)
             self._consecutive[channel_id] = \
                 self._consecutive.get(channel_id, 0) + 1
+
+    def restore_consecutive(self, mapping: dict[str, int]) -> None:
+        """永続化済み連続投稿数を戻す（検証済みの値だけ）。
+
+        書き手はadapterだけであり、起動時の復元と保存失敗時の
+        巻き戻しの両方で、adapterの写しと同じ値へ寄せる。
+        """
+        with self._lock:
+            for channel_id, count in mapping.items():
+                if isinstance(count, bool) \
+                        or not isinstance(count, int) or count < 0:
+                    continue
+                self._consecutive[channel_id] = count
+
+    def consecutive_snapshot(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self._consecutive)
 
     # --- 判定 ---------------------------------------------------------
     def _channel_verdict(self, channel_id: str, now: float,

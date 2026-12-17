@@ -99,6 +99,7 @@ from pathlib import Path
 from typing import Callable, Mapping
 
 from client.http_client import HttpCoreClient
+from edge.activity_state import ActivityStateStore
 from edge.candidate import CandidateExtractor
 from edge.consent import ConsentStore
 from edge.consent_flow import (DEFAULT_GRANT_COMMAND,
@@ -670,13 +671,19 @@ class EdgeService:
         self.egress = Egress(public_keys, sender=sender,
                              db_path=self.db_path)
         self.ack_outbox = AckOutbox(self.db_path)
+        # 活動時刻・連続投稿数の永続化（同一edge.dbの別テーブル）。
+        # adapter起動時に写しとguard連続数を復元し、破損・欠落は
+        # 初期値＋ログ明示へ倒れる。
+        self.activity_state = ActivityStateStore(self.db_path)
         self.adapter = IntegrationAdapter(
             extractor=self.extractor, memory=self.memory,
             consent=self.consent, guard=self.guard, egress=self.egress,
             core=self.core_client, verify_public_key=public_keys,
             tenant_id=self.tenant_id, token=tenant_token,
             self_author_id=str(edge.get("self_author_id", "") or "self"),
-            ack_sink=self.ack_outbox.enqueue)
+            ack_sink=self.ack_outbox.enqueue,
+            activity_store=self.activity_state,
+            activity_log=self._log)
         self.pipeline = EventPipeline(
             self.adapter, on_result=self._on_result)
         self._pipeline = self.pipeline
@@ -790,6 +797,7 @@ class EdgeService:
     def _metrics(self) -> dict:
         return {
             "adapter_pending": self.adapter.pending_count,
+            "activity": self.adapter.activity_snapshot(),
             "ack_pending": self.ack_outbox.pending_count(),
             "egress_pending": len(self.egress.pending_outbox()),
             "kill_switch": self.guard.is_stopped(),
