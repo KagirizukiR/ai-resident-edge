@@ -225,6 +225,28 @@ class HttpCoreClient:
             "metrics": dict(payload.get("metrics") or {}),
         })
 
+    def fetch_customer_usage(self) -> dict:
+        """顧客向け状態表示用の使用量集計をCoreから取得する。
+
+        生成回数・文字起こし分と上限だけ。本文・内部原価は含まれない。
+        到達不可は ConnectionError、認証等の4xxは TransportError。
+        """
+        result = self._post("/v1/usage", self._tenant_id, self._token, {})
+        usage = result.get("usage")
+        if not isinstance(usage, dict):
+            raise TransportError("gateway usage response is malformed",
+                                 code="bad_usage_response")
+        return usage
+
+    def report_transcription(self, *, request_id: str,
+                             minutes: float) -> dict:
+        """ローカル文字起こし1区間分の分数をCoreへ冪等に報告する。"""
+        return self._post("/v1/transcription-usage",
+                          self._tenant_id, self._token, {
+                              "request_id": str(request_id),
+                              "minutes": float(minutes),
+                          })
+
     def health(self) -> bool:
         try:
             status, _ = self._request("GET", "/v1/health", None, {})

@@ -45,6 +45,21 @@ LocalTranscriber（Silero VAD＋faster-whisper、ローカル実行・
 文字起こしモデルのいずれかが欠けても同様に理由付きで無効化し、
 テキスト経路だけを続ける（合格扱いにしない）。
 
+同意導線（``edge.consent_guide``）もこの入口が組み立てる: 同意案内
+チャンネルでの明示操作（ボタン custom_id／リアクション／コマンド）
+だけを候補抽出し、18歳以上確認が取れた付与だけを同意記録SQLへ
+「同意した瞬間」で保存して、同意ロール付与要求を単一egress境界
+（Discord接続境界。トークン未設定時はモックsink）へ渡す。撤回は
+同意記録へ保存し、溜まっている音声を即座に消してからロール剥奪を
+要求する。案内チャンネル未設定時は導線を無効化し理由を明示ログに
+出す（同意記録の入口API自体は残る）。
+
+顧客向け状態表示（``edge.status``）は loopback 限定のローカル
+HTTP/JSON（GET /status.json）で、稼働状態・使用量（生成回数／
+文字起こし分、Coreの /v1/usage から取得）・上限残・kill switch
+状態を本文・秘密値・内部原価なしで返す。文字起こし完了時は分数
+だけを Core へ冪等に報告し、使用量表示へ反映する。
+
 Edgeが持つ秘密は顧客トークンとBotトークンだけであり、署名秘密鍵は
 持たない。秘密は設定へ直書きさせず env:NAME 参照だけを許可し
 （shared.configが機械拒否する）、実値はログ・heartbeat・モックsinkへ
@@ -70,6 +85,14 @@ from typing import Callable, Mapping
 from client.http_client import HttpCoreClient
 from edge.candidate import CandidateExtractor
 from edge.consent import ConsentStore
+from edge.consent_flow import (DEFAULT_GRANT_COMMAND,
+                               DEFAULT_GRANT_CUSTOM_ID,
+                               DEFAULT_GRANT_EMOJI,
+                               DEFAULT_REVOKE_COMMAND,
+                               DEFAULT_REVOKE_CUSTOM_ID,
+                               DEFAULT_REVOKE_EMOJI, ConsentFlow)
+from edge.customer_status import (LOOPBACK_HOSTS, CustomerStatusServer,
+                                  build_customer_status_payload)
 from edge.discord_adapter import make_sender
 from edge.discord_live import (HAS_DISCORD, ConsentVoiceBuffer,
                                DiscordLiveAdapter, DiscordLiveConfig)
@@ -301,6 +324,66 @@ def _voice_settings(config: dict, environ: Mapping[str, str],
     }
 
 
+def _consent_settings(config: dict, voice: dict) -> dict:
+    """同意導線の設定決定。秘密は含まない。"""
+    edge = config.get("edge") or {}
+    guide_cfg = edge.get("consent_guide") or {}
+    settings = {
+        "guide_channel_id": str(guide_cfg.get("channel_id", "") or ""),
+        "consent_role_id": voice["consent_role_id"],
+        "grant_custom_id": str(guide_cfg.get(
+            "grant_custom_id", "") or DEFAULT_GRANT_CUSTOM_ID),
+        "revoke_custom_id": str(guide_cfg.get(
+            "revoke_custom_id", "") or DEFAULT_REVOKE_CUSTOM_ID),
+        "grant_emoji": str(guide_cfg.get("grant_emoji", "")
+                           or DEFAULT_GRANT_EMOJI),
+        "revoke_emoji": str(guide_cfg.get("revoke_emoji", "")
+                            or DEFAULT_REVOKE_EMOJI),
+        "grant_command": str(guide_cfg.get("grant_command", "")
+                             or DEFAULT_GRANT_COMMAND),
+        "revoke_command": str(guide_cfg.get("revoke_command", "")
+                              or DEFAULT_REVOKE_COMMAND),
+        "mock_role_sink_path": str(
+            guide_cfg.get("mock_role_sink_path", "") or ""),
+    }
+    for grant_key, revoke_key in (
+            ("grant_custom_id", "revoke_custom_id"),
+            ("grant_emoji", "revoke_emoji"),
+            ("grant_command", "revoke_command")):
+        if settings[grant_key] == settings[revoke_key]:
+            raise ConfigError(
+                f"edge.consent_guide {grant_key} and {revoke_key} "
+                "must differ")
+    settings["enabled"] = bool(settings["guide_channel_id"]
+                               and settings["consent_role_id"])
+    settings["disabled_reason"] = (
+        "" if settings["enabled"] else
+        "consent_guide_channel_missing"
+        if not settings["guide_channel_id"] else "consent_role_missing")
+    return settings
+
+
+def _status_settings(config: dict) -> dict:
+    """顧客向け状態表示の設定決定。loopback以外は拒否する。"""
+    edge = config.get("edge") or {}
+    status_cfg = edge.get("status") or {}
+    enabled = status_cfg.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ConfigError("edge.status.enabled must be a boolean")
+    host = str(status_cfg.get("host", "127.0.0.1") or "127.0.0.1")
+    if host not in LOOPBACK_HOSTS:
+        raise ConfigError(
+            "edge.status.host must be loopback; customer status is "
+            f"local-only: {host!r}")
+    try:
+        port = int(status_cfg.get("port", 0) or 0)
+    except (TypeError, ValueError):
+        raise ConfigError("edge.status.port must be an integer")
+    if not 0 <= port <= 65535:
+        raise ConfigError(f"edge.status.port out of range: {port}")
+    return {"enabled": enabled, "host": host, "port": port}
+
+
 def check_service(role: str, config: dict,
                   environ: Mapping[str, str] | None = None) -> dict:
     """Edge起動前チェック。秘密の実値は結果へ含めない。"""
@@ -315,6 +398,8 @@ def check_service(role: str, config: dict,
     _require_env_value(secret_ref, env)  # 実値は捨てる。解決可否だけ確認。
     egress = _egress_settings(config, env)
     voice = _voice_settings(config, env, egress, _text_channels(config))
+    consent_guide = _consent_settings(config, voice)
+    status_cfg = _status_settings(config)
     result = {
         "role": "edge",
         "tenant_id": tenant_id,
@@ -335,6 +420,13 @@ def check_service(role: str, config: dict,
         "voice_response_channel_id": voice["response_channel_id"],
         "voice_vad_model_present": voice["vad_model_present"],
         "voice_whisper_model_present": voice["whisper_model_present"],
+        "consent_guide_enabled": consent_guide["enabled"],
+        "consent_guide_disabled_reason":
+            consent_guide["disabled_reason"],
+        "consent_guide_channel_id": consent_guide["guide_channel_id"],
+        "status_enabled": status_cfg["enabled"],
+        "status_host": status_cfg["host"],
+        "status_port": status_cfg["port"],
         **check_database(db_path),
     }
     return result
@@ -375,6 +467,51 @@ class _MockSink:
             with self.path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(record, ensure_ascii=False) + "\n")
             self.sent += 1
+
+
+class _MockRoleEgress:
+    """トークン未設定時の同意ロール要求先（モック）。
+
+    要求をJSONLへメタデータだけ残し、Discord側ロール状態の写しを
+    メモリに持つ（付与済みロール・成人確認済み）。実Discordへの
+    要求は一切行われない。合成イベントでの同意1周確認用。
+    """
+
+    def __init__(self, path: str) -> None:
+        self.path = Path(path).expanduser()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self.requests = 0
+        self._roles: dict[str, set[str]] = {}
+        self._adult: set[str] = set()
+
+    def __call__(self, request: dict) -> dict:
+        record = {
+            "action": str(request.get("action", "")),
+            "user_id": str(request.get("user_id", "")),
+            "role_id": str(request.get("role_id", "")),
+            "source_kind": str(request.get("source_kind", "")),
+            "idempotency_key": str(request.get("idempotency_key", "")),
+            "consent_at": float(request.get("consent_at", 0.0)),
+            "at": time.time(),
+        }
+        with self._lock:
+            with self.path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            self.requests += 1
+            roles = self._roles.setdefault(record["user_id"], set())
+            if record["action"] == "grant_role":
+                roles.add(record["role_id"])
+                # 付与は成人確認済みの時だけ要求される（同意導線の門）。
+                self._adult.add(record["user_id"])
+            elif record["action"] == "revoke_role":
+                roles.discard(record["role_id"])
+        return {"ok": True, "status": "mock_requested", "mock": True}
+
+    def member_state(self, user_id: str) -> tuple[frozenset[str], bool]:
+        with self._lock:
+            return (frozenset(self._roles.get(str(user_id), set())),
+                    str(user_id) in self._adult)
 
 
 class EdgeService:
@@ -418,6 +555,14 @@ class EdgeService:
             self.voice_settings["disabled_reason"] = ""
             self.voice_settings["enabled"] = True
         self.voice_enabled = bool(self.voice_settings["enabled"])
+        self.consent_settings = _consent_settings(
+            config, self.voice_settings)
+        self.status_settings = _status_settings(config)
+        self.consent_flow: ConsentFlow | None = None
+        self._mock_role_egress: _MockRoleEgress | None = None
+        self._status_server: CustomerStatusServer | None = None
+        self._usage_cache: tuple[float, dict | None, str] | None = None
+        self._usage_cache_lock = threading.Lock()
         self.kill_switch_file = str(
             edge.get("kill_switch_file", "") or db_dir / "KILL_SWITCH")
         self._heartbeat_file = heartbeat_file or str(
@@ -464,8 +609,11 @@ class EdgeService:
                     consent_role_id=self.voice_settings[
                         "consent_role_id"],
                     adult_role_id=self.voice_settings["adult_role_id"],
+                    consent_guide_channel_id=self.consent_settings[
+                        "guide_channel_id"],
                     token_env=self.egress_settings["discord_token_env"]),
-                on_event=self._on_discord_event)
+                on_event=self._on_discord_event,
+                on_consent_event=self._on_consent_event)
             sender = make_sender(self._live_adapter.transport())
         else:
             sink_path = self.egress_settings["mock_sink_path"] or str(
@@ -509,7 +657,8 @@ class EdgeService:
         # 同意判定・文字起こし接続点は組み立て、Discord VCへの
         # 接続と受信sink取り付けだけを行わない。
         self._voice_counts = {"transcribed": 0, "quarantined": 0,
-                              "submitted": 0}
+                              "submitted": 0, "metering_reported": 0,
+                              "metering_failed": 0}
         self.transcriber = self._build_transcriber()
         self.voice_pipeline: VoicePipeline | None = None
         self.voice_buffer: ConsentVoiceBuffer | None = None
@@ -528,6 +677,35 @@ class EdgeService:
                 on_segment=self._on_voice_segment)
             if self.voice_enabled and self._live_adapter is not None:
                 self._live_adapter.voice_buffer = self.voice_buffer
+        # 同意導線の組み立て。ロール要求は単一egress境界
+        # （Discord接続境界）へ、トークン未設定時はモックsinkへ。
+        if self._live_adapter is not None:
+            role_egress = self._live_adapter.role_request
+        else:
+            role_sink_path = self.consent_settings[
+                "mock_role_sink_path"] or str(
+                    db_dir / "mock-role-requests.jsonl")
+            self._mock_role_egress = _MockRoleEgress(role_sink_path)
+            role_egress = self._mock_role_egress
+        self.mock_role_sink_path = str(self._mock_role_egress.path) \
+            if self._mock_role_egress else ""
+        self.consent_flow = ConsentFlow(
+            guide_channel_id=self.consent_settings["guide_channel_id"],
+            consent_role_id=self.consent_settings["consent_role_id"],
+            consent=self.consent,
+            member_info=self._member_info_for_event,
+            role_egress=role_egress,
+            drop_voice=(self.voice_buffer.drop_user
+                        if self.voice_buffer is not None
+                        else lambda user_id: False),
+            log=self._log, db_path=self.db_path,
+            self_author_id=str(edge.get("self_author_id", "") or ""),
+            grant_custom_id=self.consent_settings["grant_custom_id"],
+            revoke_custom_id=self.consent_settings["revoke_custom_id"],
+            grant_emoji=self.consent_settings["grant_emoji"],
+            revoke_emoji=self.consent_settings["revoke_emoji"],
+            grant_command=self.consent_settings["grant_command"],
+            revoke_command=self.consent_settings["revoke_command"])
         self.pending_worker = PendingWorker(
             adapter=self.adapter, egress=self.egress,
             ack_outbox=self.ack_outbox, ack_transport=self.core_client)
@@ -562,6 +740,10 @@ class EdgeService:
             "voice_enabled": self.voice_enabled,
             "voice_transcribed": self._voice_counts["transcribed"],
             "voice_quarantined": self._voice_counts["quarantined"],
+            "consent_granted": self.consent_flow.stats()["counts"][
+                "granted"] if self.consent_flow is not None else 0,
+            "consent_revoked": self.consent_flow.stats()["counts"][
+                "revoked"] if self.consent_flow is not None else 0,
         }
 
     def status(self) -> dict:
@@ -580,6 +762,17 @@ class EdgeService:
             "worker": self.worker.stats(),
             "pipeline": self.pipeline.stats(),
             "voice": self.voice_status(),
+            "consent_flow": self.consent_flow.stats()
+            if self.consent_flow is not None else {},
+            "customer_status": {
+                "enabled": self.status_settings["enabled"],
+                "host": self.status_settings["host"],
+                "port": self._status_server.port
+                if self._status_server is not None
+                else self.status_settings["port"],
+                "url": self._status_server.url
+                if self._status_server is not None else "",
+            },
         }
 
     # -- VC経路 ---------------------------------------------------------
@@ -636,29 +829,139 @@ class EdgeService:
         return self.consent.is_consented(str(user_id), VOICE_CONSENT_SCOPE)
 
     def _member_info(self, user_id: str) -> tuple[frozenset[str], bool]:
-        """ロールと18歳以上確認を読む。取れなければ確認なし（fail-closed）。"""
+        """ロールと18歳以上確認を読む。取れなければ確認なし（fail-closed）。
+
+        モックegress時は、同意導線がモックへ要求したロール付与の写し
+        （Discord側状態の模擬）を重ねる。実接続時は重ねない。
+        """
+        roles: frozenset[str] = frozenset()
+        adult = False
         if self._injected_member_info is not None:
-            roles, adult = self._injected_member_info(str(user_id))
-            return frozenset(roles), bool(adult)
-        adapter = self._live_adapter
-        client = getattr(adapter, "client", None) \
-            if adapter is not None else None
-        guild_id = str(getattr(
-            getattr(adapter, "config", None), "guild_id", "") or "") \
-            if adapter is not None else ""
-        if client is None or not guild_id:
-            return frozenset(), False
-        try:
-            guild = client.get_guild(int(guild_id))
-            member = guild.get_member(int(user_id)) if guild else None
-        except (TypeError, ValueError):
-            return frozenset(), False
-        if member is None:
-            return frozenset(), False
-        roles = frozenset(str(role.id)
-                          for role in getattr(member, "roles", []) or [])
-        adult_role = self.voice_settings["adult_role_id"]
-        return roles, bool(adult_role) and adult_role in roles
+            injected_roles, injected_adult = \
+                self._injected_member_info(str(user_id))
+            roles, adult = frozenset(injected_roles), bool(injected_adult)
+        else:
+            adapter = self._live_adapter
+            client = getattr(adapter, "client", None) \
+                if adapter is not None else None
+            guild_id = str(getattr(
+                getattr(adapter, "config", None), "guild_id", "") or "") \
+                if adapter is not None else ""
+            if client is not None and guild_id:
+                try:
+                    guild = client.get_guild(int(guild_id))
+                    member = guild.get_member(int(user_id)) \
+                        if guild else None
+                except (TypeError, ValueError):
+                    member = None
+                if member is not None:
+                    roles = frozenset(
+                        str(role.id) for role in
+                        getattr(member, "roles", []) or [])
+                    adult_role = self.voice_settings["adult_role_id"]
+                    adult = bool(adult_role) and adult_role in roles
+        if self._mock_role_egress is not None:
+            mock_roles, mock_adult = self._mock_role_egress.member_state(
+                str(user_id))
+            roles = roles | mock_roles
+            adult = adult or mock_adult
+        return roles, adult
+
+    def _member_info_for_event(self, event: dict,
+                               user_id: str) -> tuple[frozenset[str], bool]:
+        """同意導線用のメンバー情報。
+
+        実接続では接続済みclientから読む。モックegress時のみ、合成
+        イベントが持つ成人確認スナップショット（adult_confirmed /
+        author_role_ids、ローカルmock inboxの信頼入力）を重ねる。
+        実Discordイベントの正規化形にはこの字段は入らない。
+        """
+        roles, adult = self._member_info(user_id)
+        if self.egress_mode == "mock" and \
+                event.get("adult_confirmed") is True:
+            adult = True
+            snapshot = event.get("author_role_ids") or []
+            if isinstance(snapshot, (list, tuple, set)):
+                roles = roles | frozenset(str(r) for r in snapshot)
+        return roles, adult
+
+    # -- 同意導線 --------------------------------------------------------
+    def handle_consent_event(self, event: dict,
+                             now: float | None = None) -> dict:
+        """同意案内チャンネルの明示操作を同意導線へ渡す。"""
+        if self.consent_flow is None:
+            return {"handled": False, "reason": "consent_flow_missing"}
+        return self.consent_flow.handle(event, now=now)
+
+    def _on_consent_event(self, event: dict) -> dict:
+        return self.handle_consent_event(event)
+
+    def _route_event(self, event: dict,
+                     now: float | None = None) -> str:
+        """同意操作なら同意導線へ、それ以外は生成パイプラインへ。"""
+        guide = self.consent_settings["guide_channel_id"]
+        if guide and str(event.get("channel_id", "")) == guide:
+            result = self.handle_consent_event(event, now=now)
+            if result.get("handled"):
+                return "consent"
+        if self._pipeline is not None:
+            self._pipeline.submit(event, now=now)
+            return "pipeline"
+        return "dropped"
+
+    # -- 顧客向け状態表示 --------------------------------------------------
+    def customer_status(self, now: float | None = None) -> dict:
+        """顧客向け状態（本文・秘密・内部原価なし）を組み立てる。
+
+        使用量はCoreの /v1/usage から取得し5秒キャッシュする。
+        取得失敗時は available=False で可視化し、0使用と偽らない。
+        """
+        at = time.time() if now is None else float(now)
+        usage: dict | None = None
+        usage_error = ""
+        with self._usage_cache_lock:
+            cached = self._usage_cache
+        if cached is not None and at - cached[0] < 5.0:
+            usage, usage_error = cached[1], cached[2]
+        else:
+            try:
+                usage = self.core_client.fetch_customer_usage()
+            except Exception as exc:  # 到達不可・認証失敗等は可視化
+                usage, usage_error = None, type(exc).__name__
+            with self._usage_cache_lock:
+                self._usage_cache = (at, usage, usage_error)
+        flow_stats = self.consent_flow.stats() \
+            if self.consent_flow is not None else {}
+        counts = flow_stats.get("counts") or {}
+        return build_customer_status_payload(
+            tenant_id=self.tenant_id, at=at,
+            operating={
+                "started": self._started,
+                "egress_mode": self.egress_mode,
+                "egress_fallback_reason":
+                    self.egress_settings["fallback_reason"],
+                "core_health": self.core_client.health(),
+                "voice_enabled": self.voice_enabled,
+                "voice_disabled_reason":
+                    self.voice_settings["disabled_reason"],
+                "voice_transcribed": self._voice_counts["transcribed"],
+                "voice_quarantined": self._voice_counts["quarantined"],
+            },
+            kill_switch_stopped=self.guard.is_stopped(),
+            usage=usage, usage_error=usage_error,
+            consent={
+                "guide_enabled": bool(flow_stats.get("enabled")),
+                "guide_disabled_reason":
+                    flow_stats.get("disabled_reason", ""),
+                "granted": counts.get("granted", 0),
+                "revoked": counts.get("revoked", 0),
+                "rejected_adult": counts.get("rejected_adult", 0),
+            },
+            delivery={
+                "adapter_pending": self.adapter.pending_count,
+                "ack_pending": self.ack_outbox.pending_count(),
+                "egress_pending": len(self.egress.pending_outbox()),
+            })
 
     def submit_voice_pcm(self, user_id: str, pcm: bytes,
                          now: float | None = None) -> None:
@@ -720,6 +1023,29 @@ class EdgeService:
                    "text_chars": len(transcript.text),
                    "speech_seconds": transcript.speech_seconds,
                    "at": now})
+        # 文字起こし分を使用量へ計上する（分数のみ・冪等）。
+        # 失敗は可視化するが、文字起こし結果の投入は止めない。
+        if transcript.speech_seconds > 0:
+            try:
+                self.core_client.report_transcription(
+                    request_id=transcript.request_id,
+                    minutes=transcript.speech_minutes)
+                self._voice_counts["metering_reported"] += 1
+                self._log({"event": "edge.voice.metering",
+                           "segment_id": segment.segment_id,
+                           "status": "reported",
+                           "speech_minutes": round(
+                               transcript.speech_minutes, 6),
+                           "at": now})
+            except Exception as exc:
+                self._voice_counts["metering_failed"] += 1
+                self._log({"event": "edge.voice.metering",
+                           "segment_id": segment.segment_id,
+                           "status": "failed",
+                           "error": type(exc).__name__,
+                           "speech_minutes": round(
+                               transcript.speech_minutes, 6),
+                           "at": now})
         if not transcript.text.strip():
             return
         event = {
@@ -747,8 +1073,7 @@ class EdgeService:
             "at": time.time()})
 
     def _on_discord_event(self, event: dict) -> None:
-        if self._pipeline is not None:
-            self._pipeline.submit(event)
+        self._route_event(event)
 
     # -- 常駐タスク ------------------------------------------------------
     def _heartbeat_tick(self, now: float) -> dict:
@@ -777,11 +1102,12 @@ class EdgeService:
         """モック入力JSONLの新規行をパイプラインへ流す（mock時のみ）。"""
         path = Path(self.mock_inbox_path).expanduser()
         if not path.exists():
-            return {"submitted": 0}
+            return {"submitted": 0, "consent_handled": 0}
         size = path.stat().st_size
         if size < self._inbox_offset:  # 差し替えられたら先頭から
             self._inbox_offset = 0
         submitted = 0
+        consent_handled = 0
         with path.open("rb") as fh:
             fh.seek(self._inbox_offset)
             chunk = fh.read()
@@ -801,9 +1127,13 @@ class EdgeService:
                            "at": now})
                 continue
             if isinstance(event, dict):
-                self.pipeline.submit(event, now=now)
-                submitted += 1
-        return {"submitted": submitted}
+                routed = self._route_event(event, now=now)
+                if routed == "consent":
+                    consent_handled += 1
+                elif routed == "pipeline":
+                    submitted += 1
+        return {"submitted": submitted,
+                "consent_handled": consent_handled}
 
     # -- 開始・停止 ------------------------------------------------------
     def start(self) -> None:
@@ -835,6 +1165,38 @@ class EdgeService:
                 "detail": "VC経路は無効化されている。VCへの接続・"
                           "音声受信は行われない。",
                 "at": time.time()})
+        if self.consent_flow is not None and self.consent_flow.enabled:
+            self._log({"event": "edge.consent_guide.enabled",
+                       "guide_channel_id":
+                           self.consent_settings["guide_channel_id"],
+                       "consent_role_id":
+                           self.consent_settings["consent_role_id"],
+                       "role_egress": "mock"
+                       if self._mock_role_egress is not None
+                       else "discord",
+                       "at": time.time()})
+        else:
+            self._log({
+                "event": "edge.consent_guide.disabled",
+                "reason": self.consent_settings["disabled_reason"],
+                "detail": "同意案内チャンネル未設定のため同意導線は"
+                          "無効。明示操作からの同意記録は行われない。",
+                "at": time.time()})
+        if self.status_settings["enabled"]:
+            self._status_server = CustomerStatusServer(
+                self.customer_status,
+                host=self.status_settings["host"],
+                port=self.status_settings["port"])
+            self._status_server.start()
+            self._log({"event": "edge.status.listening",
+                       "url": self._status_server.url,
+                       "host": self._status_server.host,
+                       "port": self._status_server.port,
+                       "at": time.time()})
+        else:
+            self._log({"event": "edge.status.disabled",
+                       "reason": "config_disabled",
+                       "at": time.time()})
         self._sync_kill_switch(time.time())
         self.pipeline.start()
         self.worker.start()
@@ -857,6 +1219,13 @@ class EdgeService:
             "voice_enabled": self.voice_enabled,
             "voice_disabled_reason":
                 self.voice_settings["disabled_reason"],
+            "consent_guide_enabled": bool(
+                self.consent_flow and self.consent_flow.enabled),
+            "consent_guide_disabled_reason":
+                self.consent_settings["disabled_reason"],
+            "mock_role_sink_path": self.mock_role_sink_path,
+            "status_url": self._status_server.url
+            if self._status_server is not None else "",
             "at": time.time()})
 
     async def _connect_voice_when_ready(self) -> None:
@@ -912,6 +1281,12 @@ class EdgeService:
                 self._log({"event": "edge.discord.close_error",
                            "error": type(exc).__name__,
                            "at": time.time()})
+        if self._status_server is not None:
+            try:
+                self._status_server.stop()
+            except Exception:
+                pass
+            self._status_server = None
         if self.voice_buffer is not None:
             try:
                 self.voice_buffer.flush_all()
@@ -922,9 +1297,12 @@ class EdgeService:
         status = self.status()
         status["worker_stopped"] = worker_stopped
         status["pipeline_stopped"] = pipeline_stopped
-        for closer in (self.extractor.close, self.memory.close,
-                       self.consent.close, self.egress.close,
-                       self.ack_outbox.close):
+        closers = [self.extractor.close, self.memory.close,
+                   self.consent.close, self.egress.close,
+                   self.ack_outbox.close]
+        if self.consent_flow is not None:
+            closers.append(self.consent_flow.close)
+        for closer in closers:
             try:
                 closer()
             except Exception:

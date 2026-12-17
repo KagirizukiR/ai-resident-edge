@@ -78,3 +78,28 @@ enabled = true
 # response_channel_id = "111111111111111111"  # 省略時は先頭テキスト
 # vad_model_env = "AI_RESIDENT_SILERO_VAD_MODEL"
 # whisper_model_env = "AI_RESIDENT_WHISPER_MODEL"
+
+# 同意導線（tools/run_service.py が読む）。同意案内チャンネルでの
+# 明示操作（ボタン/リアクション/コマンド）だけを候補抽出し、
+# 18歳以上確認済みの付与だけを同意記録SQLへ保存して同意ロール
+# 付与を要求する。撤回は即時反映し溜まった音声も消す。
+# channel_id 未設定時は導線を無効化し明示ログを出す。
+# Botには Manage Roles 権限と、同意ロールより上位のロール位置が要る。
+[edge.consent_guide]
+channel_id = "555555555555555555"
+# grant_custom_id = "consent:grant"     # ボタンcustom_id
+# revoke_custom_id = "consent:revoke"
+# grant_emoji = "✅"                     # リアクション
+# revoke_emoji = "🚫"
+# grant_command = "/consent grant"      # コマンド完全一致
+# revoke_command = "/consent revoke"
+
+# 顧客向け状態表示（tools/run_service.py が読む）。loopback限定の
+# ローカルHTTP/JSON（GET /status.json）で稼働状態・使用量
+# （生成回数/文字起こし分）・上限残・kill switch状態を返す。
+# 本文・秘密値・内部原価は含めない。port=0は空きポート（実ポートは
+# 起動ログ edge.status.listening に出る）。固定したい場合は指定する。
+[edge.status]
+enabled = true
+host = "127.0.0.1"
+port = 8765

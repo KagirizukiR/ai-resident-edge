@@ -93,6 +93,9 @@ class DiscordLiveConfig:
     voice_channel_id: str = ""
     consent_role_id: str = ""
     adult_role_id: str = ""
+    # 同意案内チャンネル。設定時はボタン/リアクション操作をこの
+    # チャンネル分だけ同意導線へ流す（他チャンネルの操作は拾わない）。
+    consent_guide_channel_id: str = ""
     token_env: str = "AI_RESIDENT_DISCORD_TOKEN"
     send_timeout_seconds: float = 10.0
 
@@ -212,11 +215,68 @@ def normalize_message(message, *, self_author_id: str = "") -> dict:
     }
 
 
+def normalize_interaction(interaction) -> dict:
+    """discord.Interaction相当（ボタン等）を同意導線の入力形へ写す。
+
+    本文は持たない。custom_id・チャンネル・操作者・時刻だけを渡し、
+    付与/撤回の判定は edge.consent_flow の候補抽出が行う。
+    """
+    data = getattr(interaction, "data", None) or {}
+    custom_id = ""
+    if isinstance(data, dict):
+        custom_id = str(data.get("custom_id", "") or "")
+    if not custom_id:
+        custom_id = str(getattr(interaction, "custom_id", "") or "")
+    user = getattr(interaction, "user", None)
+    channel = getattr(interaction, "channel", None)
+    created = getattr(interaction, "created_at", None)
+    created_at = created.timestamp() if hasattr(created, "timestamp") \
+        else float(created or 0.0)
+    return {
+        "event_id": _attr_id(interaction),
+        "channel_id": _attr_id(channel) or str(
+            getattr(interaction, "channel_id", "") or ""),
+        "author_id": _attr_id(user),
+        "kind": "button",
+        "custom_id": custom_id,
+        "text": "",
+        "created_at": float(created_at),
+        "is_bot": bool(getattr(user, "bot", False)),
+    }
+
+
+def normalize_reaction(payload, *, removed: bool = False) -> dict:
+    """RawReactionActionEvent相当を同意導線の入力形へ写す。
+
+    event_id は message_id + user_id + emoji + add/remove で一意化し、
+    同じ操作の再配送を同意導線側で冪等に落とせるようにする。
+    """
+    emoji = getattr(payload, "emoji", None)
+    emoji_text = str(getattr(emoji, "name", "") or emoji or "")
+    user_id = str(getattr(payload, "user_id", "") or "")
+    channel_id = str(getattr(payload, "channel_id", "") or "")
+    message_id = str(getattr(payload, "message_id", "") or "")
+    kind = "reaction_remove" if removed else "reaction_add"
+    return {
+        "event_id": f"reaction:{message_id}:{user_id}:{emoji_text}:{kind}",
+        "channel_id": channel_id,
+        "author_id": user_id,
+        "kind": kind,
+        "emoji": emoji_text,
+        "text": "",
+        # RawReactionには操作時刻が無い。処理時刻を同意時刻とするため
+        # 0を渡し、同意導線側で now へ倒す。
+        "created_at": 0.0,
+        "is_bot": False,
+    }
+
+
 def evaluate_permissions(
         text_permissions: Mapping[str, set[str]],
         voice_permissions: set[str] | None = None,
         *, consent_role_exists: bool = False,
-        token_valid: bool = False) -> dict:
+        token_valid: bool = False,
+        guild_permissions: set[str] | None = None) -> dict:
     """権限preflightの判定。403を踏む前に不足を可視化する。
 
     text_permissions はチャンネルID→許可権限名集合。対象チャンネルが
@@ -239,6 +299,10 @@ def evaluate_permissions(
         "vc_connect": voice_permissions is not None and not voice_missing,
         "consent_role_exists": bool(consent_role_exists),
     }
+    if guild_permissions is not None:
+        # 同意ロールの付与/剥奪には Manage Roles が要る。未指定の
+        # 旧呼び出しでは判定に含めない（後方互換）。
+        checks["manage_roles"] = "manage_roles" in guild_permissions
     return {"ok": all(checks.values()), "checks": checks,
             "missing_by_channel": missing,
             "voice_missing": voice_missing}
@@ -545,12 +609,32 @@ class DiscordLiveTransport:
                 "discord send timed out", retryable=True) from exc
 
 
+def consent_reply_text(result: dict | None) -> str:
+    """ボタン操作への本人だけに見える確認文。個人情報は含めない。"""
+    status = str((result or {}).get("status", ""))
+    if status in ("granted", "already_consented"):
+        return "VC拝聴への同意を受け付けました。撤回はいつでもできます。"
+    if status == "granted_role_failed":
+        return ("同意を記録しましたが、ロール付与に失敗しました。"
+                "管理者へ連絡してください。")
+    if status in ("revoked", "already_revoked", "revoked_role_failed"):
+        return "同意を撤回しました。以後の音声は対象になりません。"
+    if status == "rejected_adult_not_confirmed":
+        return "VC拝聴は18歳以上確認済みの方のみ対象です。"
+    if status == "duplicate_event":
+        return "この操作は既に受け付け済みです。"
+    return "操作を受け付けました。"
+
+
 @dataclass
 class DiscordLiveAdapter:
     """Gateway常駐の組み立て。開始・停止・VC接続の入口を持つ。"""
 
     config: DiscordLiveConfig
     on_event: Callable[[dict], None]
+    # 同意案内チャンネルの明示操作（ボタン/リアクション）の受け口。
+    # 未設定なら操作イベントは拾わない。判定は同意導線側が行う。
+    on_consent_event: Callable[[dict], dict | None] | None = None
     voice_buffer: ConsentVoiceBuffer | None = None
     health: GatewayHealth = field(default_factory=GatewayHealth)
     _client: object | None = field(default=None, repr=False)
@@ -588,7 +672,55 @@ class DiscordLiveAdapter:
                 time.time(), getattr(client, "latency", None))
             event = normalize_message(
                 message, self_author_id=adapter.self_author_id())
-            adapter.on_event(event)
+            guide = adapter.config.consent_guide_channel_id
+            if guide and event["channel_id"] == guide:
+                # 同意コマンドはロール要求の同期待ちを含むため、
+                # Gatewayループを止めないようスレッドへ逃がす。
+                await asyncio.to_thread(adapter.on_event, event)
+            else:
+                adapter.on_event(event)
+
+        @client.event
+        async def on_interaction(interaction) -> None:
+            adapter.health.record_heartbeat(
+                time.time(), getattr(client, "latency", None))
+            if adapter.on_consent_event is None:
+                return
+            event = normalize_interaction(interaction)
+            guide = adapter.config.consent_guide_channel_id
+            if guide and event["channel_id"] != guide:
+                return
+            # ロール要求は同期待ち（ループへ投げて待つ）を含むため、
+            # ループ上から直接呼ぶと詰まる。必ずスレッドへ逃がす。
+            result = await asyncio.to_thread(
+                adapter.on_consent_event, event)
+            response = getattr(interaction, "response", None)
+            if response is not None and not response.is_done():
+                try:
+                    await response.send_message(
+                        consent_reply_text(result), ephemeral=True)
+                except Exception:
+                    pass  # 確認文の失敗で同意記録は巻き戻さない
+
+        @client.event
+        async def on_raw_reaction_add(payload) -> None:
+            if adapter.on_consent_event is None:
+                return
+            event = normalize_reaction(payload, removed=False)
+            guide = adapter.config.consent_guide_channel_id
+            if guide and event["channel_id"] != guide:
+                return
+            await asyncio.to_thread(adapter.on_consent_event, event)
+
+        @client.event
+        async def on_raw_reaction_remove(payload) -> None:
+            if adapter.on_consent_event is None:
+                return
+            event = normalize_reaction(payload, removed=True)
+            guide = adapter.config.consent_guide_channel_id
+            if guide and event["channel_id"] != guide:
+                return
+            await asyncio.to_thread(adapter.on_consent_event, event)
 
         self._client = client
         return client
@@ -629,6 +761,65 @@ class DiscordLiveAdapter:
         self._voice_client = voice_client
         return voice_client
 
+    async def role_request_async(self, request: dict) -> dict:
+        """同意ロールの付与/剥奪。Discordへの書き込みはこの境界だけ。
+
+        request: action=grant_role|revoke_role, user_id, role_id。
+        本文・理由文に個人情報は入れない。失敗は種別だけを例外にする。
+        """
+        client = self._client
+        if client is None:
+            raise DiscordTransportError("discord client not connected",
+                                        retryable=True)
+        if not self.config.guild_id:
+            raise DiscordTransportError("guild_id is not configured",
+                                        retryable=False)
+        guild = client.get_guild(int(self.config.guild_id))
+        if guild is None:
+            raise DiscordTransportError("guild not found",
+                                        retryable=True)
+        role = guild.get_role(int(request["role_id"]))
+        if role is None:
+            raise DiscordTransportError("consent role not found",
+                                        retryable=False)
+        member = guild.get_member(int(request["user_id"]))
+        if member is None:
+            member = await guild.fetch_member(int(request["user_id"]))
+        try:
+            if request.get("action") == "grant_role":
+                await member.add_roles(role, reason="voice consent grant")
+            elif request.get("action") == "revoke_role":
+                await member.remove_roles(
+                    role, reason="voice consent revoke")
+            else:
+                raise DiscordTransportError(
+                    "unknown role action", retryable=False)
+        except DiscordTransportError:
+            raise
+        except Exception as exc:
+            raise _map_send_error(exc) from exc
+        return {"ok": True, "status": "requested", "mock": False}
+
+    def role_request(self, request: dict) -> dict:
+        """同期面。Gatewayループへ渡して結果を待つ（送信transportと同型）。
+
+        ループスレッド上から呼んではならない（待ち先が同じループで
+        詰まる）。同意操作ハンドラは asyncio.to_thread で逃がす。
+        """
+        client = self._client
+        loop = getattr(client, "loop", None) if client is not None else None
+        if loop is None or not loop.is_running():
+            raise DiscordTransportError(
+                "discord gateway loop not running", retryable=True)
+        future = asyncio.run_coroutine_threadsafe(
+            self.role_request_async(request), loop)
+        try:
+            return future.result(timeout=10.0)
+        except TimeoutError as exc:
+            future.cancel()
+            raise DiscordTransportError(
+                "discord role request timed out", retryable=True) from exc
+
     def preflight(self) -> dict:
         """接続済みclientから権限を実測してpreflight判定を返す。"""
         client = self._client
@@ -654,11 +845,21 @@ class DiscordLiveAdapter:
             voice_permissions = permissions_from_discord(perms) \
                 if perms else set()
         consent_role_exists = False
-        if self.config.guild_id and self.config.consent_role_id:
+        guild_permissions: set[str] | None = None
+        if self.config.guild_id:
             guild = client.get_guild(int(self.config.guild_id))
             if guild is not None:
-                consent_role_exists = guild.get_role(
-                    int(self.config.consent_role_id)) is not None
+                if self.config.consent_role_id:
+                    consent_role_exists = guild.get_role(
+                        int(self.config.consent_role_id)) is not None
+                me = getattr(guild, "me", None)
+                perms = getattr(me, "guild_permissions", None) \
+                    if me else None
+                if perms is not None:
+                    guild_permissions = {
+                        "manage_roles"} if getattr(
+                            perms, "manage_roles", False) else set()
         return evaluate_permissions(
             text_permissions, voice_permissions,
-            consent_role_exists=consent_role_exists, token_valid=True)
+            consent_role_exists=consent_role_exists, token_valid=True,
+            guild_permissions=guild_permissions)
