@@ -8,6 +8,8 @@
   python3 tools/run_verification.py run --config edge.toml \\
       --duration-seconds 600
   python3 tools/run_verification.py status --config edge.toml
+  python3 tools/run_verification.py preflight --config edge.toml
+  python3 tools/run_verification.py preflight --config edge.toml --online
   python3 tools/run_verification.py consent grant --config edge.toml \\
       --user-id <DiscordユーザーID>
   python3 tools/run_verification.py consent revoke --config edge.toml \\
@@ -35,6 +37,8 @@ if __package__ in (None, ""):  # direct script execution
 
 from edge.consent import ConsentStore
 from edge.voice import VOICE_CONSENT_SCOPE
+from integration.live_preflight import (offline_preflight,
+                                        online_preflight)
 from integration.verification_runner import (VerificationConfig,
                                              VerificationRunner)
 from shared.config import ConfigError, load_config
@@ -75,6 +79,17 @@ def main(argv: list[str] | None = None) -> int:
     status_parser = sub.add_parser(
         "status", help="設定不足と証拠ファイル件数だけを表示する")
     status_parser.add_argument("--config", required=True)
+    preflight_parser = sub.add_parser(
+        "preflight",
+        help="実接続1周の開始前判定（既定は無接続、--onlineで"
+             "セッション確認→Gateway 1回接続→権限preflight→切断。"
+             "送信・VC参加はしない）")
+    preflight_parser.add_argument("--config", required=True)
+    preflight_parser.add_argument(
+        "--online", action="store_true",
+        help="トークン格納後に実接続して同意ロール・権限を実測する")
+    preflight_parser.add_argument("--timeout-seconds", type=float,
+                                  default=30.0)
     consent_parser = sub.add_parser(
         "consent", help="VC同意の付与/撤回/照会（同意記録の正本へ書く）")
     consent_parser.add_argument("action",
@@ -85,6 +100,16 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "consent":
             return _consent_command(args)
+        if args.command == "preflight":
+            config = load_config(args.config)
+            if not args.online:
+                result = offline_preflight(config)
+                print(json.dumps(result, ensure_ascii=False))
+                return 0 if result["ready_for_live"] else 2
+            result = asyncio.run(online_preflight(
+                config, timeout_seconds=args.timeout_seconds))
+            print(json.dumps(result, ensure_ascii=False))
+            return int(result["exit_code"])
         runner = _load_runner(args.config)
         if args.command == "status":
             print(json.dumps(runner.status(), ensure_ascii=False))
