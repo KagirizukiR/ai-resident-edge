@@ -85,6 +85,7 @@ class PeriodicGenerator:
                  ack_sink=None,
                  budget_alert_sink=None,
                  decision_report_sink=None,
+                 escalation_reporter=None,
                  activity_store=None,
                  consent_checker: Callable[[str, float], bool]
                  | None = None,
@@ -111,6 +112,9 @@ class PeriodicGenerator:
         # として数えない。預け入れ失敗で生成・配送は止めない。
         self._decision_report_sink = decision_report_sink
         self.shadow_decision_report_failures = 0
+        # Edge側事象escalation報告（第273波、任意）。定期生成の
+        # core_unavailable 発生と固定事実予算超過を報告する。
+        self._escalation_reporter = escalation_reporter
         # 頻度上限投稿時刻の計上マーク正本（任意）。接続時は配送前に
         # pendingを残し、配送直後落下でもoutbox照合で投稿時刻を
         # 1回だけ補正する。未接続でもguard sink配線済みなら投稿時刻
@@ -256,6 +260,16 @@ class PeriodicGenerator:
             self.shadow_decision_report_failures += 1
         return result
 
+    def _observe_escalation(self, kind: str, active: bool,
+                            reason_code: str, now: float) -> None:
+        reporter = self._escalation_reporter
+        if reporter is None:
+            return
+        try:
+            reporter.observe(kind, active, reason_code, now)
+        except Exception:
+            pass  # 報告失敗で生成・配送の閉じ方を変えない
+
     # -- 生成1回 ------------------------------------------------------------
     def generate_once(self, kind: GenerationKind, channel_id: str,
                       now: float) -> PeriodicResult:
@@ -302,6 +316,10 @@ class PeriodicGenerator:
                 destination=channel_id, now=now, reply_to=None,
                 delivery_action=_DELIVERY_ACTION[kind])
         except GatewayError as exc:
+            if isinstance(exc, PinnedFactsBudgetExceededError):
+                self._observe_escalation(
+                    "pinned_budget_exceeded", True,
+                    "pinned_facts_budget_exceeded", now)
             if self._budget_alert_sink is not None and isinstance(
                     exc, PinnedFactsBudgetExceededError):
                 try:
@@ -314,12 +332,17 @@ class PeriodicGenerator:
                 "rejected", kind.value, channel_id,
                 gateway_error_reason(exc), request_id), now)
         except Exception as exc:  # 通信失敗相当。次回クールダウン後に再試行
+            self._observe_escalation(
+                "core_unavailable", True, "core_unavailable", now)
             self._record(request_id, kind, channel_id,
                          "core_unavailable", now)
             return self._report_decision(PeriodicResult(
                 "core_unavailable", kind.value, channel_id,
                 "core_unavailable", request_id), now)
 
+        # 生成が成立したため固定事実予算超過は解消として報告する。
+        self._observe_escalation(
+            "pinned_budget_exceeded", False, "recovered", now)
         edge_instruction = EdgeInstruction(
             instruction_id=instruction.instruction_id,
             idempotency_key=instruction.idempotency_key,

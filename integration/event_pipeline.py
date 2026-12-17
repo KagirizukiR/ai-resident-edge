@@ -56,6 +56,7 @@ class EventPipeline:
         self._lock = threading.Lock()
         self._completed = 0
         self._failed = 0
+        self._ever_started = False
 
     def start(self) -> None:
         with self._lock:
@@ -64,6 +65,7 @@ class EventPipeline:
             self._thread = threading.Thread(
                 target=self._loop, name="event-pipeline", daemon=True)
             self._thread.start()
+            self._ever_started = True
 
     def stop(self, timeout: float = 10.0) -> bool:
         """キューを処理し切ってから止まる（sentinel方式）。"""
@@ -146,7 +148,11 @@ class EventPipeline:
                     "completed": self._completed,
                     "failed": self._failed,
                     "running": bool(self._thread
-                                    and self._thread.is_alive())}
+                                    and self._thread.is_alive()),
+                    # 起動前（running=False）と起動後の停止を区別
+                    # する。候補抽出停止の検知（第273波）は
+                    # ever_started かつ not running を使う。
+                    "ever_started": self._ever_started}
 
 
 __all__ = ["EventPipeline"]

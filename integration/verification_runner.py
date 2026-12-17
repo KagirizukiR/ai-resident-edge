@@ -65,7 +65,7 @@ from shared.config import require
 from .adapter import IntegrationAdapter, Result
 from .event_pipeline import EventPipeline
 from .resident_worker import ResidentWorker
-from .worker import AckOutbox, PendingWorker
+from .worker import AckOutbox, EdgeEscalationReporter, PendingWorker
 
 KILL_SWITCH_FILENAME = "KILL_SWITCH"
 LEDGER_FILENAME = "verification-ledger.jsonl"
@@ -347,6 +347,10 @@ class VerificationRunner:
             core = self._build_core()
             self.core = core
             ack_outbox = AckOutbox(cfg.db_path)
+            # Edge側事象escalation報告（第273波）。run_serviceと
+            # 同じ単一reporter契約で、記録可否はCore側設定が決める。
+            self._escalation_reporter = EdgeEscalationReporter(
+                ack_outbox.enqueue_edge_escalation)
             adapter = IntegrationAdapter(
                 extractor=CandidateExtractor(
                     set(cfg.text_channel_ids),
@@ -362,7 +366,8 @@ class VerificationRunner:
                 self_author_id=self._bot_id or "self",
                 ack_sink=ack_outbox.enqueue,
                 activity_store=ActivityStateStore(cfg.db_path),
-                decision_report_sink=ack_outbox.enqueue_shadow_decision)
+                decision_report_sink=ack_outbox.enqueue_shadow_decision,
+                escalation_reporter=self._escalation_reporter)
             self._integration = adapter
             self._ack_outbox = ack_outbox
             self._pipeline = EventPipeline(
@@ -373,7 +378,8 @@ class VerificationRunner:
                 ack_outbox=ack_outbox,
                 ack_transport=core if hasattr(core, "send_ack")
                 else MockAckTransport(),
-                on_pending_result=self._on_pending_result)
+                on_pending_result=self._on_pending_result,
+                escalation_reporter=self._escalation_reporter)
             transcriber = self._build_transcriber()
             self.transcriber = transcriber
             if cfg.consent_role_id and cfg.voice_channel_id:
@@ -452,6 +458,12 @@ class VerificationRunner:
                 "type": "permission_missing", "at": now,
                 "channels": sorted(newly_blocked or blocked),
                 "missing_by_channel": result["missing_by_channel"]})
+        # 権限不足・回復をEdge側事象としてescalation報告する
+        # （第273波。チャンネルID・不足項目は報告へ含めない）。
+        reporter = getattr(self, "_escalation_reporter", None)
+        if reporter is not None:
+            reporter.observe("permission_missing", bool(blocked),
+                             "permission_missing", now)
         if recovered:
             self._notifications.append({
                 "type": "permission_recovered", "at": now,
@@ -591,7 +603,43 @@ class VerificationRunner:
         """間隔が来ていればmetricsを1行追記する（実証4）。"""
         now = float(self.now_fn() if now is None else now)
         self.assemble(self._bot_id)
+        self._observe_edge_escalations(now)
         return self._heartbeat.tick(now)
+
+    def _observe_edge_escalations(self, now: float) -> None:
+        """Gateway切断・候補抽出停止の遷移を報告する（第273波）。
+
+        Gatewayは一度接続した後の切断・heartbeat途絶だけを
+        数え、起動直後の未接続は障害として数えない。候補抽出は
+        pipeline起動後のワーカー停止だけを数える。
+        """
+        reporter = getattr(self, "_escalation_reporter", None)
+        if reporter is None:
+            return
+        try:
+            health = self.live_adapter.health \
+                if self.live_adapter else None
+            gateway = health.status(now) if health is not None else {}
+            if gateway.get("connected"):
+                self._gateway_ever_connected = True
+                reporter.observe("gateway_disconnected", False,
+                                 "recovered", now)
+            elif getattr(self, "_gateway_ever_connected", False):
+                reporter.observe(
+                    "gateway_disconnected", True,
+                    "gateway_heartbeat_stale"
+                    if gateway.get("stale")
+                    and gateway.get("ready_at") is not None
+                    else "gateway_disconnected", now)
+            if self._pipeline is not None:
+                stats = self._pipeline.stats()
+                if stats.get("ever_started"):
+                    reporter.observe(
+                        "candidate_extraction_stopped",
+                        not stats.get("running"),
+                        "pipeline_worker_stopped", now)
+        except Exception:
+            pass  # 観測・報告失敗でmetrics周期を止めない
 
     # -- 5. kill switch --------------------------------------------------
     def sync_kill_switch(self, now: float | None = None) -> bool:

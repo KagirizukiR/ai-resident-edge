@@ -11,7 +11,12 @@ systemd unitから呼ばれる1コマンド入口。設定ファイル（JSON/TO
 アダプタ（IntegrationAdapter）/ ack outbox（AckOutbox）/ pending
 ワーカー（PendingWorker）/ 常駐ワーカー（ResidentWorker）/ Core
 HTTPクライアント（HttpCoreClient）/ 検知・生成分離パイプライン
-（EventPipeline）/ heartbeat送信（HeartbeatSender）。
+（EventPipeline）/ heartbeat送信（HeartbeatSender）/
+Edge側事象escalation報告（EdgeEscalationReporter。第273波:
+Gateway切断・候補抽出停止・heartbeat送信劣化・権限不足・
+Core到達不可・dead letter滞留・固定事実予算超過の状態遷移を
+kind・理由コード・時刻だけでack outbox経由でCoreへ返し、
+記録可否はCore側単一設定 core.shadow_probe.enabled が決める）。
 
 egress送信先は設定 ``edge.egress.mode`` で切り替える:
 
@@ -144,7 +149,8 @@ from integration.event_pipeline import EventPipeline
 from integration.notes import PeriodicGenerator
 from integration.pinned_lane import PinnedConfirmationLane
 from integration.resident_worker import ResidentWorker
-from integration.worker import AckOutbox, PendingWorker
+from integration.worker import (AckOutbox, EdgeEscalationReporter,
+                                PendingWorker)
 from shared.config import ConfigError, load_config, require, load_env_file
 from shared.signing import key_fingerprint, normalize_public_keys
 from shared.wire import GenerationKind, QuotaExceededError
@@ -780,6 +786,13 @@ class EdgeService:
         self.egress = Egress(public_keys, sender=sender,
                              db_path=self.db_path)
         self.ack_outbox = AckOutbox(self.db_path)
+        # Edge側事象escalation報告（第273波）。全検知点で共有する
+        # 単一reporterであり、kindごとの状態遷移だけをack outbox
+        # へ預ける。記録可否はCore側単一設定が決める。
+        self.escalation_reporter = EdgeEscalationReporter(
+            self.ack_outbox.enqueue_edge_escalation)
+        self._gateway_ever_connected = False
+        self._started_at: float | None = None
         # 活動時刻・連続投稿数の永続化（同一edge.dbの別テーブル）。
         # adapter起動時に写しとguard連続数を復元し、破損・欠落は
         # 初期値＋ログ明示へ倒れる。
@@ -793,7 +806,8 @@ class EdgeService:
             ack_sink=self.ack_outbox.enqueue,
             activity_store=self.activity_state,
             activity_log=self._log,
-            decision_report_sink=self.ack_outbox.enqueue_shadow_decision)
+            decision_report_sink=self.ack_outbox.enqueue_shadow_decision,
+            escalation_reporter=self.escalation_reporter)
         self.pipeline = EventPipeline(
             self.adapter, on_result=self._on_result)
         self._pipeline = self.pipeline
@@ -814,6 +828,7 @@ class EdgeService:
                 ack_sink=self.ack_outbox.enqueue,
                 decision_report_sink=(
                     self.ack_outbox.enqueue_shadow_decision),
+                escalation_reporter=self.escalation_reporter,
                 activity_store=self.activity_state,
                 consent_checker=self._notes_consent_ok,
                 self_author_id=str(
@@ -833,7 +848,8 @@ class EdgeService:
             core=self.core_client, egress=self.egress,
             guard=self.guard, verify_public_key=public_keys,
             tenant_id=self.tenant_id, token=tenant_token,
-            ack_sink=self.ack_outbox.enqueue)
+            ack_sink=self.ack_outbox.enqueue,
+            escalation_reporter=self.escalation_reporter)
         self._pinned_queue: list[dict] = []
         self._pinned_seen: dict[str, None] = {}
         self._pinned_lock = threading.Lock()
@@ -905,7 +921,8 @@ class EdgeService:
         self.pending_worker = PendingWorker(
             adapter=self.adapter, egress=self.egress,
             ack_outbox=self.ack_outbox, ack_transport=self.core_client,
-            on_pending_result=self._on_pending_result)
+            on_pending_result=self._on_pending_result,
+            escalation_reporter=self.escalation_reporter)
         self.heartbeat_sender = HeartbeatSender(
             self.tenant_id, sender=self.core_client.send_heartbeat,
             interval_seconds=self._heartbeat_interval,
@@ -978,6 +995,7 @@ class EdgeService:
             if self.consent_flow is not None else {},
             "decision_ledger_failures":
                 self.decision_ledger_failures,
+            "edge_escalation": self.escalation_reporter.status(),
             "shadow_decision_report_failures": (
                 self.adapter.shadow_decision_report_failures
                 + (self.periodic_generator
@@ -1275,7 +1293,20 @@ class EdgeService:
                 return "consent"
         self._enqueue_pinned(event)
         if self._pipeline is not None:
-            self._pipeline.submit(event, now=now)
+            try:
+                self._pipeline.submit(event, now=now)
+            except Exception as exc:
+                # 候補抽出（prepare）の失敗は候補抽出停止として
+                # escalation報告し、Gateway受信ループへ例外を
+                # 伝播させない。本文はログ・報告へ含めない。
+                at = float(now if now is not None else time.time())
+                self.escalation_reporter.observe(
+                    "candidate_extraction_stopped", True,
+                    "candidate_extraction_failed", at)
+                self._log({
+                    "event": "edge.candidate_extraction.failed",
+                    "error": type(exc).__name__, "at": at})
+                return "rejected"
             return "pipeline"
         return "dropped"
 
@@ -1668,8 +1699,68 @@ class EdgeService:
         self._route_event(event)
 
     # -- 常駐タスク ------------------------------------------------------
+    def _observe_edge_escalations(self, now: float) -> None:
+        """周期観測でEdge側事象の状態遷移を報告する（第273波）。
+
+        - edge_heartbeat_degraded: heartbeat送信の連続失敗3回以上
+          で発生、成功（失敗数0）で解消。
+        - candidate_extraction_stopped: pipeline起動後に
+          ワーカーが止まっていれば発生、稼働で解消。
+        - gateway_disconnected: discord接続時のみ。一度接続した
+          後の切断・heartbeat途絶、または起動後180秒を過ぎても
+          未接続なら発生、接続で解消。起動直後の未接続は
+          障害として数えない。
+        - permission_missing: discord接続中のみpreflightを実測し、
+          不足で発生、充足で解消。未接続時はGateway切断側で
+          数え、権限不足と二重に数えない。
+        観測失敗でheartbeat周期は止めない。
+        """
+        reporter = self.escalation_reporter
+        try:
+            failures = self.heartbeat_sender.status()[
+                "consecutive_failures"]
+            if failures >= 3:
+                reporter.observe("edge_heartbeat_degraded", True,
+                                 "heartbeat_send_failed", now)
+            elif failures == 0:
+                reporter.observe("edge_heartbeat_degraded", False,
+                                 "recovered", now)
+            stats = self.pipeline.stats()
+            if stats.get("ever_started"):
+                reporter.observe(
+                    "candidate_extraction_stopped",
+                    not stats.get("running"),
+                    "pipeline_worker_stopped", now)
+            if self._live_adapter is not None:
+                health = self._live_adapter.health.status(now)
+                if health.get("connected"):
+                    self._gateway_ever_connected = True
+                    reporter.observe("gateway_disconnected", False,
+                                     "recovered", now)
+                    try:
+                        preflight = self._live_adapter.preflight()
+                    except Exception:
+                        preflight = None
+                    if preflight is not None:
+                        reporter.observe(
+                            "permission_missing",
+                            not preflight.get("ok", False),
+                            "permission_missing", now)
+                elif self._gateway_ever_connected or (
+                        self._started_at is not None
+                        and now - self._started_at > 180.0):
+                    reporter.observe(
+                        "gateway_disconnected", True,
+                        "gateway_heartbeat_stale"
+                        if health.get("stale")
+                        and health.get("ready_at") is not None
+                        else "gateway_disconnected", now)
+        except Exception:
+            pass  # 観測・報告失敗で常駐周期を止めない
+
     def _heartbeat_tick(self, now: float) -> dict:
         self.heartbeat_sender.tick(now)
+        self._observe_edge_escalations(now)
         payload = {
             "role": "edge", "tenant_id": self.tenant_id,
             "pid": os.getpid(), "at": now, "ok": True,
@@ -1798,6 +1889,7 @@ class EdgeService:
         if self._started:
             return
         self._started = True
+        self._started_at = time.time()
         if self.egress_settings["fallback_reason"]:
             self._log({
                 "event": "edge.egress.fallback_mock",

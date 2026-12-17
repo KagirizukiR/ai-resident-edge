@@ -11,6 +11,12 @@ HTTPクライアントは client.http_client が持つ。サーバ側へ直接�
 - PendingWorker.run_once(now): adapter pending再試行、egress
   pending再送、ack flushを1回ずつ回す。常駐ループは持たず、
   呼び出し側（タイマー・観測）が回す。
+- EdgeEscalationReporter: Edge側でしか観測できない事象
+  （Gateway切断・候補抽出停止・heartbeat送信劣化・権限不足・
+  Core到達不可・dead letter滞留・固定事実予算超過）の状態遷移
+  だけを ack outbox へ預ける（第273波）。kind・理由コード・
+  時刻のみで、本文・宛先・個人情報・件数は運ばない。記録可否は
+  Core側単一設定（core.shadow_probe.enabled）が決める。
 """
 from __future__ import annotations
 
@@ -20,10 +26,16 @@ from dataclasses import dataclass
 
 from client.ack import AckTransport, MockAckTransport
 from shared.storage import connect, migrate
-from shared.wire import SHADOW_DECISION_ACK_STATUS
+from shared.wire import (EDGE_ESCALATION_ACK_STATUS,
+                         EDGE_ESCALATION_KINDS,
+                         EDGE_ESCALATION_REASON_CODES,
+                         EDGE_ESCALATION_RESOLVED_REASON,
+                         EDGE_ESCALATION_STATES,
+                         SHADOW_DECISION_ACK_STATUS)
 
 __all__ = ["AckFlushResult", "AckOutbox", "AckTransport",
-           "MockAckTransport", "PendingWorker"]
+           "EdgeEscalationReporter", "MockAckTransport",
+           "PendingWorker"]
 
 
 @dataclass(frozen=True)
@@ -96,6 +108,33 @@ class AckOutbox:
                  json.dumps(clean, ensure_ascii=False, sort_keys=True)))
             self._conn.commit()
 
+    def enqueue_edge_escalation(self, event_id: str,
+                                metadata: dict, now: float) -> None:
+        """Edge側事象報告を預ける。重複enqueueは無視（冪等）。
+
+        request_id は "edge-escalation:<事象ID>" とし、配送ack・
+        判断報告と主キーで衝突させない。metadata は kind / state /
+        reason_code / event_at だけへ絞る。列挙強制はCore記録
+        時点でも行う（ここでは値をそのまま運び、未知kindを
+        黙って書き換えない）。記録するか否かはCore側の単一設定
+        （core.shadow_probe.enabled）が決める。
+        """
+        clean = {
+            "kind": str(metadata.get("kind", "")),
+            "state": str(metadata.get("state", "")),
+            "reason_code": str(metadata.get("reason_code", "") or ""),
+            "event_at": float(metadata.get("event_at", 0.0)),
+        }
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO ack_outbox"
+                "(request_id, ok, status, attempts, next_attempt_at,"
+                " metadata_json) VALUES (?, 1, ?, 0, ?, ?)",
+                (f"edge-escalation:{event_id}",
+                 EDGE_ESCALATION_ACK_STATUS, float(now),
+                 json.dumps(clean, ensure_ascii=False, sort_keys=True)))
+            self._conn.commit()
+
     def pending_count(self) -> int:
         with self._lock:
             return int(self._conn.execute(
@@ -119,7 +158,8 @@ class AckOutbox:
                 "SELECT request_id, ok, status, attempts, send_attempts,"
                 " metadata_json"
                 " FROM ack_outbox WHERE state = 'pending'"
-                " AND next_attempt_at <= ? ORDER BY next_attempt_at",
+                " AND next_attempt_at <= ?"
+                " ORDER BY next_attempt_at, rowid",
                 (float(now),)).fetchall()
         sent = retried = dead = 0
         for (request_id, ok, status, attempts, send_attempts,
@@ -174,12 +214,87 @@ class AckOutbox:
             self._conn.close()
 
 
+class EdgeEscalationReporter:
+    """Edge側事象の状態遷移だけをack outboxへ預ける（第273波）。
+
+    kindごとの現在状態（activeか否か）をメモリに持ち、遷移した
+    時だけ報告する。継続中の再観測・未発生の解消は報告しない
+    （二重報告の重複排除の第一段。Core側でも未解消の再報告は
+    duplicateとして二重に数えないため、Edge再起動で状態が
+    消えて再報告しても台帳は増えない）。
+    kind・理由コードは shared.wire の列挙で検証し、列挙外は
+    預けず失敗件数で可視化する。預け入れ失敗で検知側の処理は
+    止めず、失敗件数を数える（判断報告と同じ既存契約）。
+    本文・宛先・個人情報・件数は受け取らない。
+    """
+
+    def __init__(self, sink) -> None:
+        # sink: AckOutbox.enqueue_edge_escalation と同形
+        # (event_id, metadata, now) -> None
+        self._sink = sink
+        self._active: set[str] = set()
+        self._seq = 0
+        self._lock = threading.Lock()
+        self.report_failures = 0
+        self.reports_enqueued = 0
+
+    def observe(self, kind: str, active: bool, reason_code: str,
+                now: float) -> bool:
+        """事象の現在状態を観測し、遷移時だけ報告する。
+
+        active=True の reason_code は kind に対応する列挙値、
+        active=False（解消）は理由を問わず "recovered" として
+        報告する。報告を預けたら True。
+        """
+        state = "active" if active else "resolved"
+        reason = str(reason_code or "") if active else \
+            EDGE_ESCALATION_RESOLVED_REASON
+        with self._lock:
+            if kind not in EDGE_ESCALATION_KINDS or \
+                    state not in EDGE_ESCALATION_STATES or \
+                    (active and reason not in
+                     EDGE_ESCALATION_REASON_CODES[kind]):
+                self.report_failures += 1
+                return False
+            if active == (kind in self._active):
+                return False  # 遷移なし（継続・未発生の解消）
+            self._seq += 1
+            event_id = (f"{kind}:{state}:"
+                        f"{int(round(float(now) * 1000))}:{self._seq}")
+            try:
+                self._sink(event_id, {
+                    "kind": kind, "state": state,
+                    "reason_code": reason,
+                    "event_at": float(now)}, float(now))
+            except Exception:
+                self.report_failures += 1
+                return False
+            if active:
+                self._active.add(kind)
+            else:
+                self._active.discard(kind)
+            self.reports_enqueued += 1
+            return True
+
+    def active_kinds(self) -> list[str]:
+        with self._lock:
+            return sorted(self._active)
+
+    def status(self) -> dict:
+        with self._lock:
+            return {"active": sorted(self._active),
+                    "reports_enqueued": self.reports_enqueued,
+                    "report_failures": self.report_failures}
+
+
 class PendingWorker:
     """adapter pending、egress pending、ack outboxを時刻駆動で回す。"""
 
     def __init__(self, adapter, egress, ack_outbox: AckOutbox,
                  ack_transport: AckTransport,
-                 on_pending_result=None) -> None:
+                 on_pending_result=None,
+                 escalation_reporter: EdgeEscalationReporter | None
+                 = None) -> None:
         self._adapter = adapter
         self._egress = egress
         self._ack_outbox = ack_outbox
@@ -188,6 +303,10 @@ class PendingWorker:
         # core_unavailable の再退避も含めて渡し、記録可否は
         # 受け側が決める（判断台帳へは最終判断だけを書く）。
         self._on_pending_result = on_pending_result
+        # Edge側事象escalation報告（第273波、任意）。run_once の
+        # 結果から core_unavailable / dead_letter_backlog の
+        # 状態遷移を観測する。未注入なら従来どおり報告しない。
+        self._escalation_reporter = escalation_reporter
 
     def run_once(self, now: float) -> dict:
         pending_results = self._adapter.retry_pending(now)
@@ -207,6 +326,7 @@ class PendingWorker:
             self._ack_outbox.enqueue(ack.idempotency_key, ack.ok,
                                      ack.status, ack.attempts, now)
         flush = self._ack_outbox.flush(self._ack_transport, now)
+        self._observe_escalations(pending_results, flush, now)
         return {
             "pending_retried": len(pending_results),
             "pending_statuses": [r.status for r in pending_results],
@@ -217,3 +337,42 @@ class PendingWorker:
             "ack_dead_lettered": flush.dead_lettered,
             "activity_reconciled": activity_reconciled,
         }
+
+
+    def _observe_escalations(self, pending_results, flush,
+                             now: float) -> None:
+        """core_unavailable / dead_letter_backlog の遷移を観測する。
+
+        core_unavailable: pending再試行でもCoreへ到達できない間
+        active。pendingが空になり、かつack flushが実際に1件以上
+        Coreへ届いた（到達可能性の実証）時だけ解消する。flush
+        対象が無いだけでは解消とみなさない（Core停止中でも
+        ack滞留が無ければ空になるため）。
+        dead_letter_backlog: egress / ack outbox / adapter
+        pending の dead letter が1件でもあれば active。滞留は
+        自動では消えないため、解消は件数が0に戻った時だけ
+        （運用側の再投入・整理後）である。
+        観測・報告の失敗で再送手順は止めない。
+        """
+        reporter = self._escalation_reporter
+        if reporter is None:
+            return
+        try:
+            core_down = any(
+                r.status == "core_unavailable"
+                for r in pending_results) or \
+                self._adapter.pending_count > 0
+            if core_down:
+                reporter.observe("core_unavailable", True,
+                                 "core_unavailable", now)
+            elif flush.sent > 0:
+                reporter.observe("core_unavailable", False,
+                                 "recovered", now)
+            backlog = (
+                len(self._egress.dead_letters())
+                + len(self._ack_outbox.dead_letters())
+                + len(self._adapter.pending_dead_letters()))
+            reporter.observe("dead_letter_backlog", backlog > 0,
+                             "dead_letter_backlog", now)
+        except Exception:
+            pass  # 報告失敗で再送手順を止めない

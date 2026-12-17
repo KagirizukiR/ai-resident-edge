@@ -9,9 +9,11 @@ from .event_pipeline import EventPipeline
 from .notes import PeriodicGenerator, PeriodicResult
 from .resident_worker import ResidentWorker, build_resident_worker
 from .verification_runner import VerificationConfig, VerificationRunner
-from .worker import AckOutbox, MockAckTransport, PendingWorker
+from .worker import (AckOutbox, EdgeEscalationReporter,
+                     MockAckTransport, PendingWorker)
 
-__all__ = ["AckOutbox", "EventPipeline", "GatewayClient",
+__all__ = ["AckOutbox", "EdgeEscalationReporter",
+           "EventPipeline", "GatewayClient",
            "IntegrationAdapter",
            "MockAckTransport", "PendingWorker", "PeriodicGenerator",
            "PeriodicResult", "Prepared", "ResidentWorker", "Result",

@@ -187,6 +187,7 @@ class IntegrationAdapter:
         activity_store: ActivityStateStore | None = None,
         activity_log: ActivityLog | None = None,
         decision_report_sink=None,
+        escalation_reporter=None,
     ) -> None:
         self._extractor = extractor
         self._memory = memory
@@ -212,6 +213,11 @@ class IntegrationAdapter:
         # 件数で可視化する（budget_alert_sinkと同じ既存契約）。
         self._decision_report_sink = decision_report_sink
         self.shadow_decision_report_failures = 0
+        # Edge側事象escalation報告（第273波、任意）。
+        # core_unavailable の発生と固定事実予算超過を状態遷移で
+        # 報告する。解消の判定は PendingWorker（pending空＋ack
+        # 到達実証）と、予算超過後の生成成功が担う。
+        self._escalation_reporter = escalation_reporter
         self._consecutive: dict[str, int] = {}
         # チャンネルごとの最終活動時刻（人間の発言・自分の配送）。
         # hours_since_activity の実測元であり、本文は持たない。
@@ -883,6 +889,8 @@ class IntegrationAdapter:
             core_instruction = self.request_core(prepared, now, kind=kind)
         except CoreUnavailable:
             self._stash_pending(prepared, now)
+            self._observe_escalation(
+                "core_unavailable", True, "core_unavailable", now)
             return Result(
                 "core_unavailable", "pending",
                 candidate_kind=prepared.candidate.kind,
@@ -906,12 +914,34 @@ class IntegrationAdapter:
                 result,
                 kind=self._report_kind(prepared.candidate.kind, kind),
                 detected_at=prepared.prepared_at or now, now=now)
+        # 生成が成立したため固定事実予算超過は解消として報告する
+        # （未発生なら遷移なしで何も送らない）。
+        self._observe_escalation(
+            "pinned_budget_exceeded", False, "recovered", now)
         return self.deliver(prepared, core_instruction, now,
                             generation_kind=kind)
 
+    def _observe_escalation(self, kind: str, active: bool,
+                            reason_code: str, now: float) -> None:
+        reporter = self._escalation_reporter
+        if reporter is None:
+            return
+        try:
+            reporter.observe(kind, active, reason_code, now)
+        except Exception:
+            pass  # 報告失敗で判断・配送の閉じ方を変えない
+
     def _alert_pinned_budget(self, exc: Exception, now: float) -> None:
-        if self._budget_alert_sink is None or not isinstance(
-                exc, PinnedFactsBudgetExceededError):
+        if not isinstance(exc, PinnedFactsBudgetExceededError):
+            return
+        # 固定事実予算超過はEdge側事象としてescalation報告する
+        # （第273波。従来 budget_alert_sink は本番未配線だった）。
+        # 運ぶのはkind・理由コード・時刻だけで、件数・トークン数
+        # は報告へ含めない。
+        self._observe_escalation(
+            "pinned_budget_exceeded", True,
+            "pinned_facts_budget_exceeded", now)
+        if self._budget_alert_sink is None:
             return
         try:
             self._budget_alert_sink({**exc.alert_metadata(), "at": now})
@@ -962,6 +992,12 @@ class IntegrationAdapter:
                     self._pending_dead.append({
                         "event_id": event_id, "attempts": attempts,
                         "reason": "core_unavailable", "at": now})
+                    self._observe_escalation(
+                        "core_unavailable", True,
+                        "core_unavailable", now)
+                    self._observe_escalation(
+                        "dead_letter_backlog", True,
+                        "dead_letter_backlog", now)
                     dead = Result(
                         "rejected", "pending_dead_letter",
                         candidate_kind=entry.prepared.candidate.kind,
@@ -977,6 +1013,9 @@ class IntegrationAdapter:
                         now=now))
                 else:
                     self._stash_pending(entry.prepared, now, attempts)
+                    self._observe_escalation(
+                        "core_unavailable", True,
+                        "core_unavailable", now)
                     results.append(Result(
                         "core_unavailable", "pending",
                         candidate_kind=entry.prepared.candidate.kind,

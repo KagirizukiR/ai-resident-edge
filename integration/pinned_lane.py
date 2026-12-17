@@ -114,7 +114,8 @@ class PinnedConfirmationLane:
                  tenant_id: str, token: str,
                  budget_alert_sink: BudgetAlertSink | None = None,
                  ack_sink: AckSink | None = None,
-                 self_author_id: str = "") -> None:
+                 self_author_id: str = "",
+                 escalation_reporter=None) -> None:
         self._registry = registry
         self._delivery = delivery
         self._core = core
@@ -125,6 +126,9 @@ class PinnedConfirmationLane:
         self._token = token
         self._budget_alert_sink = budget_alert_sink
         self._ack_sink = ack_sink
+        # Edge側事象escalation報告（第273波、任意）。登録予算
+        # 超過を固定事実予算超過として報告し、確定成功で解消する。
+        self._escalation_reporter = escalation_reporter
         # 照合報告ackの預け入れ失敗件数（確定は止めず件数で可視化）。
         self.probe_match_report_failures = 0
         # 自分（Bot）へのメンションは主体指定ではないため除外する。
@@ -341,6 +345,12 @@ class PinnedConfirmationLane:
             self._alert(exc, now)
             raise
         self._delivery.close(candidate_id, "confirmed")
+        if self._escalation_reporter is not None:
+            try:
+                self._escalation_reporter.observe(
+                    "pinned_budget_exceeded", False, "recovered", now)
+            except Exception:
+                pass  # 報告失敗で確定は巻き戻さない
         if self._ack_sink is not None:
             try:
                 self._ack_sink(
@@ -364,6 +374,14 @@ class PinnedConfirmationLane:
 
     def _alert(self, exc: PinnedRegistrationBudgetExceededError,
                now: float) -> None:
+        reporter = self._escalation_reporter
+        if reporter is not None:
+            try:
+                reporter.observe(
+                    "pinned_budget_exceeded", True,
+                    "pinned_facts_budget_exceeded", now)
+            except Exception:
+                pass  # 報告失敗で登録拒否の閉じ方を変えない
         if self._budget_alert_sink is None:
             return
         try:
