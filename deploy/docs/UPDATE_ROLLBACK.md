@@ -3,7 +3,8 @@
 更新は署名付きmanifestの検証を通った版だけを適用する。
 検証ロジックは `edge.update.UpdateManager`（署名・期限・版・
 ファイルハッシュ、health判定によるロールバック判定）にある。
-実ファイル置き換えは `edge.update_package.apply_package()`、
+実ファイル置き換えは `edge.update_apply.apply_package()`
+（署名関数を持つ生成側モジュールは顧客配布物に含めない）、
 再起動は監督入口 `tools.update_restart`（常駐入口を子プロセス
 所有）、配布経路は `tools/update_distribution.py` が行う。
 
@@ -32,6 +33,18 @@ systemd unit は監督入口経由で起動する。EnvironmentFile
   取得元の差し替え点は `DistributionSource` プロトコルである。
 - 現在版は設置先 `VERSION` マーカーから読む
   （`AI_RESIDENT_UPDATE_CURRENT_VERSION` は fallback）。
+- 更新検証用公開鍵は Core指示の検証用公開鍵
+  （`AI_RESIDENT_VERIFY_PUBLIC_KEY`）とは**別鍵ペア**を使うのが
+  既定である。更新専用公開鍵を
+  `AI_RESIDENT_UPDATE_VERIFY_PUBLIC_KEY` へ置き、
+  `AI_RESIDENT_UPDATE_VERIFY_PUBLIC_KEY_ENV=AI_RESIDENT_UPDATE_VERIFY_PUBLIC_KEY`
+  と指定する（`deploy/env/edge.env.example` 参照）。指示署名鍵で
+  更新パッケージを署名する運用にはしない。
+- 配布側の配置入力は、配布物tar展開物から `VERSION` マーカー
+  だけを除いたツリーである。`package-manifest.json` と
+  `requirements-lock.txt` は含めたまま配置でき、更新後の設置先
+  manifestも新版へ追随する。ただし lock が変わる版では、依存の
+  再導入（オフライン束の差し替え）要否を更新前に別途判定する。
 
 以下の手作業手順は、配布経路を使わない場合と障害時の
 フォールバックとして残す。配置時は
@@ -86,6 +99,46 @@ ai-resident-edge一式とai-resident-shared一式を同じリリースへ
    上書きされない。
 4. health確認を通し、原因を記録してから再更新を検討する。
    同じ版を原因不明のまま再適用しない。
+
+## バックアップ（暗号化世代）
+
+Edge DB（同意記録・記憶を含む）の公式バックアップ経路は、
+配布物同梱の暗号化世代バックアップCLI
+`tools/backup_generations.py` である。平文の
+`shared.storage.backup_db()` / `restore_db()` は補助経路であり、
+平文バックアップをそのまま保管しない。
+
+- 暗号化は ChaCha20-Poly1305、世代ごとに
+  `<保管先>/<label>/gen-<連番>-<UTC時刻>/` へ暗号文と
+  manifest（鍵・本文を含まない）を置く。保管先は別媒体・
+  別ホストへの同期を運用側で行う。
+- 鍵は環境変数参照でのみ渡す（argv・ログ・manifestへ出さない）。
+  32バイトを64桁hexまたはbase64で用意し、鍵自体はバックアップ
+  保管先とは別の場所に保管する。鍵を失うと復元できない。
+
+  ```bash
+  export AI_RESIDENT_BACKUP_KEY=<32バイト鍵の64hex>
+  python3 -m tools.backup_generations --root <保管先> \
+      --key-env AI_RESIDENT_BACKUP_KEY --max-generations 7 \
+      create --db <Edge DBパス> --label edge
+  python3 -m tools.backup_generations --root <保管先> \
+      --key-env AI_RESIDENT_BACKUP_KEY \
+      list --label edge
+  # 復元（サービス停止状態で。検証を通った世代だけ既存DBを置換）
+  python3 -m tools.backup_generations --root <保管先> \
+      --key-env AI_RESIDENT_BACKUP_KEY \
+      restore --label edge --generation latest --db <Edge DBパス>
+  ```
+
+- 世代上限（既定7）を超えると最古世代が削除される。
+  破損・改ざん・鍵不一致の世代は復元を拒否し、既存DBは
+  上書きされない。
+- **設定ファイルはバックアップ対象外である。**
+  `edge-config.toml` 等の設定と env ファイル
+  （`/etc/ai-resident/edge.env`）は世代に含まれないため、
+  state dir全体を失うと設定は戻らない。設定・envはDBとは
+  別に、秘密値の保管規則に従って別途保管すること。
+  同意記録はDB内にあるため世代復元で戻る。
 
 ## 記録
 
