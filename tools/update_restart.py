@@ -63,8 +63,35 @@ def _stdout_log(payload: dict) -> None:
     print(json.dumps(payload, ensure_ascii=False), flush=True)
 
 
+def child_environ(environ: Mapping[str, str] | None = None) -> dict:
+    """子プロセスへ渡す環境。PYTHONPATHの相対entryを絶対化する。
+
+    監督は子を install_dir 等、監督自身と異なるcwdで起動しうるため、
+    相対entryのPYTHONPATH（例: ``../ai-resident-shared``）をそのまま
+    継承すると子のcwd基準で解決され、依存が見つからず子が起動直後に
+    落ちる。相対entryは監督自身のcwd基準で絶対化してから渡す
+    （空entryは監督のcwdを指すものとして扱う）。PYTHONPATH未設定は
+    未設定のままにする。
+    """
+    env = dict(os.environ if environ is None else environ)
+    raw = env.get("PYTHONPATH")
+    if raw:
+        entries = []
+        for entry in raw.split(os.pathsep):
+            entries.append(str(Path(entry or ".").expanduser().resolve()))
+        env["PYTHONPATH"] = os.pathsep.join(entries)
+    return env
+
+
 class ServiceProcess:
-    """常駐入口の子プロセス1つの所有者。起動・停止・healthだけを持つ。"""
+    """常駐入口の子プロセス1つの所有者。起動・停止・healthだけを持つ。
+
+    子へ渡す環境は起動のたびに child_environ() で正規化する
+    （environ未指定なら監督の環境を継承しつつ、PYTHONPATHの
+    相対entryだけを監督cwd基準で絶対化する）。呼び出し側が
+    正規化を忘れても、子のcwdが変わるだけで依存解決が壊れる
+    ことはない。
+    """
 
     def __init__(self, argv: list[str], *, cwd: str = "",
                  environ: Mapping[str, str] | None = None,
@@ -92,7 +119,7 @@ class ServiceProcess:
             return self._proc.pid
         self.started_at = time.time()
         self._proc = subprocess.Popen(
-            self.argv, cwd=self.cwd, env=self._environ,
+            self.argv, cwd=self.cwd, env=child_environ(self._environ),
             stdin=subprocess.DEVNULL)
         self._log({"event": "update_restart.child_start",
                    "pid": self._proc.pid, "at": self.started_at})

@@ -6,6 +6,7 @@
 """
 import hashlib
 import json
+import os
 import sys
 import tempfile
 import time
@@ -15,7 +16,9 @@ from pathlib import Path
 from edge.update import UpdateManager
 from edge.update_package import VERSION_MARKER, build_package
 from shared.signing import derive_public_key
-from tools.update_restart import ServiceProcess, apply_update_and_restart
+from tools.update_restart import (ServiceProcess,
+                                  apply_update_and_restart,
+                                  child_environ)
 
 PRIVATE_KEY = hashlib.sha256(
     b"ai-resident-test-only-update-seed").digest()
@@ -159,6 +162,65 @@ class TestUpdateRestart(unittest.TestCase):
                 self.assertTrue(service.running)
             finally:
                 service.stop(timeout_seconds=5.0)
+
+
+class TestChildEnviron(unittest.TestCase):
+    def test_relative_pythonpath_entries_are_absolutized(self):
+        env = child_environ({"PYTHONPATH": os.pathsep.join(
+            ["../ai-resident-shared", ".", "", "/abs/path"]),
+            "OTHER": "kept"})
+        entries = env["PYTHONPATH"].split(os.pathsep)
+        self.assertTrue(all(os.path.isabs(e) for e in entries), entries)
+        self.assertEqual(entries[1], str(Path.cwd().resolve()))
+        self.assertEqual(entries[2], str(Path.cwd().resolve()))
+        self.assertEqual(entries[3], "/abs/path")
+        self.assertEqual(env["OTHER"], "kept")
+
+    def test_unset_pythonpath_is_left_unset(self):
+        self.assertNotIn("PYTHONPATH", child_environ({}))
+
+    def test_relative_pythonpath_child_resolves_deps_from_other_cwd(self):
+        # 監督cwd基準の相対PYTHONPATHで、子を別cwd（install_dir相当）
+        # で起動しても依存が解決できること。継承・明示environの
+        # 両経路でServiceProcess自身が絶対化して渡す。
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            package = work / "deps" / "marker_pkg"
+            package.mkdir(parents=True)
+            (package / "__init__.py").write_text(
+                "VALUE = 42\n", encoding="utf-8")
+            install = root / "install"
+            install.mkdir()
+            argv = [sys.executable, "-c",
+                    "import marker_pkg, sys; "
+                    "sys.exit(0 if marker_pkg.VALUE == 42 else 9)"]
+            old_cwd = os.getcwd()
+            old_pythonpath = os.environ.get("PYTHONPATH")
+            os.chdir(work)
+            os.environ["PYTHONPATH"] = "deps"
+            try:
+                for label, kwargs in (
+                        ("inherit", {}),
+                        ("explicit",
+                         {"environ": dict(os.environ)})):
+                    with self.subTest(label=label):
+                        service = ServiceProcess(
+                            argv, cwd=str(install),
+                            log=lambda _payload: None, **kwargs)
+                        service.start()
+                        deadline = time.time() + 5.0
+                        while (service.running
+                               and time.time() < deadline):
+                            time.sleep(0.05)
+                        self.assertEqual(
+                            service.stop(timeout_seconds=5.0), 0)
+            finally:
+                os.chdir(old_cwd)
+                if old_pythonpath is None:
+                    os.environ.pop("PYTHONPATH", None)
+                else:
+                    os.environ["PYTHONPATH"] = old_pythonpath
 
 
 if __name__ == "__main__":
