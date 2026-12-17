@@ -1,10 +1,12 @@
-"""REST polling取り込み層（暫定実装・判断10未承認）の合成実走。
+"""REST polling取り込み＋REST送信egress（暫定実装・判断10未承認）の合成実走。
 
 127.0.0.1のモックRESTサーバだけで履歴取得→候補抽出→重複排除、
 429即停止と再開、権限不足の可視化、再起動後の最終ID継続、検知
-遅れ計測を実走する。実Discordへの接続・実トークン使用は一切しない
-（テスト用transportはloopback固定、実クライアントはopener注入で
-宛先固定とヘッダだけを確認する）。
+遅れ計測に加え、送信egress（POST /channels/{id}/messages）の
+成功・429停止再開・401/403可視化・dead letter化と整理・polling
+取り込みとの往復1周を実走する。実Discordへの接続・実トークン
+使用は一切しない（テスト用transportはloopback固定、実クライアント
+はopener注入で宛先固定とヘッダだけを確認する）。
 """
 import hashlib
 import json
@@ -15,17 +17,26 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+from dataclasses import replace
+from unittest import mock
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from edge.candidate import CandidateExtractor
+from edge.contracts import Instruction
+from edge.discord_adapter import DiscordTransportError, make_sender
 from edge.discord_live import DiscordRestClient
-from edge.rest_polling import (RestPollingConfig, RestPollingIngestor,
-                               RestResponse, RestTransportError,
+from edge.egress import Egress
+from edge.guard import Guard
+from edge.rest_polling import (RestEgressTransport, RestPollingConfig,
+                               RestPollingIngestor, RestResponse,
+                               RestSessionGate, RestTransportError,
                                normalize_rest_message, snowflake_at)
-from shared.signing import derive_public_key, encode_key
+from integration.dead_letter import DeadLetterOps, DeadLetterStore
+from integration.worker import AckOutbox
+from shared.signing import derive_public_key, encode_key, sign_payload
 from tools.run_service import build_edge_service, check_service
 
 T0 = 1_800_000_000.0
@@ -33,6 +44,7 @@ BOT_ID = "999999999999999999"
 USER_ID = "123456789012345678"
 C1 = "111111111111111111"
 C2 = "222222222222222222"
+DM_CHANNEL = "333333333333333333"
 
 
 def make_message(seq, channel_id, *, author_id=USER_ID, text="hello",
@@ -57,6 +69,10 @@ class MockDiscordState:
     def __init__(self):
         self.messages = {}
         self.forced = {}  # channel_id -> [(status, payload, headers)]
+        self.forced_post = {}  # channel_id -> [(status, payload, headers)]
+        self.posts = []  # (channel_id, payload dict)
+        self.dm_creates = []  # recipient_id
+        self.post_seq = 1000
         self.ignore_after = False
         self.requests = []  # (path, query dict)
         self.lock = threading.Lock()
@@ -64,6 +80,13 @@ class MockDiscordState:
     def add(self, raw):
         with self.lock:
             self.messages.setdefault(raw["channel_id"], []).append(raw)
+
+    def post_count(self, channel_id=None):
+        with self.lock:
+            if channel_id is None:
+                return len(self.posts)
+            return sum(1 for cid, _ in self.posts
+                       if cid == channel_id)
 
     def request_count(self, channel_id=None):
         with self.lock:
@@ -119,6 +142,41 @@ def make_handler(state):
                     return self._send(200, rows)
             return self._send(404, {"code": 0, "message": "not found"})
 
+        def do_POST(self):
+            parsed = urlparse(self.path)
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(
+                self.rfile.read(length).decode("utf-8")) \
+                if length else {}
+            with state.lock:
+                state.requests.append((parsed.path, {}))
+                if parsed.path == "/api/v10/users/@me/channels":
+                    state.dm_creates.append(
+                        str(payload.get("recipient_id", "")))
+                    return self._send(200, {"id": DM_CHANNEL})
+                parts = parsed.path.split("/")
+                if len(parts) == 6 and parts[3] == "channels" \
+                        and parts[5] == "messages":
+                    channel_id = parts[4]
+                    queue = state.forced_post.get(channel_id) or []
+                    if queue:
+                        status, body, headers = queue.pop(0)
+                        state.posts.append((channel_id, payload))
+                        return self._send(status, body, headers)
+                    state.posts.append((channel_id, payload))
+                    state.post_seq += 1
+                    # 投稿は履歴にも現れる（polling往復の確認用）。
+                    raw = make_message(
+                        state.post_seq, channel_id,
+                        author_id=BOT_ID,
+                        text=str(payload.get("content", "")),
+                        created_at=T0 + 40,
+                        bot=True)
+                    state.messages.setdefault(
+                        channel_id, []).append(raw)
+                    return self._send(201, raw)
+            return self._send(404, {"code": 0, "message": "not found"})
+
     return Handler
 
 
@@ -154,6 +212,35 @@ class LocalRestTransport:
             f"/api/v10/channels/{channel_id}/messages"
             f"?limit={limit}&after={after_id}")
 
+    def _post(self, path, payload):
+        request = urllib.request.Request(
+            self._base + path,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Authorization": "Bot test-only-dummy-token",
+                     "Content-Type": "application/json"},
+            method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return RestResponse(
+                    status=response.status,
+                    payload=json.loads(response.read().decode("utf-8")),
+                    headers={k.lower(): v for k, v in
+                             response.headers.items()})
+        except urllib.error.HTTPError as exc:
+            return RestResponse(
+                status=exc.code,
+                payload=json.loads(exc.read().decode("utf-8")),
+                headers={k.lower(): v for k, v in
+                         exc.headers.items()})
+
+    def post_channel_message(self, channel_id, payload):
+        return self._post(
+            f"/api/v10/channels/{channel_id}/messages", payload)
+
+    def create_dm_channel(self, user_id):
+        return self._post("/api/v10/users/@me/channels",
+                          {"recipient_id": user_id})
+
 
 class RestPollingTestCase(unittest.TestCase):
     def setUp(self):
@@ -180,7 +267,7 @@ class RestPollingTestCase(unittest.TestCase):
 
     def make_ingestor(self, channels=(C1,), sink=None,
                       jitter_fn=lambda: 0.5, transport=None,
-                      db_path=None, **config_over):
+                      db_path=None, gate=None, **config_over):
         config = RestPollingConfig(
             channel_ids=tuple(channels), **config_over)
         ingestor = RestPollingIngestor(
@@ -190,7 +277,8 @@ class RestPollingTestCase(unittest.TestCase):
             sink=sink if sink is not None else self.events.append,
             db_path=db_path if db_path is not None else self.db_path,
             log=self.logs.append,
-            jitter_fn=jitter_fn)
+            jitter_fn=jitter_fn,
+            gate=gate)
         self.ingestors.append(ingestor)
         return ingestor
 
@@ -753,6 +841,9 @@ class FakeRestTransport:
     def __init__(self):
         self.messages = []
         self.requests = 0
+        self.posts = []
+        self.dm_creates = []
+        self.forced_posts = []  # RestResponse queue
 
     def get_current_user(self):
         return RestResponse(200, {"id": BOT_ID})
@@ -763,6 +854,19 @@ class FakeRestTransport:
                 if int(m["id"]) > int(after_id)]
         rows.sort(key=lambda m: int(m["id"]), reverse=True)
         return RestResponse(200, rows[:limit])
+
+    def post_channel_message(self, channel_id, payload):
+        self.posts.append((channel_id, payload))
+        if self.forced_posts:
+            return self.forced_posts.pop(0)
+        return RestResponse(201, {
+            "id": str(900000000000000000 + len(self.posts)),
+            "channel_id": channel_id,
+            "content": payload.get("content", "")})
+
+    def create_dm_channel(self, user_id):
+        self.dm_creates.append(user_id)
+        return RestResponse(200, {"id": DM_CHANNEL})
 
 
 class TestRunServiceWiring(unittest.TestCase):
@@ -1005,6 +1109,431 @@ class TestRestPollingEscalationWiring(RestPollingTestCase):
                 self.assertEqual(service._rest_polling_tick(T0),
                                  {"status": "disabled"})
                 self.assertEqual(self._escalation_rows(tmp), [])
+            finally:
+                service.stop()
+
+
+def signed_instruction(key="k1", channel_id=C1, text="synthetic reply",
+                       action="post", reply_to=None,
+                       expires_at=T0 + 86400):
+    base = Instruction(
+        instruction_id=f"i-{key}", idempotency_key=key, action=action,
+        channel_id=channel_id, text=text, expires_at=expires_at,
+        reply_to=reply_to)
+    return replace(base, signature=sign_payload(base.payload(),
+                                                PRIVATE_KEY))
+
+
+class RestEgressTestCase(RestPollingTestCase):
+    """REST送信egress合成実走の共通組み立て（127.0.0.1モックのみ）。"""
+
+    def setUp(self):
+        super().setUp()
+        self.clock = [T0]
+        self.gate = RestSessionGate(self.db_path)
+        self.transport = LocalRestTransport(self.base_url)
+        self.rest_egress = RestEgressTransport(
+            self.transport, gate=self.gate, log=self.logs.append,
+            now_fn=lambda: self.clock[0])
+        self.egress = Egress(
+            derive_public_key(PRIVATE_KEY),
+            sender=make_sender(self.rest_egress), db_path=self.db_path)
+        self.guard = Guard({C1, C2}, max_posts_per_hour=20,
+                           max_consecutive=2)
+
+    def tearDown(self):
+        self.egress.close()
+        self.gate.close()
+        super().tearDown()
+
+    def deliver(self, instruction, now=None):
+        at = self.clock[0] if now is None else now
+        self.clock[0] = at
+        # guard（頻度上限・連続制限・チャンネル許可）を通常経路と
+        # 同じ順で通してから単一egressへ渡す。
+        # 本人DM宛て機械定型文はverify_mechanicalが実経路。
+        verdict = self.guard.verify_mechanical(instruction, at) \
+            if instruction.channel_id.startswith("dm:") \
+            else self.guard.verify(instruction, at)
+        self.assertTrue(verdict.allowed, verdict.reason)
+        ack = self.egress.deliver(instruction, at)
+        if ack.ok and ack.status == "delivered":
+            self.guard.note_posted(
+                instruction.channel_id, at,
+                delivery_key=instruction.idempotency_key)
+        return ack
+
+
+class TestRestEgressSend(RestEgressTestCase):
+    def test_send_success_idempotent_and_payload(self):
+        instruction = signed_instruction(
+            key="rest-egress-key-0000000001", action="reply",
+            reply_to="555000111222333444")
+        ack = self.deliver(instruction, T0)
+        self.assertTrue(ack.ok)
+        self.assertEqual(ack.status, "delivered")
+        self.assertTrue(ack.message_id)
+        self.assertEqual(self.state.post_count(C1), 1)
+        channel_id, payload = self.state.posts[0]
+        self.assertEqual(channel_id, C1)
+        self.assertEqual(payload["content"], "synthetic reply")
+        # 冪等キーはnonceへ25文字切り詰めで渡る（Gatewayと同じ写像）。
+        self.assertEqual(payload["nonce"],
+                         "rest-egress-key-0000000001"[:25])
+        self.assertEqual(payload["message_reference"], {
+            "message_id": "555000111222333444",
+            "channel_id": C1, "fail_if_not_exists": False})
+        # 同じ冪等キーの再提示は二重投稿しない。
+        again = self.egress.deliver(instruction, T0 + 1)
+        self.assertEqual(again.status, "duplicate")
+        self.assertEqual(again.message_id, ack.message_id)
+        self.assertEqual(self.state.post_count(C1), 1)
+        status = self.rest_egress.status(T0 + 1)
+        self.assertEqual(status["sent_total"], 1)
+        self.assertTrue(status["provisional"])
+
+    def test_guard_limits_apply_before_rest_send(self):
+        # 連続投稿制限（max_consecutive=2）はREST送信でも効く。
+        for seq in range(2):
+            ack = self.deliver(
+                signed_instruction(key=f"burst-{seq}"), T0 + seq)
+            self.assertTrue(ack.ok)
+        third = signed_instruction(key="burst-2")
+        verdict = self.guard.verify(third, T0 + 2)
+        self.assertFalse(verdict.allowed)
+        self.assertEqual(verdict.reason, "consecutive_limit")
+        self.assertEqual(self.state.post_count(C1), 2)
+
+    def test_dm_resolution_and_cache(self):
+        ack = self.deliver(
+            signed_instruction(key="dm-1",
+                               channel_id=f"dm:{USER_ID}"), T0)
+        self.assertTrue(ack.ok)
+        self.assertEqual(self.state.dm_creates, [USER_ID])
+        self.assertEqual(self.state.posts[0][0], DM_CHANNEL)
+        # 2通目はDM解決を再実行しない。
+        ack = self.egress.deliver(
+            signed_instruction(key="dm-2",
+                               channel_id=f"dm:{USER_ID}"), T0 + 1)
+        self.assertTrue(ack.ok)
+        self.assertEqual(self.state.dm_creates, [USER_ID])
+        self.assertEqual(self.state.post_count(DM_CHANNEL), 2)
+
+    def test_invalid_channel_never_requests(self):
+        ack = self.egress.deliver(
+            signed_instruction(key="bad-1", channel_id="../users/@me"),
+            T0)
+        self.assertEqual(ack.status, "dead_letter")
+        self.assertEqual(ack.detail, "invalid_channel_id")
+        self.assertEqual(ack.attempts, 1)
+        self.assertEqual(self.state.post_count(), 0)
+
+
+class TestRestEgressRateLimit(RestEgressTestCase):
+    def test_429_immediate_stop_shared_gate_and_resume_via_requeue(self):
+        self.state.forced_post[C1] = [
+            (429, {"retry_after": 120.0}, {})]
+        ack = self.deliver(signed_instruction(key="rl-1"), T0)
+        # 429は即時再試行せず1回でdead letterへ確定する。
+        self.assertEqual(ack.status, "dead_letter")
+        self.assertEqual(ack.detail, "rate_limited")
+        self.assertEqual(ack.attempts, 1)
+        self.assertEqual(self.state.post_count(C1), 1)
+        status = self.rest_egress.status(T0)
+        self.assertTrue(status["rate_limited"])
+        self.assertEqual(status["rate_limited_until"], T0 + 120)
+
+        # 停止中は送信も取り込みもリクエスト自体を行わない。
+        ack = self.deliver(signed_instruction(key="rl-2"), T0 + 30)
+        self.assertEqual(ack.status, "dead_letter")
+        self.assertEqual(ack.detail, "rate_limited")
+        self.assertEqual(self.state.post_count(C1), 1)
+        ingestor = self.make_ingestor(gate=self.gate)
+        before = self.state.request_count()
+        summary = ingestor.poll_once(T0 + 30)
+        self.assertEqual(summary["status"], "rate_limited")
+        self.assertEqual(self.state.request_count(), before)
+
+        # 解除時刻は永続化され、再起動（ゲート再生成）後も止まる。
+        gate2 = RestSessionGate(self.db_path)
+        try:
+            self.assertEqual(gate2.rate_limited_until, T0 + 120)
+        finally:
+            gate2.close()
+
+        # Retry-After経過後はdead letter整理の再送で配送成立する。
+        self.clock[0] = T0 + 121
+        result = self.egress.requeue_dead_letter("rl-1", T0 + 121)
+        self.assertTrue(result["ok"], result)
+        results = self.egress.retry_pending(T0 + 121)
+        self.assertEqual([a.status for a in results], ["delivered"])
+        self.assertEqual(self.state.post_count(C1), 2)
+        # 取り込みも再開する。
+        summary = ingestor.poll_once(T0 + 121)
+        self.assertEqual(summary["status"], "ok")
+
+
+class TestRestEgressAuthAndPermission(RestEgressTestCase):
+    def test_401_stops_all_without_retry(self):
+        self.state.forced_post[C1] = [(401, {"code": 0}, {})]
+        ack = self.deliver(signed_instruction(key="auth-1"), T0)
+        self.assertEqual(ack.status, "dead_letter")
+        self.assertEqual(ack.detail, "unauthorized")
+        self.assertEqual(ack.attempts, 1)
+        status = self.rest_egress.status(T0)
+        self.assertTrue(status["auth_failed"])
+        self.assertEqual(status["auth_failed_reason"], "unauthorized")
+        # 以後は送信も取り込みもリクエストしない（再起動が再開条件）。
+        ack = self.deliver(signed_instruction(key="auth-2"), T0 + 10)
+        self.assertEqual(ack.detail, "unauthorized")
+        self.assertEqual(self.state.post_count(C1), 1)
+        ingestor = self.make_ingestor(gate=self.gate)
+        before = self.state.request_count()
+        summary = ingestor.poll_once(T0 + 10)
+        self.assertEqual(summary["status"], "auth_failed")
+        self.assertEqual(self.state.request_count(), before)
+
+    def test_403_permission_missing_visible_other_channel_continues(self):
+        self.state.forced_post[C1] = [(403, {"code": 50013}, {})]
+        ack = self.deliver(signed_instruction(key="perm-1"), T0)
+        self.assertEqual(ack.status, "dead_letter")
+        self.assertEqual(ack.detail, "missing_permissions")
+        self.assertEqual(ack.attempts, 1)
+        status = self.rest_egress.status(T0)
+        self.assertEqual(status["permission_missing_channels"], [C1])
+        self.assertFalse(status["auth_failed"])
+        # 他チャンネルは続ける。
+        ack = self.deliver(
+            signed_instruction(key="perm-2", channel_id=C2), T0 + 1)
+        self.assertTrue(ack.ok)
+        # 権限回復後の次指示で1回再判定され、状態も解消する。
+        ack = self.deliver(signed_instruction(key="perm-3"), T0 + 2)
+        self.assertTrue(ack.ok)
+        self.assertEqual(
+            self.rest_egress.status(T0 + 2)[
+                "permission_missing_channels"], [])
+
+    def test_5xx_retries_to_limit_then_dead_letter_ops_resend(self):
+        self.state.forced_post[C1] = [(500, {"code": 0}, {})] * 3
+        ack = self.deliver(signed_instruction(key="srv-1"), T0)
+        self.assertEqual(ack.status, "dead_letter")
+        self.assertEqual(ack.detail, "http_500")
+        self.assertEqual(ack.attempts, 3)
+        self.assertEqual(self.state.post_count(C1), 3)
+        records = self.egress.dead_letter_records(T0)
+        self.assertEqual(records[0]["reason_code"], "http_500")
+        # dead letter整理経路（運用者再送→retry_pending）で回復する。
+        outbox = AckOutbox(self.db_path, max_attempts=1)
+        store = DeadLetterStore(self.db_path)
+        try:
+            ops = DeadLetterOps(self.egress, outbox, store)
+            result = ops.resend(
+                "egress", "srv-1", operator="op-a",
+                reason_code="gateway_recovered", now=T0 + 60)
+            self.assertTrue(result["ok"], result)
+            self.clock[0] = T0 + 60
+            results = self.egress.retry_pending(T0 + 60)
+            self.assertEqual([a.status for a in results],
+                             ["delivered"])
+            self.assertEqual(self.state.post_count(C1), 4)
+            self.assertEqual(self.egress.dead_letters(), [])
+        finally:
+            outbox.close()
+            store.close()
+
+
+class TestRestPollingEgressRoundTrip(RestEgressTestCase):
+    def test_polling_ingress_to_rest_egress_one_round(self):
+        candidates = []
+        extractor = CandidateExtractor({C1}, self_author_id=BOT_ID)
+        ingestor = self.make_ingestor(gate=self.gate, sink=lambda e: (
+            candidates.extend(extractor.extract(e))))
+        summary = ingestor.poll_once(T0)
+        self.assertEqual(summary["emitted"], 0)
+        self.state.add(make_message(
+            2, C1, text="mention hello", created_at=T0 + 10,
+            mentions=(BOT_ID,)))
+        summary = ingestor.poll_once(T0 + 30)
+        self.assertEqual(summary["emitted"], 1)
+        self.assertEqual(len(candidates), 1)
+        # 候補への返信をguard→単一egress→REST送信で返す。
+        ack = self.deliver(
+            signed_instruction(key="round-1", action="reply",
+                               reply_to=candidates[0].event_id),
+            T0 + 30)
+        self.assertTrue(ack.ok)
+        self.assertEqual(self.state.post_count(C1), 1)
+        # 自分の投稿が履歴へ現れても候補化されない（往復1周）。
+        summary = ingestor.poll_once(T0 + 60)
+        self.assertEqual(summary["emitted"], 1)
+        self.assertEqual(len(candidates), 1)
+
+
+class TestRestEgressClientBoundary(unittest.TestCase):
+    def test_fixed_host_post_and_dm_and_numeric_validation(self):
+        captured = []
+
+        class FakeResponse:
+            status = 201
+            headers = {}
+
+            def read(self):
+                return b'{"id": "123456789012345678"}'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def opener(request, timeout=None):
+            captured.append({
+                "url": request.full_url,
+                "auth": request.get_header("Authorization"),
+                "method": request.get_method(),
+                "body": json.loads(request.data.decode("utf-8")),
+            })
+            return FakeResponse()
+
+        client = DiscordRestClient(
+            token_env="TEST_DISCORD_TOKEN",
+            environ={"TEST_DISCORD_TOKEN": "test-only-dummy-token"},
+            opener=opener)
+        response = client.post_channel_message(
+            C1, {"content": "synthetic", "nonce": "k1"})
+        self.assertEqual(response.status, 201)
+        self.assertEqual(
+            captured[0]["url"],
+            f"https://discord.com/api/v10/channels/{C1}/messages")
+        self.assertEqual(captured[0]["method"], "POST")
+        self.assertEqual(captured[0]["auth"],
+                         "Bot test-only-dummy-token")
+        self.assertEqual(captured[0]["body"],
+                         {"content": "synthetic", "nonce": "k1"})
+        client.create_dm_channel(USER_ID)
+        self.assertEqual(
+            captured[1]["url"],
+            "https://discord.com/api/v10/users/@me/channels")
+        self.assertEqual(captured[1]["body"],
+                         {"recipient_id": USER_ID})
+        # 数値でないID・本文なしではリクエスト自体を行わない。
+        captured.clear()
+        with self.assertRaises(ValueError):
+            client.post_channel_message(
+                "../users/@me", {"content": "x"})
+        with self.assertRaises(ValueError):
+            client.create_dm_channel("not-a-user")
+        with self.assertRaises(ValueError):
+            client.post_channel_message(C1, {"nonce": "k1"})
+        self.assertEqual(captured, [])
+
+
+class TestRestEgressRunServiceWiring(unittest.TestCase):
+    def test_mock_mode_never_injects_rest_egress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = make_service_config(
+                tmp, rest_polling={"enabled": True,
+                                   "channels": [C1],
+                                   "interval_seconds": 30})
+            status = check_service("edge", config, environ=ENV)
+            self.assertTrue(status["rest_polling_enabled"])
+            self.assertFalse(status["rest_egress_enabled"])
+            self.assertEqual(status["rest_egress_disabled_reason"],
+                             "egress_mode_mock")
+            self.assertEqual(status["rest_egress_transport"],
+                             "mock_sink")
+            transport = FakeRestTransport()
+            service = build_edge_service(
+                config, environ=ENV, log=lambda payload: None,
+                rest_transport=transport)
+            try:
+                self.assertIsNone(service.rest_egress)
+                egress_status = service.rest_polling_status()["egress"]
+                self.assertFalse(egress_status["enabled"])
+                self.assertEqual(egress_status["disabled_reason"],
+                                 "egress_mode_mock")
+                # 単一egressの送信先はモックsinkのままで、RESTへ
+                # 投稿しない（影武者・合成確認の構造保証）。
+                ack = service.egress.deliver(
+                    signed_instruction(
+                        key="mock-1",
+                        expires_at=2_000_000_000.0),
+                    1_900_000_000.0)
+                self.assertTrue(ack.ok)
+                self.assertEqual(transport.posts, [])
+            finally:
+                service.stop()
+
+    def test_default_disabled_keeps_gateway_transport(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = make_service_config(
+                tmp, egress={"mode": "discord"})
+            status = check_service("edge", config, environ=ENV)
+            self.assertFalse(status["rest_egress_enabled"])
+            self.assertEqual(status["rest_egress_disabled_reason"],
+                             "config_disabled")
+            self.assertEqual(status["rest_egress_transport"],
+                             "gateway")
+
+    def test_discord_mode_polling_enabled_switches_sender_to_rest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = make_service_config(
+                tmp, egress={"mode": "discord"},
+                rest_polling={"enabled": True, "channels": [C1],
+                              "interval_seconds": 30})
+            status = check_service("edge", config, environ=ENV)
+            self.assertTrue(status["rest_egress_enabled"])
+            self.assertEqual(status["rest_egress_transport"], "rest")
+            transport = FakeRestTransport()
+            # discord.py未導入環境でも組み立て配線だけを検証する
+            # （startはしない。実接続・実トークン使用なし）。
+            with mock.patch("tools.run_service.HAS_DISCORD", True):
+                service = build_edge_service(
+                    config, environ=ENV, log=lambda payload: None,
+                    rest_transport=transport)
+            try:
+                self.assertIsNotNone(service.rest_egress)
+                self.assertIsNotNone(service.rest_poller)
+                ack = service.egress.deliver(
+                    signed_instruction(
+                        key="wiring-1",
+                        expires_at=2_000_000_000.0),
+                    1_900_000_000.0)
+                self.assertTrue(ack.ok)
+                self.assertEqual(len(transport.posts), 1)
+                self.assertEqual(transport.posts[0][0], C1)
+                egress_status = service.rest_polling_status()["egress"]
+                self.assertTrue(egress_status["enabled"])
+                self.assertEqual(egress_status["sent_total"], 1)
+                metrics = service._rest_egress_metrics()
+                self.assertTrue(metrics["rest_egress_enabled"])
+                self.assertEqual(metrics["rest_egress_sent_total"], 1)
+                # 送信403は取得が成功していても既存
+                # permission_missing escalationで報告される。
+                service._rest_polling_tick(T0)
+                transport.forced_posts.append(
+                    RestResponse(403, {"code": 50013}))
+                ack = service.egress.deliver(
+                    signed_instruction(
+                        key="wiring-403",
+                        expires_at=2_000_000_000.0),
+                    1_900_000_000.0)
+                self.assertEqual(ack.status, "dead_letter")
+                self.assertEqual(ack.detail, "missing_permissions")
+                service._rest_polling_tick(T0 + 30)
+                conn = sqlite3.connect(
+                    str(Path(tmp) / "edge.db"))
+                try:
+                    rows = conn.execute(
+                        "SELECT metadata_json FROM ack_outbox"
+                        " WHERE status = 'edge_escalation'"
+                        " ORDER BY rowid").fetchall()
+                finally:
+                    conn.close()
+                kinds = [(json.loads(r[0])["kind"],
+                           json.loads(r[0])["state"]) for r in rows]
+                self.assertIn(
+                    ("permission_missing", "active"), kinds)
             finally:
                 service.stop()
 

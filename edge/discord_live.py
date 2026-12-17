@@ -2,8 +2,10 @@
 
 責務: Gateway接続、メッセージ受信の正規化、単一egressから注入される
 送信transport、権限preflight用の実測、heartbeat状態、VC接続と
-同意者限定の音声受信境界、REST polling取り込み（edge.rest_polling、
-暫定実装・判断10未承認）向けの読み取り専用REST取得境界だけを持つ。
+同意者限定の音声受信境界、REST polling取り込み＋REST送信egress
+（edge.rest_polling、暫定実装・判断10未承認）向けのREST送受信境界
+だけを持つ。REST送信は単一egressのsender（RestEgressTransport）
+経由でのみ呼ばれ、ここから直接投稿判断はしない。
 候補抽出・同意記録・guard・
 配送台帳は既存モジュールの所有であり、ここはその公開APIへ渡す形へ
 写すだけである。送信はegress経由でしか呼ばれない前提を崩さない。
@@ -192,9 +194,9 @@ def check_bot_session(
          "portal_login_needed": False}, 0)
 
 
-# REST polling取り込み（edge.rest_polling、暫定実装・判断10未承認）の
-# 実REST取得もこの接続境界だけが行う。宛先はcheck_bot_sessionと同じ
-# 理由で固定し、設定・引数で差し替え可能にしない（トークンを任意
+# REST polling取り込み＋REST送信egress（edge.rest_polling、暫定実装・
+# 判断10未承認）の実REST送受信もこの接続境界だけが行う。宛先は
+# check_bot_sessionと同じ理由で固定し、設定・引数で差し替え可能にしない（トークンを任意
 # ホストへ送る経路を作らない）。openerはテスト注入用であり、宛先
 # URLの差し替えには使えない。
 DISCORD_API_BASE = "https://discord.com/api/v10"
@@ -225,11 +227,13 @@ def _rest_transport_reason(exc: BaseException) -> str:
 
 
 class DiscordRestClient:
-    """REST履歴取得の実transport。読み取り専用で投稿はしない。
+    """REST履歴取得とREST送信egressの実transport（暫定実装）。
 
-    トークンは環境変数名だけを保持し、実値は取得のたびに環境から
-    読んでその場で使う。ファイル・コード・ログへ実値を書かない。
-    チャンネルID・カーソルIDは数値snowflakeだけを受け付け、検証を
+    投稿は単一egressへ注入されたRestEgressTransportからだけ呼ばれ、
+    本クラス単体では投稿判断をしない。トークンは環境変数名だけを
+    保持し、実値は送受信のたびに環境から読んでその場で使う。
+    ファイル・コード・ログへ実値を書かない。チャンネルID・
+    カーソルID・ユーザーIDは数値snowflakeだけを受け付け、検証を
     通らない入力ではリクエスト自体を行わない。
     """
 
@@ -255,12 +259,18 @@ class DiscordRestClient:
             raise ValueError(f"{label} must be a numeric Discord id")
         return text
 
-    def _get(self, path: str) -> RestResponse:
+    def _request(self, method: str, path: str,
+                 payload: dict | None = None) -> RestResponse:
+        data = None
+        headers = {"Authorization": f"Bot {self._read_token()}",
+                   "User-Agent": "ai-resident-edge/1.0"}
+        if payload is not None:
+            data = json.dumps(payload, ensure_ascii=False).encode(
+                "utf-8")
+            headers["Content-Type"] = "application/json"
         request = urllib.request.Request(
-            DISCORD_API_BASE + path,
-            headers={"Authorization": f"Bot {self._read_token()}",
-                     "User-Agent": "ai-resident-edge/1.0"},
-            method="GET")
+            DISCORD_API_BASE + path, data=data,
+            headers=headers, method=method)
         open_request = self._opener or urllib.request.build_opener(
             _NoRedirectHandler()).open
         try:
@@ -290,16 +300,34 @@ class DiscordRestClient:
                             headers=headers)
 
     def get_current_user(self) -> RestResponse:
-        return self._get("/users/@me")
+        return self._request("GET", "/users/@me")
 
     def get_channel_messages(self, channel_id: str, *, after_id: str,
                              limit: int) -> RestResponse:
         channel = self._numeric_id(channel_id, "channel_id")
         after = self._numeric_id(after_id, "after_id")
         bounded = max(1, min(100, int(limit)))
-        return self._get(
+        return self._request(
+            "GET",
             f"/channels/{channel}/messages"
             f"?limit={bounded}&after={after}")
+
+    def post_channel_message(self, channel_id: str,
+                             payload: dict) -> RestResponse:
+        """POST /channels/{id}/messages（単一egress経由でのみ）。"""
+        channel = self._numeric_id(channel_id, "channel_id")
+        if not isinstance(payload, dict) \
+                or not isinstance(payload.get("content"), str):
+            raise ValueError(
+                "post_channel_message payload must carry content")
+        return self._request(
+            "POST", f"/channels/{channel}/messages", payload)
+
+    def create_dm_channel(self, user_id: str) -> RestResponse:
+        """本人DM宛先の解決（POST /users/@me/channels）。"""
+        user = self._numeric_id(user_id, "user_id")
+        return self._request(
+            "POST", "/users/@me/channels", {"recipient_id": user})
 
 
 def build_intents():

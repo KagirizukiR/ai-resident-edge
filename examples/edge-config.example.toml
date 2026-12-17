@@ -46,11 +46,17 @@ guild_id = "333333333333333333"
 adult_role_id = "444444444444444444"
 discord_token = "env:AI_RESIDENT_DISCORD_TOKEN"
 
-# REST polling取り込み（暫定実装・判断10未承認、既定は無効）。
-# enabled=true を明示した時だけ、対象チャンネル履歴をRESTで一定
-# 間隔取得して候補抽出へ渡し、Gateway on_messageのテキスト
-# 取り込みを止める（同意案内チャンネルの明示操作はGateway経路に
-# 残る）。送信は従来どおりであり、本経路は読み取り専用。判断10が
+# REST polling取り込み＋REST送信egress（暫定実装・判断10未承認、
+# 既定は無効）。enabled=true を明示した時だけ、対象チャンネル
+# 履歴をRESTで一定間隔取得して候補抽出へ渡し、Gateway on_message
+# のテキスト取り込みを止める（同意案内チャンネルの明示操作は
+# Gateway経路に残る）。送信も、[edge.egress] mode="discord" の
+# 実送信モードでは単一egressのsenderがREST送信
+# （POST /channels/{id}/messages）へ切り替わる。署名検証・冪等
+# キー・guard（頻度上限・連続投稿制限）・dead letter整理は既存
+# 経路のままで、429停止・認証失敗停止は取り込みと送信で共有
+# する。mode="mock"／"shadow" では投稿しないため送信はモック
+# sinkのまま。Gateway経路への戻しは enabled=false のみ。判断10が
 # 承認されるまで実Discordへ接続して運用しないこと。
 # channels省略時はkind="text"の全チャンネル。同意案内チャンネルは
 # 含められない。intervalは5秒以上かつ検知遅れ上限以下。

@@ -1,7 +1,12 @@
 """edge.egress: Discordへの唯一の送信経路。
 
 責務: 署名付き指示だけを受け取り、冪等キーで二重投稿を防ぎ、
-失敗時はbackoff記録とdead letterで後続を止めない。
+失敗時はbackoff記録とdead letterで後続を止めない。senderが
+retryable=False（401/403・Retry-After待ちの429等、即時再試行が
+有害な失敗）を返した時は試行上限まで叩かず1回でdead letterへ
+確定させる。再送はdead letter整理経路を通す。dead letterの
+理由はsender例外のreason_code（列挙コード）があればそれを、
+無ければ例外型名を残す（自由文・本文は残さない）。
 実送信は注入された sender 関数（MVPではモック）に委ねる。
 署名なし・冪等キーなしの指示は送信できない。
 所有state: outbox（配送台帳・冪等キー・dead letter）。
@@ -237,7 +242,13 @@ class Egress:
                 self._persist_locked(instruction, ack, now)
                 return ack
             except Exception as exc:  # 配送失敗は台帳へ記録して続ける
-                last_error = type(exc).__name__
+                last_error = str(
+                    getattr(exc, "reason_code", "") or "") \
+                    or type(exc).__name__
+                if getattr(exc, "retryable", True) is False:
+                    # 即時再試行が有害な失敗（認証・権限・
+                    # Retry-After待ち等）は上限まで叩かない。
+                    break
         ack = Ack(False, instruction.idempotency_key, "dead_letter",
                   last_error, attempts)
         self._persist_locked(instruction, ack, now)

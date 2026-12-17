@@ -109,16 +109,23 @@ Edgeが持つ秘密は顧客トークンとBotトークンだけであり、署�
 （shared.configが機械拒否する）、実値はログ・heartbeat・モックsinkへ
 出さない。ログはJSON行で、本文・トークンを含めない。
 
-REST polling取り込み（``edge.rest_polling``、**暫定実装・判断10
-未承認**）もこの入口が組み立てる: 既定は無効であり、
-``edge.rest_polling.enabled = true`` を明示した時だけ、対象
-チャンネル履歴をRESTで一定間隔取得してGateway経路と同じ
+REST polling取り込み＋REST送信egress（``edge.rest_polling``、
+**暫定実装・判断10未承認**）もこの入口が組み立てる: 既定は無効
+であり、``edge.rest_polling.enabled = true`` を明示した時だけ、
+対象チャンネル履歴をRESTで一定間隔取得してGateway経路と同じ
 ``_route_event``（候補抽出以降を共有）へ流す。有効時はGateway
 on_messageのテキスト取り込みを止めて二重取り込みを防ぎ、同意
 案内チャンネルの明示操作だけはGateway経路に残す。送信（egress）
-は従来どおりGateway transport／モックsinkであり、本経路は
-読み取り専用である。判断10が承認されるまで実Discordへ接続して
-運用してはならない。
+も、実送信モード（``edge.egress.mode = "discord"``）では単一
+egressのsenderをGateway transportからREST送信
+（POST /channels/{id}/messages）へ切り替える。署名検証・冪等
+キー・guard（頻度上限・連続投稿制限）・dead letter整理は既存
+経路をそのまま通し、429停止・認証失敗停止は取り込みと送信で
+共有ゲートが所有する。mock／shadowでは投稿しない構造保証を
+崩さないためsenderはモックsinkのままであり、REST送信は注入
+しない。Gateway経路への戻しは ``edge.rest_polling.enabled =
+false`` の設定切替のみである。判断10が承認されるまで実Discord
+へ接続して運用してはならない。
 
 Core側の入口は tools.run_core_service に分離してあり、Edge配布物
 には入らない。
@@ -154,7 +161,8 @@ from edge.discord_live import (HAS_DISCORD, ConsentVoiceBuffer,
                                DiscordLiveAdapter, DiscordLiveConfig,
                                DiscordRestClient)
 from edge.rest_polling import (PROVISIONAL, PROVISIONAL_DECISION,
-                               RestPollingConfig, RestPollingIngestor)
+                               RestEgressTransport, RestPollingConfig,
+                               RestPollingIngestor, RestSessionGate)
 from edge.egress import Egress
 from edge.guard import Guard
 from edge.memory import MEMORY_KIND_VOICE_TRANSCRIPT, MemoryStore
@@ -640,6 +648,28 @@ def _rest_polling_settings(config: dict, egress: dict,
     return settings
 
 
+def _rest_egress_decision(rest_polling: dict, egress: dict) -> dict:
+    """REST送信egressを使うかの決定（暫定実装・判断10未承認）。
+
+    polling有効かつ実送信モード（egress.mode=discord）の時だけ
+    単一egressのsenderをRESTへ切り替える。mock／shadowでは
+    投稿しない構造保証を優先し、モックsinkのままにする。
+    """
+    enabled = bool(rest_polling["enabled"]
+                   and egress["mode"] == "discord")
+    if enabled:
+        reason = ""
+    elif not rest_polling["requested_enabled"]:
+        reason = "config_disabled"
+    elif rest_polling["disabled_reason"]:
+        reason = rest_polling["disabled_reason"]
+    else:
+        reason = f"egress_mode_{egress['mode']}"
+    return {"enabled": enabled, "disabled_reason": reason,
+            "transport": "rest" if enabled else
+            "gateway" if egress["mode"] == "discord" else "mock_sink"}
+
+
 def check_service(role: str, config: dict,
                   environ: Mapping[str, str] | None = None) -> dict:
     """Edge起動前チェック。秘密の実値は結果へ含めない。"""
@@ -723,6 +753,10 @@ def check_service(role: str, config: dict,
         "rest_polling_provisional": rest_polling["provisional"],
         "rest_polling_provisional_decision":
             rest_polling["provisional_decision"],
+        # REST送信egress（暫定実装）。polling有効かつ実送信
+        # モードの時だけ単一egressのsenderがRESTへ切り替わる。
+        **{f"rest_egress_{key}": value for key, value in
+           _rest_egress_decision(rest_polling, egress).items()},
         **check_database(db_path),
     }
     return result
@@ -877,6 +911,29 @@ class EdgeService:
         # polling異常escalationの初回状態同期済みkind（第285波）。
         self._rest_polling_escalation_primed: set[str] = set()
         self._injected_rest_transport = rest_transport
+        # REST送信egress（暫定実装・判断10未承認、第288波）。
+        # polling有効かつ実送信モードの時だけ単一egressのsenderを
+        # RESTへ切り替える。取り込みと送信は同じ実transportと
+        # 停止ゲート（429・認証失敗）を共有する。mock／shadowでは
+        # REST送信transport自体を組み立てず、senderはsinkのまま。
+        self.rest_egress_decision = _rest_egress_decision(
+            self.rest_polling_settings, self.egress_settings)
+        self.rest_egress_enabled = bool(
+            self.rest_egress_decision["enabled"])
+        self._rest_transport = None
+        self._rest_gate: RestSessionGate | None = None
+        self.rest_egress: RestEgressTransport | None = None
+        if self.rest_polling_enabled:
+            self._rest_transport = rest_transport \
+                if rest_transport is not None else DiscordRestClient(
+                    token_env=self.egress_settings[
+                        "discord_token_env"],
+                    environ=env)
+            self._rest_gate = RestSessionGate(self.db_path)
+            if self.rest_egress_enabled:
+                self.rest_egress = RestEgressTransport(
+                    self._rest_transport, gate=self._rest_gate,
+                    log=self._log)
         self._gateway_ingest_suppressed = 0
         self.periodic_generator: PeriodicGenerator | None = None
         self._notes_counts = {"ticks": 0, "delivered": 0,
@@ -924,7 +981,9 @@ class EdgeService:
             client_key_file=conn_cfg.get("client_key_file") or None)
 
         # egress送信先。discord実接続はlive adapterのtransportだけを
-        # 単一egressへ注入する。mockはローカルsinkだけへ書く。
+        # 単一egressへ注入する。REST polling有効時は同じ単一egressの
+        # senderをREST送信へ切り替える（暫定実装）。mockはローカル
+        # sinkだけへ書く。
         self._live_adapter: DiscordLiveAdapter | None = None
         self._mock_sink: _MockSink | None = None
         self._pipeline: EventPipeline | None = None
@@ -956,10 +1015,15 @@ class EdgeService:
                 on_consent_event=self._on_consent_event)
             if self.egress_mode == "shadow":
                 # 実transportを注入しない。生成結果はsink記録だけ。
+                # REST polling有効でもREST送信は注入しない。
                 sink_path = self.egress_settings["mock_sink_path"] \
                     or str(db_dir / "mock-egress.jsonl")
                 self._mock_sink = _MockSink(sink_path)
                 sender = self._mock_sink
+            elif self.rest_egress is not None:
+                # REST送信egress（暫定実装）。単一egress・guard・
+                # 冪等キー・dead letter整理は既存経路のまま。
+                sender = make_sender(self.rest_egress)
             else:
                 sender = make_sender(self._live_adapter.transport())
         else:
@@ -1140,12 +1204,8 @@ class EdgeService:
         # 実REST取得はDiscord接続境界（DiscordRestClient）だけ。
         if self.rest_polling_enabled:
             polling = self.rest_polling_settings
-            transport = self._injected_rest_transport \
-                if self._injected_rest_transport is not None \
-                else DiscordRestClient(
-                    token_env=self.egress_settings[
-                        "discord_token_env"],
-                    environ=env)
+            # 実transportと停止ゲートはREST送信egressと共有する。
+            transport = self._rest_transport
             self.rest_poller = RestPollingIngestor(
                 RestPollingConfig(
                     channel_ids=tuple(polling["channels"]),
@@ -1169,7 +1229,8 @@ class EdgeService:
                 transport=transport,
                 sink=self._route_event,
                 db_path=self.db_path,
-                log=self._log)
+                log=self._log,
+                gate=self._rest_gate)
         self.pending_worker = PendingWorker(
             adapter=self.adapter, egress=self.egress,
             ack_outbox=self.ack_outbox, ack_transport=self.core_client,
@@ -1231,6 +1292,7 @@ class EdgeService:
             # REST polling（暫定実装）。件数・状態のスカラーだけを
             # heartbeatへ載せ、チャンネルID・本文は含めない。
             **self._rest_polling_metrics(),
+            **self._rest_egress_metrics(),
             # 資源計測（cpu_percent/rss_mb、スカラー値のみ）。
             # 計測失敗時は欄自体が無い＝欠落。0では埋めない。
             **self._resources.sample(),
@@ -1264,6 +1326,22 @@ class EdgeService:
                    ["consecutive_errors"]]),
             "rest_polling_max_detection_delay_seconds":
                 max(delays) if delays else None,
+        }
+
+    def _rest_egress_metrics(self) -> dict:
+        """REST送信egressのスカラーだけをheartbeatへ載せる。"""
+        if self.rest_egress is None:
+            return {"rest_egress_enabled": False}
+        status = self.rest_egress.status()
+        return {
+            "rest_egress_enabled": True,
+            "rest_egress_sent_total": status["sent_total"],
+            "rest_egress_failed_total": status["failed_total"],
+            "rest_egress_blocked_total": status["blocked_total"],
+            "rest_egress_rate_limited": status["rate_limited"],
+            "rest_egress_auth_failed": status["auth_failed"],
+            "rest_egress_permission_missing_channels": len(
+                status["permission_missing_channels"]),
         }
 
     def status(self) -> dict:
@@ -2073,8 +2151,18 @@ class EdgeService:
             status["fetch_unavailable_channels"]
             or status["self_fetch_backoff"]["fetch_unavailable"])
         if summary.get("status") == "ok":
+            # 権限不足は取得（403/404）とREST送信（403/404）の
+            # どちらで踏んでも既存permission_missingで報告する。
+            # 送信側の解消は同チャンネルへの送信成功で観測する。
+            egress_missing = []
+            if self.rest_egress is not None:
+                egress_status = self.rest_egress.status(now)
+                egress_missing = (
+                    egress_status["permission_missing_channels"]
+                    + egress_status["channel_not_found_channels"])
             report("permission_missing",
-                   bool(status["permission_missing_channels"]),
+                   bool(status["permission_missing_channels"]
+                        or egress_missing),
                    "permission_missing")
             over_limit = int(summary.get("over_limit") or 0) > 0
             if int(summary.get("polled_channels") or 0) > 0 \
@@ -2116,6 +2204,21 @@ class EdgeService:
         }
         if self.rest_poller is not None:
             status.update(self.rest_poller.status(now))
+        # REST送信egress（暫定実装）。401/403・429停止・送信件数を
+        # 本文なしで可視化する。無効時は理由だけを出す。
+        if self.rest_egress is not None:
+            status["egress"] = {
+                "enabled": True, "disabled_reason": "",
+                **self.rest_egress.status(now)}
+        else:
+            status["egress"] = {
+                "enabled": False,
+                "disabled_reason":
+                    self.rest_egress_decision["disabled_reason"],
+                "transport": self.rest_egress_decision["transport"],
+                "provisional": PROVISIONAL,
+                "provisional_decision": PROVISIONAL_DECISION,
+            }
         return status
 
     # -- 常駐タスク ------------------------------------------------------
@@ -2392,7 +2495,11 @@ class EdgeService:
                 "detail": "REST polling取り込みは暫定実装（判断10"
                           "未承認）。Gatewayテキスト取り込みは止め、"
                           "同意案内チャンネルの明示操作だけGateway"
-                          "経路に残す。",
+                          "経路に残す。実送信モードでは単一egressの"
+                          "送信もRESTへ切り替える。",
+                "egress_transport":
+                    self.rest_egress_decision["transport"],
+                "rest_egress_enabled": self.rest_egress_enabled,
                 "channels": self.rest_polling_settings["channels"],
                 "interval_seconds":
                     self.rest_polling_settings["interval_seconds"],
@@ -2541,6 +2648,8 @@ class EdgeService:
             closers.append(self.periodic_generator.close)
         if self.rest_poller is not None:
             closers.append(self.rest_poller.close)
+        if self._rest_gate is not None:
+            closers.append(self._rest_gate.close)
         for closer in closers:
             try:
                 closer()

@@ -13,13 +13,22 @@ from .contracts import Instruction
 
 
 class DiscordTransportError(Exception):
-    """transport側の失敗。再試行可否と待機秒を持つ。"""
+    """transport側の失敗。再試行可否と待機秒・理由コードを持つ。
+
+    retryable は単一egressの即時再試行ループで再試行してよいか。
+    Retry-After待ちが要る429や401/403等は False とし、egressは
+    その場でdead letterへ確定させる（再送はdead letter整理経路）。
+    reason_code は列挙的な理由コードだけを持ち、自由文・本文は
+    含めない。egressがdead letterの理由として台帳へ残す。
+    """
 
     def __init__(self, message: str, *, retryable: bool = True,
-                 retry_after_seconds: float = 0.0) -> None:
+                 retry_after_seconds: float = 0.0,
+                 reason_code: str = "") -> None:
         super().__init__(message)
         self.retryable = retryable
         self.retry_after_seconds = retry_after_seconds
+        self.reason_code = str(reason_code or "")
 
 
 @dataclass(frozen=True)

@@ -1,4 +1,4 @@
-"""edge.rest_polling: Discord REST polling取り込み層（暫定実装）。
+"""edge.rest_polling: Discord REST polling取り込み＋送信egress層（暫定実装）。
 
 【暫定実装・判断10未承認】本モジュールは「REST polling可・検知遅れ
 上限は現行維持」という判断10の推奨案に基づく暫定実装であり、採用
@@ -8,9 +8,17 @@ Discordへ接続して運用してはならない（合成モックでの実走�
 
 責務: 対象チャンネルのメッセージ履歴をRESTで一定間隔取得し、新規分
 だけを既存の候補抽出入力形（normalize_gateway_eventと同形）へ写して
-sink（常駐入口の _route_event）へ渡す。Gateway経路（discord_liveの
-on_message）とは取り込み境界で切替可能であり、候補抽出・機械検知・
-guard・egress・SQL記憶の所有は既存モジュールのまま変えない。本文は
+sink（常駐入口の _route_event）へ渡す。あわせて送信側も、polling
+有効かつ実送信モードの時だけ単一egressへ注入されるREST送信
+transport（RestEgressTransport、POST /channels/{id}/messages）を
+持つ（第288波）。送信は単一egressのsenderとしてだけ呼ばれ、
+署名検証・冪等キー・guard（頻度上限・連続投稿制限）・dead letter
+整理は既存経路をそのまま通る。mock/shadowでは常駐入口がこの
+transportを注入しないため投稿経路自体が存在しない。Gateway経路
+（discord_liveのon_message／DiscordLiveTransport）とは設定
+``edge.rest_polling.enabled`` の切替だけで往復でき、候補抽出・
+機械検知・guard・egress・SQL記憶の所有は既存モジュールのまま
+変えない。本文は
 Edge SQL正本（edge.memory）の規律に従い、ここでは永続化しない。
 Coreへ渡るのは既存経路の最小文脈だけであり、本モジュールはCoreへ
 直接何も送らない。429停止・認証失敗・検知遅れ上限超過・権限不足の
@@ -28,9 +36,16 @@ permission_missing再利用）でCore台帳へ報告する（第285波）。
 - 検知遅れの集計（件数・合計・最大・直近・上限超過件数）
 - rate limit停止の解除時刻（再起動しても即再開して叩かないため）
 
-ネットワーク能力は持たない。実REST送信はDiscord接続境界
+ネットワーク能力は持たない。実REST送受信はDiscord接続境界
 （edge.discord_live.DiscordRestClient）だけが行い、ここは注入された
 transportの向こう側を呼ぶだけである（egress_scanの単一境界を守る）。
+429停止と認証失敗停止は取り込みと送信で共有するセッションゲート
+（RestSessionGate）が所有し、どちらで踏んでも両経路が即停止する。
+429の解除時刻は永続化して再起動後も即再開して叩かない。認証失敗は
+polling従来どおりメモリだけに持ち、再開はトークン差し替え後の
+再起動だけである。送信失敗の最終処分は既存egress意味論どおり
+dead letterであり、再送はdead letter整理経路（再送操作→
+retry_pending）を通す。
 
 検知遅れ上限の既定600秒は現行の影武者判定上限
 （core側 ops.shadow.MAX_DETECTION_DELAY_SECONDS）と同値であり、
@@ -49,7 +64,9 @@ from typing import Callable, Protocol
 
 from shared.storage import connect, migrate
 
-from .discord_adapter import normalize_gateway_event
+from .discord_adapter import (DiscordSendRequest, DiscordSendResult,
+                              DiscordTransportError,
+                              normalize_gateway_event)
 
 # 暫定実装であることの機械可読な印。ログ・statusへそのまま出す。
 PROVISIONAL = True
@@ -112,6 +129,13 @@ class RestTransport(Protocol):
 
     def get_channel_messages(self, channel_id: str, *, after_id: str,
                              limit: int) -> RestResponse:
+        ...
+
+    def post_channel_message(self, channel_id: str,
+                             payload: dict) -> RestResponse:
+        ...
+
+    def create_dm_channel(self, user_id: str) -> RestResponse:
         ...
 
 
@@ -309,6 +333,105 @@ _CHANNEL_COLUMNS = (
 )
 
 
+def _retry_after_seconds(response: RestResponse) -> float:
+    """429応答からRetry-After秒数を読む（payload優先、欠落は既定）。"""
+    candidates = []
+    if isinstance(response.payload, dict):
+        candidates.append(response.payload.get("retry_after"))
+    headers = response.headers or {}
+    candidates.append(headers.get("retry-after"))
+    candidates.append(headers.get("x-ratelimit-reset-after"))
+    for candidate in candidates:
+        try:
+            value = float(candidate)
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            return min(value, _MAX_RATE_LIMIT_STOP_SECONDS)
+    return _DEFAULT_RATE_LIMIT_STOP_SECONDS
+
+
+class RestSessionGate:
+    """REST取り込みと送信で共有する停止ゲート（暫定実装）。
+
+    429（即全停止・Retry-After経過で再開）と認証失敗（401/@me403、
+    再開はトークン差し替え後の再起動だけ）を一箇所で所有する。
+    どちらか一方の経路で踏んでも、もう一方もリクエスト自体を
+    行わない。429解除時刻だけを同一edge.dbのrest_polling_globalへ
+    永続化し、再起動しても解除前に叩かない。認証失敗はpolling
+    従来どおりメモリだけに持つ（再起動が再開条件そのもの）。
+    """
+
+    def __init__(self, db_path: str | None = None) -> None:
+        self._lock = threading.Lock()
+        self._rate_limited_until = 0.0
+        self._auth_failed = False
+        self._auth_failed_reason = ""
+        self._conn = connect(db_path) if db_path else None
+        if self._conn is not None:
+            with self._lock:
+                migrate(self._conn, _MIGRATIONS,
+                        namespace="edge.rest_polling")
+                row = self._conn.execute(
+                    "SELECT value FROM rest_polling_global"
+                    " WHERE key = 'rate_limited_until'").fetchone()
+                if row is not None:
+                    try:
+                        self._rate_limited_until = float(row[0] or 0.0)
+                    except (TypeError, ValueError):
+                        self._rate_limited_until = 0.0
+
+    @property
+    def rate_limited_until(self) -> float:
+        with self._lock:
+            return self._rate_limited_until
+
+    @property
+    def auth_failed(self) -> bool:
+        with self._lock:
+            return self._auth_failed
+
+    @property
+    def auth_failed_reason(self) -> str:
+        with self._lock:
+            return self._auth_failed_reason
+
+    def rate_limit_remaining(self, now: float) -> float:
+        with self._lock:
+            return max(0.0, self._rate_limited_until - float(now))
+
+    def enter_rate_limit(self, response: RestResponse,
+                         now: float) -> float:
+        """429で即停止する。戻り値はRetry-After待ち秒数。"""
+        wait = _retry_after_seconds(response)
+        with self._lock:
+            self._rate_limited_until = max(
+                self._rate_limited_until, float(now) + wait)
+            if self._conn is not None:
+                self._conn.execute(
+                    "INSERT INTO rest_polling_global"
+                    " (key, value, updated_at)"
+                    " VALUES ('rate_limited_until', ?, ?)"
+                    " ON CONFLICT(key) DO UPDATE SET"
+                    " value = excluded.value,"
+                    " updated_at = excluded.updated_at",
+                    (repr(float(self._rate_limited_until)),
+                     float(now)))
+                self._conn.commit()
+        return wait
+
+    def enter_auth_failed(self, reason_code: str) -> None:
+        with self._lock:
+            self._auth_failed = True
+            self._auth_failed_reason = str(reason_code)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+
+
 class RestPollingIngestor:
     """REST polling取り込み層（暫定実装・判断10未承認）。
 
@@ -325,7 +448,8 @@ class RestPollingIngestor:
                  db_path: str | None = None,
                  log: Callable[[dict], None] | None = None,
                  now_fn: Callable[[], float] = time.time,
-                 jitter_fn: Callable[[], float] = random.random
+                 jitter_fn: Callable[[], float] = random.random,
+                 gate: RestSessionGate | None = None
                  ) -> None:
         self._config = config
         self._transport = transport
@@ -339,9 +463,11 @@ class RestPollingIngestor:
             for cid in config.channel_ids}
         self._seen: dict[str, None] = {}
         self._self_author_id = str(config.self_author_id or "")
-        self._auth_failed = False
-        self._auth_failed_reason = ""
-        self._rate_limited_until = 0.0
+        # 429・認証失敗の停止は送信egressと共有するゲートが所有する
+        # （第288波）。未注入時は自前で作り、従来どおり単独で止まる。
+        self._owns_gate = gate is None
+        self._gate = gate if gate is not None else RestSessionGate(
+            db_path)
         self._global_next_allowed_at = 0.0
         self._global_consecutive_errors = 0
         self._global_error_since = 0.0
@@ -383,7 +509,6 @@ class RestPollingIngestor:
             except (TypeError, ValueError):
                 return 0.0
 
-        self._rate_limited_until = _float("rate_limited_until")
         # @me取得失敗の全域バックオフも再起動で継続する（第286波）。
         self._global_next_allowed_at = _float(
             "self_fetch_next_allowed_at")
@@ -439,23 +564,14 @@ class RestPollingIngestor:
             "self_fetch_error_reason",
             str(self._global_error_reason), now)
 
-    def _persist_rate_limit_locked(self, now: float) -> None:
-        if self._conn is None:
-            return
-        self._conn.execute(
-            "INSERT INTO rest_polling_global (key, value, updated_at)"
-            " VALUES ('rate_limited_until', ?, ?)"
-            " ON CONFLICT(key) DO UPDATE SET"
-            " value = excluded.value,"
-            " updated_at = excluded.updated_at",
-            (repr(float(self._rate_limited_until)), float(now)))
-        self._conn.commit()
 
     def close(self) -> None:
         with self._lock:
             if self._conn is not None:
                 self._conn.close()
                 self._conn = None
+        if self._owns_gate:
+            self._gate.close()
 
     # -- 状態表示 ------------------------------------------------------
     def status(self, now: float | None = None) -> dict:
@@ -521,10 +637,10 @@ class RestPollingIngestor:
                 "interval_seconds": float(
                     self._config.interval_seconds),
                 "poll_cycles": self._poll_cycles,
-                "auth_failed": self._auth_failed,
-                "auth_failed_reason": self._auth_failed_reason,
-                "rate_limited": self._rate_limited_until > at,
-                "rate_limited_until": self._rate_limited_until,
+                "auth_failed": self._gate.auth_failed,
+                "auth_failed_reason": self._gate.auth_failed_reason,
+                "rate_limited": self._gate.rate_limited_until > at,
+                "rate_limited_until": self._gate.rate_limited_until,
                 "self_author_id_present": bool(self._self_author_id),
                 "permission_missing_channels": missing,
                 "error_channels": error_channels,
@@ -562,35 +678,16 @@ class RestPollingIngestor:
         except Exception:
             pass  # ログ失敗で取り込みを止めない
 
-    @staticmethod
-    def _retry_after_seconds(response: RestResponse) -> float:
-        candidates = []
-        if isinstance(response.payload, dict):
-            candidates.append(response.payload.get("retry_after"))
-        headers = response.headers or {}
-        candidates.append(headers.get("retry-after"))
-        candidates.append(headers.get("x-ratelimit-reset-after"))
-        for candidate in candidates:
-            try:
-                value = float(candidate)
-            except (TypeError, ValueError):
-                continue
-            if value > 0:
-                return min(value, _MAX_RATE_LIMIT_STOP_SECONDS)
-        return _DEFAULT_RATE_LIMIT_STOP_SECONDS
 
     def _enter_rate_limit_locked(self, response: RestResponse,
                                  now: float, channel_id: str) -> float:
         """429で即停止する。再開条件は retry_after 経過後の次周期。"""
-        wait = self._retry_after_seconds(response)
-        self._rate_limited_until = max(
-            self._rate_limited_until, float(now) + wait)
-        self._persist_rate_limit_locked(now)
+        wait = self._gate.enter_rate_limit(response, now)
         self._emit_log({
             "event": "edge.rest_polling.rate_limited",
             "channel_id": channel_id,
             "retry_after_seconds": wait,
-            "resume_at": self._rate_limited_until,
+            "resume_at": self._gate.rate_limited_until,
             "provisional": PROVISIONAL,
             "at": float(now)})
         return wait
@@ -753,12 +850,12 @@ class RestPollingIngestor:
             return False
         if response.status in (401, 403):
             self._clear_global_error_locked(now)
-            self._auth_failed = True
-            self._auth_failed_reason = (
+            self._gate.enter_auth_failed(
                 "unauthorized" if response.status == 401
                 else "forbidden")
             summary["status"] = "auth_failed"
-            summary["auth_failed_reason"] = self._auth_failed_reason
+            summary["auth_failed_reason"] = \
+                self._gate.auth_failed_reason
             self._emit_log({
                 "event": "edge.rest_polling.auth_failed",
                 "http_status": response.status,
@@ -813,20 +910,35 @@ class RestPollingIngestor:
         }
         with self._lock:
             self._poll_cycles += 1
-            if self._auth_failed:
+            if self._gate.auth_failed:
                 summary["status"] = "auth_failed"
                 summary["auth_failed_reason"] = \
-                    self._auth_failed_reason
+                    self._gate.auth_failed_reason
                 return summary
-            if self._rate_limited_until > at:
+            if self._gate.rate_limited_until > at:
                 summary["status"] = "rate_limited"
                 summary["retry_after_seconds"] = \
-                    self._rate_limited_until - at
-                summary["resume_at"] = self._rate_limited_until
+                    self._gate.rate_limited_until - at
+                summary["resume_at"] = self._gate.rate_limited_until
                 return summary
             if not self._ensure_self_id_locked(at, summary):
                 return summary
             for cid in self._config.channel_ids:
+                if self._gate.auth_failed:
+                    # sink経由の送信egressで認証失敗が確定した。
+                    # 以後の取得も行わず即停止する（共有ゲート）。
+                    summary["status"] = "auth_failed"
+                    summary["auth_failed_reason"] = \
+                        self._gate.auth_failed_reason
+                    break
+                if self._gate.rate_limited_until > at:
+                    # sink経由の送信egressで429停止が確定した。
+                    summary["status"] = "rate_limited"
+                    summary["retry_after_seconds"] = \
+                        self._gate.rate_limited_until - at
+                    summary["resume_at"] = \
+                        self._gate.rate_limited_until
+                    break
                 state = self._channels[cid]
                 if state.next_allowed_at > at:
                     summary["skipped_channels"] += 1
@@ -898,21 +1010,22 @@ class RestPollingIngestor:
                     response, now, state.channel_id)
                 self._set_status_locked(
                     state, "rate_limited", "rate_limited", now)
-                state.next_allowed_at = self._rate_limited_until
+                state.next_allowed_at = \
+                    self._gate.rate_limited_until
                 summary["status"] = "rate_limited"
                 summary["retry_after_seconds"] = wait
-                summary["resume_at"] = self._rate_limited_until
+                summary["resume_at"] = \
+                    self._gate.rate_limited_until
                 self._persist_channel_locked(state, now)
                 return True
             if response.status == 401:
                 self._clear_error_locked(state)
-                self._auth_failed = True
-                self._auth_failed_reason = "unauthorized"
+                self._gate.enter_auth_failed("unauthorized")
                 self._set_status_locked(
                     state, "auth_failed", "unauthorized", now)
                 summary["status"] = "auth_failed"
                 summary["auth_failed_reason"] = \
-                    self._auth_failed_reason
+                    self._gate.auth_failed_reason
                 self._emit_log({
                     "event": "edge.rest_polling.auth_failed",
                     "channel_id": state.channel_id,
@@ -1054,6 +1167,310 @@ class RestPollingIngestor:
             self._seen.pop(next(iter(self._seen)))
 
 
+class RestEgressTransport:
+    """REST送信transport（暫定実装・判断10未承認、第288波）。
+
+    単一egressへ make_sender 経由で注入される送信先であり、
+    DiscordTransport面（send_message）だけを持つ。ここへ来る前に
+    署名検証・冪等キー台帳・guard（頻度上限・連続投稿制限・
+    チャンネル許可・kill switch）は既存経路で済んでおり、本層は
+    POST /channels/{id}/messages への写像と失敗分類だけを行う。
+    本人DM（dm:<user_id>）はGateway transportと同じ宛先契約で、
+    POST /users/@me/channels でDMチャンネルを解決してから送る
+    （解決結果はメモリにだけ保持する）。
+
+    失敗意味論（既存egress／pollingと揃える）:
+    - 429: 共有ゲートで即全停止し、Retry-After経過まで取り込み・
+      送信ともリクエスト自体を行わない。指示はdead letterとなり、
+      再開後の再送はdead letter整理経路を通す（即時再試行で
+      rate limitを叩き続けないため retryable=False）。
+    - 401: 認証失敗として共有ゲートで全停止し、再開はトークン
+      差し替え後の再起動だけ。指示はdead letter（unauthorized）。
+    - 403/404: そのチャンネルだけ権限不足／不明として可視化し、
+      指示はdead letter。他チャンネルは続ける。送信はguardの
+      頻度上限で有界であり、各指示は短い期限を持つため、polling
+      の再確認待ちで送信自体を止めず、次指示で1回だけ再判定する。
+    - 5xx・通信失敗: retryable=Trueで既存egressの試行上限まで
+      即時再試行し、尽きればdead letter（Gateway経路と同じ）。
+    - その他4xx・不正応答・宛先不正: 即時再試行せずdead letter。
+    """
+
+    def __init__(self, transport: RestTransport, *,
+                 gate: RestSessionGate | None = None,
+                 db_path: str | None = None,
+                 log: Callable[[dict], None] | None = None,
+                 now_fn: Callable[[], float] = time.time) -> None:
+        self._transport = transport
+        self._owns_gate = gate is None
+        self._gate = gate if gate is not None else RestSessionGate(
+            db_path)
+        self._log = log
+        self._now_fn = now_fn
+        self._lock = threading.Lock()
+        self._sent_total = 0
+        self._failed_total = 0
+        self._blocked_total = 0
+        self._last_reason_code = ""
+        self._last_at = 0.0
+        # channel_id -> (status, reason_code, since)
+        self._channel_issues: dict[str, tuple[str, str, float]] = {}
+        self._dm_channels: dict[str, str] = {}
+
+    # -- 状態表示 ------------------------------------------------------
+    def status(self, now: float | None = None) -> dict:
+        """本文・宛先本文なしの状態。401/403はここで可視化する。"""
+        at = float(self._now_fn() if now is None else now)
+        with self._lock:
+            issues = dict(self._channel_issues)
+            sent, failed, blocked = (self._sent_total,
+                                     self._failed_total,
+                                     self._blocked_total)
+            last_reason, last_at = self._last_reason_code, self._last_at
+        return {
+            "provisional": PROVISIONAL,
+            "provisional_decision": PROVISIONAL_DECISION,
+            "transport": "rest",
+            "sent_total": sent,
+            "failed_total": failed,
+            "blocked_total": blocked,
+            "auth_failed": self._gate.auth_failed,
+            "auth_failed_reason": self._gate.auth_failed_reason,
+            "rate_limited": self._gate.rate_limited_until > at,
+            "rate_limited_until": self._gate.rate_limited_until,
+            "permission_missing_channels": sorted(
+                cid for cid, (status, _r, _s) in issues.items()
+                if status == "permission_missing"),
+            "channel_not_found_channels": sorted(
+                cid for cid, (status, _r, _s) in issues.items()
+                if status == "channel_not_found"),
+            "channel_issues": [
+                {"channel_id": cid, "status": status,
+                 "reason_code": reason, "since": since}
+                for cid, (status, reason, since)
+                in sorted(issues.items())],
+            "last_reason_code": last_reason,
+            "last_at": last_at,
+        }
+
+    def close(self) -> None:
+        if self._owns_gate:
+            self._gate.close()
+
+    # -- 内部 ----------------------------------------------------------
+    def _emit_log(self, payload: dict) -> None:
+        if self._log is None:
+            return
+        try:
+            self._log(payload)
+        except Exception:
+            pass  # ログ失敗で送信を止めない
+
+    def _record_failure(self, reason_code: str, now: float, *,
+                        blocked: bool = False) -> None:
+        with self._lock:
+            self._failed_total += 1
+            if blocked:
+                self._blocked_total += 1
+            self._last_reason_code = str(reason_code)
+            self._last_at = float(now)
+
+    @staticmethod
+    def _numeric_id(value: str) -> str:
+        text = str(value or "")
+        return text if text.isdigit() and len(text) <= 25 else ""
+
+    def _gate_error(self, now: float) -> DiscordTransportError | None:
+        """停止ゲート中なら、リクエストせずに返す失敗を作る。"""
+        if self._gate.auth_failed:
+            reason = self._gate.auth_failed_reason or "unauthorized"
+            self._record_failure(reason, now, blocked=True)
+            return DiscordTransportError(
+                f"discord rest egress auth failed: {reason}",
+                retryable=False, reason_code=reason)
+        remaining = self._gate.rate_limit_remaining(now)
+        if remaining > 0:
+            self._record_failure("rate_limited", now, blocked=True)
+            return DiscordTransportError(
+                "discord rest egress rate limited",
+                retryable=False, retry_after_seconds=remaining,
+                reason_code="rate_limited")
+        return None
+
+    def _response_error(self, response: RestResponse, *,
+                        channel_id: str, now: float,
+                        dm_resolution: bool = False
+                        ) -> DiscordTransportError:
+        """非成功応答を既存意味論へ分類する（本文は残さない）。"""
+        status = int(response.status)
+        code = None
+        if isinstance(response.payload, dict):
+            code = response.payload.get("code")
+        if status == 429:
+            wait = self._gate.enter_rate_limit(response, now)
+            self._record_failure("rate_limited", now)
+            self._emit_log({
+                "event": "edge.rest_egress.rate_limited",
+                "channel_id": channel_id,
+                "retry_after_seconds": wait,
+                "resume_at": self._gate.rate_limited_until,
+                "provisional": PROVISIONAL,
+                "at": float(now)})
+            return DiscordTransportError(
+                "discord rest egress rate limited",
+                retryable=False, retry_after_seconds=wait,
+                reason_code="rate_limited")
+        if status == 401:
+            self._gate.enter_auth_failed("unauthorized")
+            self._record_failure("unauthorized", now)
+            self._emit_log({
+                "event": "edge.rest_egress.auth_failed",
+                "channel_id": channel_id,
+                "http_status": 401,
+                "provisional": PROVISIONAL,
+                "at": float(now)})
+            return DiscordTransportError(
+                "discord rest egress unauthorized",
+                retryable=False, reason_code="unauthorized")
+        if status == 403 and not dm_resolution:
+            reason = _API_ERROR_REASONS.get(code, "missing_permissions")
+            with self._lock:
+                self._channel_issues[channel_id] = (
+                    "permission_missing", reason, float(now))
+            self._record_failure(reason, now)
+            self._emit_log({
+                "event": "edge.rest_egress.permission_missing",
+                "channel_id": channel_id,
+                "reason_code": reason,
+                "provisional": PROVISIONAL,
+                "at": float(now)})
+            return DiscordTransportError(
+                "discord rest egress permission missing",
+                retryable=False, reason_code=reason)
+        if status == 404 and not dm_resolution:
+            reason = _API_ERROR_REASONS.get(code, "unknown_channel")
+            with self._lock:
+                self._channel_issues[channel_id] = (
+                    "channel_not_found", reason, float(now))
+            self._record_failure(reason, now)
+            return DiscordTransportError(
+                "discord rest egress channel not found",
+                retryable=False, reason_code=reason)
+        reason = f"http_{status}"
+        self._record_failure(reason, now)
+        return DiscordTransportError(
+            f"discord rest egress rejected status={status}",
+            retryable=status >= 500, reason_code=reason)
+
+    def _call(self, fn, *, channel_id: str, now: float,
+              dm_resolution: bool = False) -> RestResponse:
+        """transport呼び出し。成功応答だけを返し、失敗は分類して投げる。"""
+        try:
+            response = fn()
+        except RestTransportError as exc:
+            reason = str(getattr(exc, "reason_code", "")
+                         or "transport_error")
+            self._record_failure(reason, now)
+            raise DiscordTransportError(
+                f"discord rest egress transport error: {reason}",
+                retryable=reason != "discord_token_unset",
+                reason_code=reason) from exc
+        except Exception as exc:
+            self._record_failure("transport_error", now)
+            raise DiscordTransportError(
+                "discord rest egress transport error: "
+                f"{type(exc).__name__}",
+                retryable=True, reason_code="transport_error") from exc
+        if int(response.status) not in (200, 201):
+            raise self._response_error(
+                response, channel_id=channel_id, now=now,
+                dm_resolution=dm_resolution)
+        return response
+
+    def _resolve_channel(self, channel_id: str,
+                         now: float) -> str:
+        """宛先を数値チャンネルIDへ解決する。dm: はDM解決を通す。"""
+        if channel_id.startswith("dm:"):
+            user_id = self._numeric_id(channel_id[3:])
+            if not user_id:
+                self._record_failure("invalid_channel_id", now)
+                raise DiscordTransportError(
+                    "discord rest egress invalid dm user id",
+                    retryable=False, reason_code="invalid_channel_id")
+            with self._lock:
+                cached = self._dm_channels.get(user_id, "")
+            if cached:
+                return cached
+            response = self._call(
+                lambda: self._transport.create_dm_channel(user_id),
+                channel_id=channel_id, now=now, dm_resolution=True)
+            resolved = ""
+            if isinstance(response.payload, dict):
+                resolved = self._numeric_id(
+                    str(response.payload.get("id", "") or ""))
+            if not resolved:
+                self._record_failure("invalid_response", now)
+                raise DiscordTransportError(
+                    "discord rest egress dm resolution failed",
+                    retryable=False, reason_code="invalid_response")
+            with self._lock:
+                self._dm_channels[user_id] = resolved
+            return resolved
+        numeric = self._numeric_id(channel_id)
+        if not numeric:
+            self._record_failure("invalid_channel_id", now)
+            raise DiscordTransportError(
+                "discord rest egress invalid channel id",
+                retryable=False, reason_code="invalid_channel_id")
+        return numeric
+
+    # -- DiscordTransport面 ---------------------------------------------
+    def send_message(self, request: DiscordSendRequest
+                     ) -> DiscordSendResult:
+        now = float(self._now_fn())
+        gate_error = self._gate_error(now)
+        if gate_error is not None:
+            raise gate_error
+        channel_id = self._resolve_channel(
+            str(request.channel_id), now)
+        # DM解決で429/401を踏んだ場合も、投稿リクエストは行わない。
+        gate_error = self._gate_error(now)
+        if gate_error is not None:
+            raise gate_error
+        payload: dict = {"content": request.content}
+        if request.nonce:
+            # Discordのnonceは最大25文字。冪等キーを切り詰めて渡す
+            # （Gateway transportと同じ写像。二重投稿防止の正本は
+            # 単一egressの冪等キー台帳である）。
+            payload["nonce"] = str(request.nonce)[:25]
+        if request.reply_to_message_id:
+            payload["message_reference"] = {
+                "message_id": str(request.reply_to_message_id),
+                "channel_id": channel_id,
+                "fail_if_not_exists": False,
+            }
+        response = self._call(
+            lambda: self._transport.post_channel_message(
+                channel_id, payload),
+            channel_id=channel_id, now=now)
+        message_id = ""
+        if isinstance(response.payload, dict):
+            message_id = str(response.payload.get("id", "") or "")
+        if not message_id:
+            # 投稿が成立したか確定できない応答では即時再試行しない
+            # （二重投稿防止）。dead letter整理で扱う。
+            self._record_failure("invalid_response", now)
+            raise DiscordTransportError(
+                "discord rest egress invalid response",
+                retryable=False, reason_code="invalid_response")
+        with self._lock:
+            self._sent_total += 1
+            self._channel_issues.pop(channel_id, None)
+            self._last_reason_code = ""
+            self._last_at = float(now)
+        return DiscordSendResult(message_id=message_id,
+                                 channel_id=channel_id)
+
+
 __all__ = [
     "DEFAULT_DETECTION_DELAY_LIMIT_SECONDS",
     "DEFAULT_ERROR_BACKOFF_BASE_SECONDS",
@@ -1062,8 +1479,10 @@ __all__ = [
     "DEFAULT_INTERVAL_SECONDS",
     "PROVISIONAL",
     "PROVISIONAL_DECISION",
+    "RestEgressTransport",
     "RestPollingConfig",
     "RestPollingIngestor",
+    "RestSessionGate",
     "RestResponse",
     "RestTransport",
     "RestTransportError",
