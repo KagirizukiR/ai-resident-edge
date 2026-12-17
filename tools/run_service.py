@@ -145,6 +145,7 @@ from edge.transcribe_local import (FasterWhisperBackend, LocalTranscriber,
                                    pcm16_stereo_48k_to_mono_16k)
 from edge.voice import VOICE_CONSENT_SCOPE, VoicePipeline, VoiceSegment
 from integration.adapter import IntegrationAdapter
+from integration.dead_letter import DeadLetterOps, DeadLetterStore
 from integration.event_pipeline import EventPipeline
 from integration.notes import PeriodicGenerator
 from integration.pinned_lane import PinnedConfirmationLane
@@ -791,6 +792,15 @@ class EdgeService:
         # へ預ける。記録可否はCore側単一設定が決める。
         self.escalation_reporter = EdgeEscalationReporter(
             self.ack_outbox.enqueue_edge_escalation)
+        # dead letter整理経路（第274波）。pending墓標・整理監査は
+        # 同一DBの専用テーブル、整理操作はdead_letter_ops経由
+        # （運用者明示操作は整理CLI tools.dead_letter_ops）。
+        # 整理で滞留が0になればreporter経由でresolved報告が預け
+        # られ、CLI整理分はPendingWorker観測が拾う。
+        self.dead_letter_store = DeadLetterStore(self.db_path)
+        self.dead_letter_ops = DeadLetterOps(
+            self.egress, self.ack_outbox, self.dead_letter_store,
+            reporter=self.escalation_reporter)
         self._gateway_ever_connected = False
         self._started_at: float | None = None
         # 活動時刻・連続投稿数の永続化（同一edge.dbの別テーブル）。
@@ -807,7 +817,8 @@ class EdgeService:
             activity_store=self.activity_state,
             activity_log=self._log,
             decision_report_sink=self.ack_outbox.enqueue_shadow_decision,
-            escalation_reporter=self.escalation_reporter)
+            escalation_reporter=self.escalation_reporter,
+            dead_letter_store=self.dead_letter_store)
         self.pipeline = EventPipeline(
             self.adapter, on_result=self._on_result)
         self._pipeline = self.pipeline
@@ -996,6 +1007,9 @@ class EdgeService:
             "decision_ledger_failures":
                 self.decision_ledger_failures,
             "edge_escalation": self.escalation_reporter.status(),
+            # dead letter滞留要約（種別・件数・最古時刻・理由
+            # コードのみ。本文・宛先・対象キーは含めない）。
+            "dead_letter": self.dead_letter_ops.summary(time.time()),
             "shadow_decision_report_failures": (
                 self.adapter.shadow_decision_report_failures
                 + (self.periodic_generator
@@ -2068,7 +2082,8 @@ class EdgeService:
         status["pipeline_stopped"] = pipeline_stopped
         closers = [self.extractor.close, self.memory.close,
                    self.consent.close, self.egress.close,
-                   self.ack_outbox.close, self.pinned_registry.close,
+                   self.ack_outbox.close, self.dead_letter_store.close,
+                   self.pinned_registry.close,
                    self.pinned_delivery.close_db]
         if self.consent_flow is not None:
             closers.append(self.consent_flow.close)

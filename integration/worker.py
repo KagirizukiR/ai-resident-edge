@@ -69,6 +69,15 @@ class AckOutbox:
                 # JSONで持ち、本文・宛先・回答者は入れない。
                 "ALTER TABLE ack_outbox ADD COLUMN"
                 " metadata_json TEXT NOT NULL DEFAULT ''",
+            ]), (3, [
+                # dead letter整理（第274波）の再送上限・間隔と
+                # 滞留開始時刻（一覧の最古時刻判定用）。
+                "ALTER TABLE ack_outbox ADD COLUMN requeue_count"
+                " INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE ack_outbox ADD COLUMN last_requeue_at"
+                " REAL NOT NULL DEFAULT 0",
+                "ALTER TABLE ack_outbox ADD COLUMN dead_letter_at"
+                " REAL NOT NULL DEFAULT 0",
             ])], namespace="integration.ack_outbox")
 
     def enqueue(self, request_id: str, ok: bool, status: str,
@@ -145,11 +154,78 @@ class AckOutbox:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT request_id, ok, status, attempts, send_attempts,"
-                " last_error FROM ack_outbox WHERE state = 'dead_letter'"
+                " last_error, dead_letter_at, next_attempt_at,"
+                " requeue_count FROM ack_outbox"
+                " WHERE state = 'dead_letter'"
+                " ORDER BY dead_letter_at, rowid"
             ).fetchall()
         return [{"request_id": r[0], "ok": bool(r[1]), "status": r[2],
                  "attempts": int(r[3]), "send_attempts": int(r[4]),
-                 "last_error": r[5]} for r in rows]
+                 "last_error": r[5],
+                 # 移行前に滞留した分はdead_letter_atが0のため、
+                 # dead letter化時に書いたnext_attempt_atで代用する。
+                 "dead_letter_at": float(r[6] or r[7] or 0.0),
+                 "requeue_count": int(r[8] or 0)} for r in rows]
+
+    def requeue_dead_letter(
+            self, request_id: str, now: float, *,
+            max_requeues: int = 3,
+            min_interval_seconds: float = 60.0) -> dict:
+        """dead letter ackを同じrequest_idのままpendingへ戻す。
+
+        実送信は既存の flush が行う。request_idが主キーのまま
+        変わらないため、Core側で二重に数えられることはない
+        （事象報告・判断報告も同じ冪等キーで届く）。再送回数
+        上限と最小間隔を超えた分は拒否する。
+        戻り値: {"ok": bool, "code": 理由コード}
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT state, requeue_count, last_requeue_at"
+                " FROM ack_outbox WHERE request_id = ?",
+                (request_id,)).fetchone()
+            if row is None:
+                return {"ok": False, "code": "not_found"}
+            if row[0] != "dead_letter":
+                return {"ok": False, "code": "not_dead_letter"}
+            if int(row[1] or 0) >= int(max_requeues):
+                return {"ok": False, "code": "requeue_limit"}
+            last = float(row[2] or 0.0)
+            if last > 0 and now - last < float(min_interval_seconds):
+                return {"ok": False, "code": "requeue_too_soon"}
+            self._conn.execute(
+                "UPDATE ack_outbox SET state = 'pending',"
+                " send_attempts = 0, next_attempt_at = ?,"
+                " requeue_count = requeue_count + 1,"
+                " last_requeue_at = ?, dead_letter_at = 0"
+                " WHERE request_id = ? AND state = 'dead_letter'",
+                (float(now), float(now), request_id))
+            self._conn.commit()
+            return {"ok": True, "code": "requeued"}
+
+    def discard_dead_letter(self, request_id: str,
+                            now: float) -> dict:
+        """dead letter ackを破棄する。metadataも消去し墓標だけ残す。
+
+        request_idの墓標（state=discarded）を保持するため、同じ
+        ackが再enqueueされても主キー衝突で復活しない。
+        戻り値: {"ok": bool, "code": 理由コード}
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT state FROM ack_outbox WHERE request_id = ?",
+                (request_id,)).fetchone()
+            if row is None:
+                return {"ok": False, "code": "not_found"}
+            if row[0] != "dead_letter":
+                return {"ok": False, "code": "not_dead_letter"}
+            self._conn.execute(
+                "UPDATE ack_outbox SET state = 'discarded',"
+                " metadata_json = '', next_attempt_at = ?"
+                " WHERE request_id = ? AND state = 'dead_letter'",
+                (float(now), request_id))
+            self._conn.commit()
+            return {"ok": True, "code": "discarded"}
 
     def flush(self, transport: AckTransport, now: float) -> AckFlushResult:
         """期限が来たackを送る。失敗はbackoff、上限でdead letter。"""
@@ -180,7 +256,8 @@ class AckOutbox:
                     self._update(request_id, state="dead_letter",
                                  send_attempts=send_attempts,
                                  next_attempt_at=float(now),
-                                 last_error=type(exc).__name__)
+                                 last_error=type(exc).__name__,
+                                 dead_letter_at=float(now))
                     dead += 1
                 else:
                     next_at = float(now) + self._backoff_base * (
@@ -199,14 +276,23 @@ class AckOutbox:
                               dead_lettered=dead)
 
     def _update(self, request_id: str, *, state: str, send_attempts: int,
-                next_attempt_at: float, last_error: str) -> None:
+                next_attempt_at: float, last_error: str,
+                dead_letter_at: float | None = None) -> None:
         with self._lock:
-            self._conn.execute(
-                "UPDATE ack_outbox SET state = ?, send_attempts = ?,"
-                " next_attempt_at = ?, last_error = ?"
-                " WHERE request_id = ?",
-                (state, send_attempts, next_attempt_at, last_error,
-                 request_id))
+            if dead_letter_at is None:
+                self._conn.execute(
+                    "UPDATE ack_outbox SET state = ?, send_attempts = ?,"
+                    " next_attempt_at = ?, last_error = ?"
+                    " WHERE request_id = ?",
+                    (state, send_attempts, next_attempt_at, last_error,
+                     request_id))
+            else:
+                self._conn.execute(
+                    "UPDATE ack_outbox SET state = ?, send_attempts = ?,"
+                    " next_attempt_at = ?, last_error = ?,"
+                    " dead_letter_at = ? WHERE request_id = ?",
+                    (state, send_attempts, next_attempt_at, last_error,
+                     float(dead_letter_at), request_id))
             self._conn.commit()
 
     def close(self) -> None:
@@ -246,6 +332,25 @@ class EdgeEscalationReporter:
         active=False（解消）は理由を問わず "recovered" として
         報告する。報告を預けたら True。
         """
+        return self._report(kind, active, reason_code, now,
+                            transition_only=True)
+
+    def report_state(self, kind: str, active: bool, reason_code: str,
+                     now: float) -> bool:
+        """遷移でなくても現在状態を1回報告する（第274波）。
+
+        用途は再起動直後のdead_letter_backlog照合だけである。
+        停止中に整理CLIで滞留を解消した場合、reporterのメモリ
+        状態は消えているため遷移としては観測できず、Core側の
+        未解消escalationが残り続ける。滞留0を明示報告すれば
+        Coreは解消を記録し、未追跡ならduplicateとして捨てる
+        （第273波のCore側重複排除）ため、誤って解消を作らない。
+        """
+        return self._report(kind, active, reason_code, now,
+                            transition_only=False)
+
+    def _report(self, kind: str, active: bool, reason_code: str,
+                now: float, *, transition_only: bool) -> bool:
         state = "active" if active else "resolved"
         reason = str(reason_code or "") if active else \
             EDGE_ESCALATION_RESOLVED_REASON
@@ -256,7 +361,7 @@ class EdgeEscalationReporter:
                      EDGE_ESCALATION_REASON_CODES[kind]):
                 self.report_failures += 1
                 return False
-            if active == (kind in self._active):
+            if transition_only and active == (kind in self._active):
                 return False  # 遷移なし（継続・未発生の解消）
             self._seq += 1
             event_id = (f"{kind}:{state}:"
@@ -307,6 +412,8 @@ class PendingWorker:
         # 結果から core_unavailable / dead_letter_backlog の
         # 状態遷移を観測する。未注入なら従来どおり報告しない。
         self._escalation_reporter = escalation_reporter
+        # 起動後最初の滞留観測で1回だけ照合報告する（第274波）。
+        self._backlog_reconciled = False
 
     def run_once(self, now: float) -> dict:
         pending_results = self._adapter.retry_pending(now)
@@ -372,6 +479,16 @@ class PendingWorker:
                 len(self._egress.dead_letters())
                 + len(self._ack_outbox.dead_letters())
                 + len(self._adapter.pending_dead_letters()))
+            if not self._backlog_reconciled:
+                self._backlog_reconciled = True
+                if backlog == 0 and "dead_letter_backlog" not in \
+                        reporter.active_kinds():
+                    # 停止中に整理されて解消した滞留のescalationを
+                    # Core側で閉じるための照合報告（未追跡なら
+                    # Coreがduplicateとして捨てる）。
+                    reporter.report_state(
+                        "dead_letter_backlog", False, "recovered", now)
+                    return
             reporter.observe("dead_letter_backlog", backlog > 0,
                              "dead_letter_backlog", now)
         except Exception:

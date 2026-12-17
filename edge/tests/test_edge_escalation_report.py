@@ -122,8 +122,10 @@ class TestAdapterAndWorkerObservation(unittest.TestCase):
         worker.run_once(NOW + 3)  # ack flush成功=到達実証
         self.assertEqual(reporter.active_kinds(), [])
         # active報告はworkerのack flushで送信済み、解消報告だけが
-        # outboxに残る。預けた報告は合計2件（発生・解消）。
-        self.assertEqual(reporter.reports_enqueued, 2)
+        # outboxに残る。預けた報告は合計3件（発生・解消＋第274波の
+        # 起動後初回dead_letter_backlog照合resolved。滞留0のため
+        # Core側ではduplicateとして捨てられる）。
+        self.assertEqual(reporter.reports_enqueued, 3)
         kinds = [(m["kind"], m["state"])
                  for _r, _s, m in queued_reports(outbox)
                  if m]

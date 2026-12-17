@@ -9,6 +9,13 @@ db_path指定時はSQLiteへ永続化し、再起動後も二重投稿防止と
 dead letter・未配送outboxが残る。
 公開API: deliver(instruction, now) -> Ack / status(idempotency_key)
          / dead_letters() / pending_outbox() / retry_pending(now)
+dead letter整理（第274波）: dead_letter_records()（メタデータのみ）
+/ requeue_dead_letter(key, now)（冪等キー維持でpendingへ戻す。
+期限切れ指示は署名対象のexpires_atをEdgeで延ばせないため拒否し、
+破棄へ回す。再送回数上限と最小間隔あり）/ discard_dead_letter
+(key, now)（本文を消去し冪等キーの墓標だけ残す）。整理CLI等の
+別プロセスが同じDBを整理した分は、dead_letters / retry_pending
+等の観測時点で取り込む（常駐側の滞留件数が古いまま残らない）。
 status の Ack.delivered_at は outbox の配送成立時刻であり、配送
 直後落下の活動計上照合（edge.activity_state）が前後判定に使う。
 """
@@ -44,7 +51,19 @@ _MIGRATIONS = [(1, [
     # 配送先メッセージID。確認質問への返信（reply_to）を候補へ
     # 一意に照合するために保持する（本文ではない）。
     "ALTER TABLE outbox ADD COLUMN message_id TEXT NOT NULL DEFAULT ''",
+]), (3, [
+    # dead letter整理（第274波）の再送上限・間隔判定用。
+    "ALTER TABLE outbox ADD COLUMN requeue_count"
+    " INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE outbox ADD COLUMN last_requeue_at"
+    " REAL NOT NULL DEFAULT 0",
 ])]
+
+# dead letter再送の既定上限・最小間隔。運用者操作でも無制限に
+# 再送を繰り返して配送先を叩かないための機械的上限であり、
+# 整理経路（integration.dead_letter）が明示して渡す。
+DEFAULT_MAX_REQUEUES = 3
+DEFAULT_MIN_REQUEUE_INTERVAL_SECONDS = 60.0
 
 
 class Egress:
@@ -64,6 +83,10 @@ class Egress:
         self._dead: list[Instruction] = []
         self._pending: dict[str, Instruction] = {}
         self._next_attempt_at: dict[str, float] = {}
+        # dead letter整理用の写し（DB接続時はDBが正本）。
+        self._dead_at: dict[str, float] = {}
+        self._requeue_count: dict[str, int] = {}
+        self._last_requeue_at: dict[str, float] = {}
         self._lock = threading.Lock()
         self._conn = connect(db_path) if db_path else None
         if self._conn is not None:
@@ -75,27 +98,46 @@ class Egress:
     def _load_locked(self) -> None:
         assert self._conn is not None
         for row in self._conn.execute(
-                "SELECT instruction_json, status, detail, attempts,"
-                " next_attempt_at, message_id, updated_at FROM outbox"):
-            instruction = Instruction(**json.loads(row[0]))
-            ack = Ack(row[1] == "delivered", instruction.idempotency_key,
-                      row[1], row[2], int(row[3]),
-                      message_id=str(row[5] or ""),
-                      delivered_at=float(row[6] or 0.0)
-                      if row[1] == "delivered" else 0.0)
+                "SELECT idempotency_key, instruction_json, status,"
+                " detail, attempts, next_attempt_at, message_id,"
+                " updated_at, requeue_count, last_requeue_at"
+                " FROM outbox"):
+            key = str(row[0])
+            self._requeue_count[key] = int(row[8] or 0)
+            self._last_requeue_at[key] = float(row[9] or 0.0)
+            if row[2] == "discarded":
+                # 破棄済みは本文を消去済みで墓標だけが残る。
+                # 冪等キーは保持し、同じ指示の再投稿を防ぐ。
+                self._ledger[key] = Ack(False, key, "discarded",
+                                        row[3], int(row[4]))
+                continue
+            instruction = Instruction(**json.loads(row[1]))
+            ack = Ack(row[2] == "delivered", instruction.idempotency_key,
+                      row[2], row[3], int(row[4]),
+                      message_id=str(row[6] or ""),
+                      delivered_at=float(row[7] or 0.0)
+                      if row[2] == "delivered" else 0.0)
             self._ledger[instruction.idempotency_key] = ack
-            if row[1] == "dead_letter":
+            if row[2] == "dead_letter":
                 self._dead.append(instruction)
-            elif row[1] in ("pending", "retry"):
+                self._dead_at[key] = float(row[7] or 0.0)
+            elif row[2] in ("pending", "retry"):
                 self._pending[instruction.idempotency_key] = instruction
                 self._next_attempt_at[instruction.idempotency_key] = \
-                    float(row[4])
+                    float(row[5])
 
     def _persist_locked(self, instruction: Instruction, ack: Ack,
                         now: float) -> None:
         if ack.status == "dead_letter":
             if instruction not in self._dead:
                 self._dead.append(instruction)
+            self._dead_at[instruction.idempotency_key] = float(now)
+            self._pending.pop(instruction.idempotency_key, None)
+        elif ack.status == "discarded":
+            self._dead = [i for i in self._dead
+                          if i.idempotency_key
+                          != instruction.idempotency_key]
+            self._dead_at.pop(instruction.idempotency_key, None)
             self._pending.pop(instruction.idempotency_key, None)
         elif ack.status in ("pending", "retry"):
             self._pending[instruction.idempotency_key] = instruction
@@ -157,6 +199,10 @@ class Egress:
             return Ack(False, instruction.idempotency_key, "dead_letter",
                        prior.detail, prior.attempts,
                        message_id=prior.message_id)
+        if prior is not None and prior.status == "discarded":
+            # 運用者が破棄した指示は、同じ冪等キーでは再投稿しない。
+            return Ack(False, instruction.idempotency_key, "discarded",
+                       prior.detail, prior.attempts)
         if not verify_signature(instruction, self._public_keys):
             ack = Ack(False, instruction.idempotency_key, "rejected",
                       "bad_signature")
@@ -197,9 +243,173 @@ class Egress:
         self._persist_locked(instruction, ack, now)
         return ack
 
+    # --- dead letter整理（第274波） ----------------------------------
+    def _sync_external_locked(self) -> None:
+        """別プロセス（整理CLI）の整理結果をDBから取り込む。
+
+        dead letter→pending（再送）/ discarded（破棄）の遷移だけを
+        反映する。配送成立（delivered）は常駐側だけが行うため、
+        ここでは触らない。DB未接続時はメモリが正本で何もしない。
+        """
+        if self._conn is None:
+            return
+        rows = self._conn.execute(
+            "SELECT idempotency_key, instruction_json, status, detail,"
+            " attempts, next_attempt_at, updated_at, requeue_count,"
+            " last_requeue_at FROM outbox"
+            " WHERE status IN ('dead_letter', 'pending', 'retry',"
+            " 'discarded')").fetchall()
+        dead_keys = {i.idempotency_key for i in self._dead}
+        for row in rows:
+            key, status = str(row[0]), str(row[2])
+            self._requeue_count[key] = int(row[7] or 0)
+            self._last_requeue_at[key] = float(row[8] or 0.0)
+            if status == "discarded":
+                if key in dead_keys or key in self._pending:
+                    self._dead = [i for i in self._dead
+                                  if i.idempotency_key != key]
+                    self._pending.pop(key, None)
+                    self._next_attempt_at.pop(key, None)
+                    self._dead_at.pop(key, None)
+                    self._ledger[key] = Ack(False, key, "discarded",
+                                            row[3], int(row[4]))
+                continue
+            if status in ("pending", "retry"):
+                if key in dead_keys:
+                    # 外部で再送へ回された。pendingとして拾い直す。
+                    instruction = Instruction(**json.loads(row[1]))
+                    self._dead = [i for i in self._dead
+                                  if i.idempotency_key != key]
+                    self._dead_at.pop(key, None)
+                    self._pending[key] = instruction
+                    self._next_attempt_at[key] = float(row[5] or 0.0)
+                    self._ledger[key] = Ack(False, key, status, row[3],
+                                            int(row[4]))
+                continue
+            # dead_letter: 外部で新たに滞留した分（別常駐の失敗等）
+            if key not in dead_keys and key not in self._pending:
+                prior = self._ledger.get(key)
+                if prior is None or prior.status != "delivered":
+                    instruction = Instruction(**json.loads(row[1]))
+                    self._dead.append(instruction)
+                    self._dead_at[key] = float(row[6] or 0.0)
+                    self._ledger[key] = Ack(False, key, "dead_letter",
+                                            row[3], int(row[4]))
+
+    def dead_letter_records(self, now: float) -> list[dict]:
+        """滞留一覧用メタデータ。本文・宛先は含めない。"""
+        with self._lock:
+            self._sync_external_locked()
+            records = []
+            for instruction in self._dead:
+                key = instruction.idempotency_key
+                ack = self._ledger.get(key)
+                records.append({
+                    "key": key,
+                    "at": float(self._dead_at.get(key, 0.0)),
+                    "attempts": int(ack.attempts) if ack else 0,
+                    "reason_code": str(ack.detail) if ack else "",
+                    "requeue_count": int(
+                        self._requeue_count.get(key, 0)),
+                    "expired": bool(now > instruction.expires_at),
+                })
+            return sorted(records, key=lambda r: (r["at"], r["key"]))
+
+    def requeue_dead_letter(
+            self, idempotency_key: str, now: float, *,
+            max_requeues: int = DEFAULT_MAX_REQUEUES,
+            min_interval_seconds: float
+            = DEFAULT_MIN_REQUEUE_INTERVAL_SECONDS) -> dict:
+        """dead letterを同じ冪等キーのままpendingへ戻す。
+
+        実送信は既存の retry_pending（PendingWorker）が行い、
+        配送成立済み判定・署名・期限の検査も通常経路を通るため、
+        二重投稿は冪等キー台帳で防がれる。期限切れ指示は
+        expires_atが署名対象でEdgeでは延ばせないため拒否する
+        （古い発言を後から投稿しない。破棄で整理する）。
+        戻り値: {"ok": bool, "code": 理由コード}
+        """
+        with self._lock:
+            self._sync_external_locked()
+            instruction = next(
+                (i for i in self._dead
+                 if i.idempotency_key == idempotency_key), None)
+            if instruction is None:
+                prior = self._ledger.get(idempotency_key)
+                return {"ok": False, "code": "not_dead_letter"
+                        if prior is not None else "not_found"}
+            if now > instruction.expires_at:
+                return {"ok": False, "code": "instruction_expired"}
+            count = int(self._requeue_count.get(idempotency_key, 0))
+            if count >= int(max_requeues):
+                return {"ok": False, "code": "requeue_limit"}
+            last = float(self._last_requeue_at.get(idempotency_key, 0.0))
+            if last > 0 and now - last < float(min_interval_seconds):
+                return {"ok": False, "code": "requeue_too_soon"}
+            self._requeue_count[idempotency_key] = count + 1
+            self._last_requeue_at[idempotency_key] = float(now)
+            self._dead = [i for i in self._dead
+                          if i.idempotency_key != idempotency_key]
+            self._dead_at.pop(idempotency_key, None)
+            self._pending[idempotency_key] = instruction
+            self._next_attempt_at[idempotency_key] = float(now)
+            self._ledger[idempotency_key] = Ack(
+                False, idempotency_key, "pending", "", 0)
+            if self._conn is not None:
+                self._conn.execute(
+                    "UPDATE outbox SET status = 'pending', attempts = 0,"
+                    " next_attempt_at = ?, updated_at = ?,"
+                    " requeue_count = ?, last_requeue_at = ?"
+                    " WHERE idempotency_key = ?"
+                    " AND status = 'dead_letter'",
+                    (float(now), float(now), count + 1, float(now),
+                     idempotency_key))
+                self._conn.commit()
+            return {"ok": True, "code": "requeued"}
+
+    def discard_dead_letter(self, idempotency_key: str,
+                            now: float) -> dict:
+        """dead letterを破棄する。本文を消去し墓標だけ残す。
+
+        冪等キーの墓標（status=discarded）を保持するため、同じ
+        指示が後から再提示されても投稿されない。
+        戻り値: {"ok": bool, "code": 理由コード}
+        """
+        with self._lock:
+            self._sync_external_locked()
+            instruction = next(
+                (i for i in self._dead
+                 if i.idempotency_key == idempotency_key), None)
+            if instruction is None:
+                prior = self._ledger.get(idempotency_key)
+                return {"ok": False, "code": "not_dead_letter"
+                        if prior is not None else "not_found"}
+            prior = self._ledger.get(idempotency_key)
+            detail = prior.detail if prior else ""
+            attempts = prior.attempts if prior else 0
+            self._dead = [i for i in self._dead
+                          if i.idempotency_key != idempotency_key]
+            self._dead_at.pop(idempotency_key, None)
+            self._pending.pop(idempotency_key, None)
+            self._next_attempt_at.pop(idempotency_key, None)
+            self._ledger[idempotency_key] = Ack(
+                False, idempotency_key, "discarded", detail, attempts)
+            if self._conn is not None:
+                # instruction_json（本文入り）を消去する。
+                # secure_delete=ON のため空きページにも残らない。
+                self._conn.execute(
+                    "UPDATE outbox SET status = 'discarded',"
+                    " instruction_json = '{}', updated_at = ?"
+                    " WHERE idempotency_key = ?"
+                    " AND status = 'dead_letter'",
+                    (float(now), idempotency_key))
+                self._conn.commit()
+            return {"ok": True, "code": "discarded"}
+
     def pending_outbox(self) -> list[Instruction]:
         """未配送のまま残っている指示。再起動後の再送対象。"""
         with self._lock:
+            self._sync_external_locked()
             return list(self._pending.values())
 
     def retry_pending(self, now: float) -> list[Ack]:
@@ -208,6 +418,8 @@ class Egress:
         指示自体の期限切れはrejectedとして閉じる。
         """
         with self._lock:
+            # 整理CLIが再送へ回したdead letterもここで拾う。
+            self._sync_external_locked()
             pending = [instruction for key, instruction
                        in self._pending.items()
                        if self._next_attempt_at.get(key, 0.0) <= now]
@@ -226,6 +438,7 @@ class Egress:
 
     def dead_letters(self) -> list[Instruction]:
         with self._lock:
+            self._sync_external_locked()
             return list(self._dead)
 
     def close(self) -> None:

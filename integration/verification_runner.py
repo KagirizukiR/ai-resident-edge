@@ -63,6 +63,7 @@ from edge.voice import VOICE_CONSENT_SCOPE, VoicePipeline, VoiceSegment
 from shared.config import require
 
 from .adapter import IntegrationAdapter, Result
+from .dead_letter import DeadLetterStore
 from .event_pipeline import EventPipeline
 from .resident_worker import ResidentWorker
 from .worker import AckOutbox, EdgeEscalationReporter, PendingWorker
@@ -367,7 +368,8 @@ class VerificationRunner:
                 ack_sink=ack_outbox.enqueue,
                 activity_store=ActivityStateStore(cfg.db_path),
                 decision_report_sink=ack_outbox.enqueue_shadow_decision,
-                escalation_reporter=self._escalation_reporter)
+                escalation_reporter=self._escalation_reporter,
+                dead_letter_store=DeadLetterStore(cfg.db_path))
             self._integration = adapter
             self._ack_outbox = ack_outbox
             self._pipeline = EventPipeline(

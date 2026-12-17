@@ -38,6 +38,40 @@ python3 -m tools.run_service --role edge \
 | DB破損の疑い | 書き込みを止め、整合性検証を通る直近バックアップから復元。壊れたバックアップでは上書きされない |
 | 秘密漏洩の疑い | 提供者へ連絡し、顧客トークン失効と公開鍵差し替えを受ける |
 
+## dead letter滞留の整理
+
+配送・ack返却・候補pendingの失敗滞留（dead letter）は自動では
+消えない。まず一覧で種別・件数・最古時刻・理由コードを見る
+（本文は表示されない）。
+
+```bash
+python3 -m tools.dead_letter_ops \
+  --config /etc/ai-resident/edge-config.toml list
+```
+
+原因（Core停止・ゲートウェイ切断等）が解消したら再送へ回す。
+再送は滞留をpendingへ戻すだけで、実送信は常駐Edgeが行う。
+冪等キーは維持されるため二重投稿はしない。再送には回数上限と
+最小間隔がある。期限切れの配送指示は再送できず、破棄で整理
+する。候補pendingの滞留は再送できず破棄のみ可能である。
+
+```bash
+python3 -m tools.dead_letter_ops \
+  --config /etc/ai-resident/edge-config.toml \
+  resend --kind ack --all --operator <運用者名> \
+  --reason core_recovered
+python3 -m tools.dead_letter_ops \
+  --config /etc/ai-resident/edge-config.toml \
+  discard --kind egress --key <冪等キー> \
+  --operator <運用者名> --reason stale_expired
+python3 -m tools.dead_letter_ops \
+  --config /etc/ai-resident/edge-config.toml audit
+```
+
+再送・破棄には運用者名と理由コード（列挙）が必須で、全操作が
+監査記録へ残る。滞留が0になれば滞留escalationは自動で解消
+報告される。整理後に `list` で件数0を確認すること。
+
 ## 復旧と再開
 
 1. 原因を特定し、修正またはロールバックを行う。

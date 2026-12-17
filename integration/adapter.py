@@ -188,6 +188,7 @@ class IntegrationAdapter:
         activity_log: ActivityLog | None = None,
         decision_report_sink=None,
         escalation_reporter=None,
+        dead_letter_store=None,
     ) -> None:
         self._extractor = extractor
         self._memory = memory
@@ -232,6 +233,10 @@ class IntegrationAdapter:
             self._restore_activity_state()
         self._pending: list[_PendingEntry] = []
         self._pending_ids: set[str] = set()
+        # pending dead letter墓標（第274波）。store注入時はDBへ
+        # 永続化し、再起動後・整理CLIからも破棄できる。未注入時は
+        # 従来どおりメモリ保持（テスト・検証用）。
+        self._dead_letter_store = dead_letter_store
         self._pending_dead: list[dict] = []
         self._ack_log: list[_AckRecord] = []
 
@@ -452,7 +457,13 @@ class IntegrationAdapter:
         return len(self._pending)
 
     def pending_dead_letters(self) -> list[dict]:
-        """試行上限を超えて放棄したpending。メタデータのみ。"""
+        """試行上限を超えて放棄したpending。メタデータのみ。
+
+        store注入時はDB直読のため、整理CLIで破棄された分は
+        次回観測で滞留件数から消える（第274波）。
+        """
+        if self._dead_letter_store is not None:
+            return self._dead_letter_store.pending_dead_letters()
         return list(self._pending_dead)
 
     @property
@@ -989,9 +1000,13 @@ class IntegrationAdapter:
                 if attempts >= self._pending_max_attempts:
                     event_id = entry.prepared.candidate.event_id
                     self._extractor.mark_processed(event_id, at=now)
-                    self._pending_dead.append({
-                        "event_id": event_id, "attempts": attempts,
-                        "reason": "core_unavailable", "at": now})
+                    if self._dead_letter_store is not None:
+                        self._dead_letter_store.add_pending_dead(
+                            event_id, attempts, "core_unavailable", now)
+                    else:
+                        self._pending_dead.append({
+                            "event_id": event_id, "attempts": attempts,
+                            "reason": "core_unavailable", "at": now})
                     self._observe_escalation(
                         "core_unavailable", True,
                         "core_unavailable", now)
