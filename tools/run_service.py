@@ -156,7 +156,7 @@ from edge.consent_flow import (DEFAULT_GRANT_COMMAND,
                                DEFAULT_REVOKE_EMOJI, ConsentFlow)
 from edge.customer_status import (LOOPBACK_HOSTS, CustomerStatusServer,
                                   build_customer_status_payload)
-from edge.discord_adapter import make_sender
+from edge.discord_adapter import MentionPolicy, make_sender
 from edge.discord_live import (HAS_DISCORD, ConsentVoiceBuffer,
                                DiscordLiveAdapter, DiscordLiveConfig,
                                DiscordRestClient)
@@ -300,6 +300,16 @@ def _egress_settings(config: dict,
     if requested == "discord" and not token_present:
         mode = "mock"
         fallback_reason = "discord_token_unset"
+    # メンション通知方針。既定は全抑制（安全側）で、許可へ倒すのは
+    # edge.egress.mention_* = true の明示だけ。Gateway・REST両経路へ
+    # 同じMentionPolicyを単一egressのsender経由で渡す。
+    mention_policy = {}
+    for key in ("mention_everyone", "mention_roles", "mention_users",
+                "mention_replied_user"):
+        value = egress_cfg.get(key, False)
+        if not isinstance(value, bool):
+            raise ConfigError(f"edge.egress.{key} must be a boolean")
+        mention_policy[key] = value
     guild_id = str(discord_cfg.get("guild_id", "") or "")
     application_id = str(discord_cfg.get("application_id", "") or "")
     if requested == "shadow":
@@ -321,6 +331,13 @@ def _egress_settings(config: dict,
         "fallback_reason": fallback_reason,
         "discord_token_env": token_env,
         "discord_token_present": token_present,
+        **mention_policy,
+        "mention_parse": MentionPolicy(
+            everyone=mention_policy["mention_everyone"],
+            roles=mention_policy["mention_roles"],
+            users=mention_policy["mention_users"],
+            replied_user=mention_policy["mention_replied_user"]
+        ).payload()["parse"],
         "mock_sink_path": str(egress_cfg.get("mock_sink_path", "") or ""),
         "mock_inbox_path": str(egress_cfg.get("mock_inbox_path", "") or ""),
     }
@@ -711,6 +728,13 @@ def check_service(role: str, config: dict,
         "discord_guild_id": egress["guild_id"],
         "discord_application_id": egress["application_id"],
         "egress_shadow": egress["mode"] == "shadow",
+        # メンション通知方針（既定全抑制。両経路共通）。
+        "egress_mention_everyone": egress["mention_everyone"],
+        "egress_mention_roles": egress["mention_roles"],
+        "egress_mention_users": egress["mention_users"],
+        "egress_mention_replied_user":
+            egress["mention_replied_user"],
+        "egress_mention_parse": egress["mention_parse"],
         "voice_enabled": voice["enabled"],
         "voice_requested_enabled": voice["requested_enabled"],
         "voice_disabled_reason": voice["disabled_reason"],
@@ -886,6 +910,11 @@ class EdgeService:
         self.text_channels = text_channels
         self.egress_settings = _egress_settings(config, env)
         self.egress_mode = self.egress_settings["mode"]
+        self.mention_policy = MentionPolicy(
+            everyone=self.egress_settings["mention_everyone"],
+            roles=self.egress_settings["mention_roles"],
+            users=self.egress_settings["mention_users"],
+            replied_user=self.egress_settings["mention_replied_user"])
         self.voice_settings = _voice_settings(
             config, env, self.egress_settings, text_channels)
         if transcriber is not None and \
@@ -1023,9 +1052,12 @@ class EdgeService:
             elif self.rest_egress is not None:
                 # REST送信egress（暫定実装）。単一egress・guard・
                 # 冪等キー・dead letter整理は既存経路のまま。
-                sender = make_sender(self.rest_egress)
+                sender = make_sender(self.rest_egress,
+                                 mention_policy=self.mention_policy)
             else:
-                sender = make_sender(self._live_adapter.transport())
+                sender = make_sender(
+                    self._live_adapter.transport(),
+                    mention_policy=self.mention_policy)
         else:
             sink_path = self.egress_settings["mock_sink_path"] or str(
                 db_dir / "mock-egress.jsonl")
@@ -1293,6 +1325,12 @@ class EdgeService:
             # heartbeatへ載せ、チャンネルID・本文は含めない。
             **self._rest_polling_metrics(),
             **self._rest_egress_metrics(),
+            # メンション通知方針（既定全抑制=False）。
+            "egress_mention_everyone": self.mention_policy.everyone,
+            "egress_mention_roles": self.mention_policy.roles,
+            "egress_mention_users": self.mention_policy.users,
+            "egress_mention_replied_user":
+                self.mention_policy.replied_user,
             # 資源計測（cpu_percent/rss_mb、スカラー値のみ）。
             # 計測失敗時は欄自体が無い＝欠落。0では埋めない。
             **self._resources.sample(),
@@ -1358,6 +1396,11 @@ class EdgeService:
             "ack_pending": self.ack_outbox.pending_count(),
             "mock_sent": self._mock_sink.sent if self._mock_sink else 0,
             "egress_shadow": self.egress_mode == "shadow",
+            # メンション通知方針（既定全抑制。Gateway・REST両経路
+            # 共通で、実効transportも併記する）。
+            "mention_policy": {
+                **self.mention_policy.status(),
+                "transport": self.rest_egress_decision["transport"]},
             "discord_guild_id": self.egress_settings["guild_id"],
             "discord_application_id":
                 self.egress_settings["application_id"],

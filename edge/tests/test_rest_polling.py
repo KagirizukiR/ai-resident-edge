@@ -1192,6 +1192,32 @@ class TestRestEgressSend(RestEgressTestCase):
         self.assertEqual(status["sent_total"], 1)
         self.assertTrue(status["provisional"])
 
+    def test_mention_suppression_in_rest_payload(self):
+        # 生成文に全体・ロール・ユーザーメンションが混入しても
+        # allowed_mentionsで通知を止める。本文は書き換えない。
+        # 返信先本人への通知も従来（未指定時）と同挙動でなし。
+        text = "@everyone @here <@&444000111222333444> " \
+            "<@555000111222333444> お知らせ"
+        ack = self.deliver(signed_instruction(
+            key="mention-1", text=text, action="reply",
+            reply_to="555000111222333444"), T0)
+        self.assertTrue(ack.ok)
+        _channel_id, payload = self.state.posts[0]
+        self.assertEqual(payload["content"], text)
+        self.assertEqual(payload["allowed_mentions"],
+                         {"parse": [], "replied_user": False})
+        self.assertIn("message_reference", payload)
+
+    def test_normal_text_payload_shape_unchanged(self):
+        ack = self.deliver(signed_instruction(
+            key="mention-normal", text="通常文"), T0)
+        self.assertTrue(ack.ok)
+        _channel_id, payload = self.state.posts[0]
+        self.assertEqual(payload["content"], "通常文")
+        self.assertNotIn("message_reference", payload)
+        self.assertEqual(payload["allowed_mentions"],
+                         {"parse": [], "replied_user": False})
+
     def test_guard_limits_apply_before_rest_send(self):
         # 連続投稿制限（max_consecutive=2）はREST送信でも効く。
         for seq in range(2):
@@ -1463,6 +1489,91 @@ class TestRestEgressRunServiceWiring(unittest.TestCase):
                 self.assertEqual(transport.posts, [])
             finally:
                 service.stop()
+
+    def test_mention_policy_default_suppressed_in_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = make_service_config(tmp)
+            status = check_service("edge", config, environ=ENV)
+            self.assertFalse(status["egress_mention_everyone"])
+            self.assertFalse(status["egress_mention_roles"])
+            self.assertFalse(status["egress_mention_users"])
+            self.assertFalse(status["egress_mention_replied_user"])
+            self.assertEqual(status["egress_mention_parse"], [])
+
+    def test_mention_policy_config_reaches_rest_payload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = make_service_config(
+                tmp, egress={"mode": "discord",
+                             "mention_users": True,
+                             "mention_replied_user": True},
+                rest_polling={"enabled": True, "channels": [C1],
+                              "interval_seconds": 30})
+            status = check_service("edge", config, environ=ENV)
+            self.assertEqual(status["egress_mention_parse"], ["users"])
+            self.assertTrue(status["egress_mention_replied_user"])
+            self.assertFalse(status["egress_mention_everyone"])
+            transport = FakeRestTransport()
+            with mock.patch("tools.run_service.HAS_DISCORD", True):
+                service = build_edge_service(
+                    config, environ=ENV, log=lambda payload: None,
+                    rest_transport=transport)
+            try:
+                policy = service.status()["mention_policy"]
+                self.assertEqual(policy["parse"], ["users"])
+                self.assertTrue(policy["replied_user"])
+                self.assertFalse(policy["everyone"])
+                self.assertEqual(policy["transport"], "rest")
+                ack = service.egress.deliver(
+                    signed_instruction(
+                        key="mention-wiring-1",
+                        text="@everyone <@555000111222333444>",
+                        action="reply",
+                        reply_to="555000111222333444",
+                        expires_at=2_000_000_000.0),
+                    1_900_000_000.0)
+                self.assertTrue(ack.ok)
+                payload = transport.posts[0][1]
+                self.assertEqual(
+                    payload["content"],
+                    "@everyone <@555000111222333444>")
+                self.assertEqual(payload["allowed_mentions"],
+                                 {"parse": ["users"],
+                                  "replied_user": True})
+            finally:
+                service.stop()
+
+    def test_mention_policy_gateway_wiring_status(self):
+        # polling無効（Gateway経路）でも同じ方針が組み立てへ届く。
+        with tempfile.TemporaryDirectory() as tmp:
+            config = make_service_config(
+                tmp, egress={"mode": "discord",
+                             "mention_roles": True})
+            transport = FakeRestTransport()
+            with mock.patch("tools.run_service.HAS_DISCORD", True):
+                service = build_edge_service(
+                    config, environ=ENV, log=lambda payload: None,
+                    rest_transport=transport)
+            try:
+                self.assertIsNone(service.rest_egress)
+                policy = service.status()["mention_policy"]
+                self.assertEqual(policy["parse"], ["roles"])
+                self.assertFalse(policy["everyone"])
+                self.assertFalse(policy["replied_user"])
+                self.assertEqual(policy["transport"], "gateway")
+                self.assertEqual(service.mention_policy.payload(),
+                                 {"parse": ["roles"],
+                                  "replied_user": False})
+            finally:
+                service.stop()
+
+    def test_mention_policy_rejects_non_boolean(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = make_service_config(
+                tmp, egress={"mode": "mock",
+                             "mention_everyone": "yes"})
+            with self.assertRaises(Exception) as caught:
+                check_service("edge", config, environ=ENV)
+            self.assertIn("mention_everyone", str(caught.exception))
 
     def test_default_disabled_keeps_gateway_transport(self):
         with tempfile.TemporaryDirectory() as tmp:

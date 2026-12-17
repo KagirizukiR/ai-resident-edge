@@ -98,6 +98,15 @@ preflight_interval_seconds = 30
 #   合成イベントでの1周確認用。外部へは何も出ない。
 [edge.egress]
 mode = "discord"
+# メンション通知方針（Gateway・REST両経路共通）。既定は全抑制で、
+# 生成文に @everyone / @here / ロール・ユーザーメンションが
+# 混入しても通知は飛ばない（本文は書き換えない）。返信先本人への
+# 通知も既定なし（従来の未指定時と同挙動）。許可へ倒す場合だけ
+# true を明示する。
+# mention_everyone = false      # @everyone / @here
+# mention_roles = false         # ロールメンション <@&id>
+# mention_users = false         # ユーザーメンション <@id>
+# mention_replied_user = false  # 返信先本人への通知
 # mock_sink_path = "data/mock-egress.jsonl"    # 省略時はDB隣
 # mock_inbox_path = "data/mock-inbox.jsonl"    # 省略時はDB隣
 

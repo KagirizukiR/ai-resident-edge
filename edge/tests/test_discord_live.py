@@ -15,7 +15,8 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from edge.discord_adapter import (DiscordSendRequest,
-                                  DiscordTransportError, make_sender)
+                                  DiscordTransportError, MentionPolicy,
+                                  make_sender)
 from edge.discord_live import (DISCORD_CURRENT_USER_URL, HAS_DISCORD,
                                INTENT_SPEC, PCM_BYTES_PER_SECOND,
                                ConsentVoiceBuffer, DiscordLiveAdapter,
@@ -163,6 +164,52 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(content, "返信")
         self.assertEqual(len(kwargs["nonce"]), 25)
         self.assertIn("reference", kwargs)
+
+    def _allowed_mentions_dict(self, kwargs):
+        value = kwargs["allowed_mentions"]
+        # discord.py導入時はAllowedMentions、未導入時はpayload dict。
+        return value.to_dict() if hasattr(value, "to_dict") else value
+
+    def test_send_suppresses_mentions_by_default(self):
+        # 生成文に全体・ロール・ユーザーメンションが混入しても
+        # 通知は飛ばない。本文自体は書き換えない。返信先本人への
+        # 通知も従来（未指定時）と同挙動でなし。
+        channel = FakeChannel()
+        transport = self.make_transport(channel)
+        text = "@everyone @here <@&444> <@555> お知らせ"
+        request = DiscordSendRequest(
+            channel_id="222", content=text,
+            reply_to_message_id="100", nonce="k1")
+        asyncio.run(transport.send_message_async(request))
+        content, kwargs = channel.sent[0]
+        self.assertEqual(content, text)
+        self.assertIn("reference", kwargs)
+        self.assertEqual(self._allowed_mentions_dict(kwargs),
+                         {"parse": [], "replied_user": False})
+
+    def test_send_normal_text_keeps_existing_shape(self):
+        channel = FakeChannel()
+        transport = self.make_transport(channel)
+        asyncio.run(transport.send_message_async(DiscordSendRequest(
+            channel_id="222", content="通常文", nonce="k2")))
+        content, kwargs = channel.sent[0]
+        self.assertEqual(content, "通常文")
+        self.assertNotIn("reference", kwargs)
+        self.assertEqual(self._allowed_mentions_dict(kwargs),
+                         {"parse": [], "replied_user": False})
+
+    def test_send_explicit_policy_allows_selected_mentions(self):
+        channel = FakeChannel()
+        transport = self.make_transport(channel)
+        request = DiscordSendRequest(
+            channel_id="222", content="<@555> 返信",
+            reply_to_message_id="100",
+            mention_policy=MentionPolicy(users=True,
+                                         replied_user=True))
+        asyncio.run(transport.send_message_async(request))
+        self.assertEqual(
+            self._allowed_mentions_dict(channel.sent[0][1]),
+            {"parse": ["users"], "replied_user": True})
 
     def test_send_error_mapping(self):
         for status, retryable in ((429, True), (403, False), (503, True)):

@@ -1436,7 +1436,14 @@ class RestEgressTransport:
         gate_error = self._gate_error(now)
         if gate_error is not None:
             raise gate_error
-        payload: dict = {"content": request.content}
+        # メンション通知抑制（Gateway経路と共通のMentionPolicy）。
+        # 生成文中の @everyone/@here/ロール/ユーザーメンションで
+        # 通知が飛ばないよう allowed_mentions を必ず明示する。
+        # 本文自体は書き換えない。replied_user既定Falseは従来の
+        # 未指定時（Discord API既定false）と同挙動。
+        payload: dict = {
+            "content": request.content,
+            "allowed_mentions": request.mention_policy.payload()}
         if request.nonce:
             # Discordのnonceは最大25文字。冪等キーを切り詰めて渡す
             # （Gateway transportと同じ写像。二重投稿防止の正本は

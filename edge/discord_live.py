@@ -763,6 +763,19 @@ class DiscordLiveTransport:
                 channel = await client.fetch_channel(
                     int(request.channel_id))
         kwargs: dict = {}
+        # メンション通知抑制（REST経路と共通のMentionPolicy）。
+        # 生成文中の @everyone/@here/ロール/ユーザーメンションで
+        # 通知が飛ばないよう allowed_mentions を必ず明示する。
+        # 本文自体は書き換えない。replied_user既定Falseは従来の
+        # 未指定時（Discord API既定false）と同挙動。
+        policy = request.mention_policy
+        if _discord is not None:
+            kwargs["allowed_mentions"] = _discord.AllowedMentions(
+                everyone=policy.everyone, roles=policy.roles,
+                users=policy.users,
+                replied_user=policy.replied_user)
+        else:
+            kwargs["allowed_mentions"] = policy.payload()
         if request.nonce:
             # Discordのnonceは最大25文字。冪等キーを切り詰めて渡す。
             kwargs["nonce"] = request.nonce[:25]
@@ -947,7 +960,10 @@ class DiscordLiveAdapter:
             if response is not None and not response.is_done():
                 try:
                     await response.send_message(
-                        consent_reply_text(result), ephemeral=True)
+                        consent_reply_text(result), ephemeral=True,
+                        allowed_mentions=_discord.AllowedMentions(
+                            everyone=False, roles=False, users=False,
+                            replied_user=False))
                 except Exception:
                     pass  # 確認文の失敗で同意記録は巻き戻さない
 

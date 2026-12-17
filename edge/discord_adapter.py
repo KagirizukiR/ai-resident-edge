@@ -32,6 +32,46 @@ class DiscordTransportError(Exception):
 
 
 @dataclass(frozen=True)
+class MentionPolicy:
+    """送信egressのメンション通知方針（Gateway・REST両経路共通の正本）。
+
+    生成文に @everyone / @here / ロールメンション（<@&id>）/
+    ユーザーメンション（<@id>）が混入しても通知が飛ばないよう、
+    既定は全て抑制する（allowed_mentions.parse = []）。本文中の
+    メンション文字列自体は書き換えず、通知だけを止める。
+    replied_user は返信（message_reference）先本人への通知。
+    従来は両経路とも allowed_mentions 未指定で、Discord API既定
+    （replied_user=false）により返信先は通知されなかったため、
+    既存挙動を変えないよう既定 False とする。許可へ倒すのは
+    設定 edge.egress.mention_* の明示だけ（tools/run_service.py）。
+    """
+
+    everyone: bool = False
+    roles: bool = False
+    users: bool = False
+    replied_user: bool = False
+
+    def payload(self) -> dict:
+        """Discord API allowed_mentions オブジェクトへ写す。"""
+        parse = [name for name, allowed in (
+            ("everyone", self.everyone), ("roles", self.roles),
+            ("users", self.users)) if allowed]
+        return {"parse": parse,
+                "replied_user": bool(self.replied_user)}
+
+    def status(self) -> dict:
+        return {"everyone": bool(self.everyone),
+                "roles": bool(self.roles),
+                "users": bool(self.users),
+                "replied_user": bool(self.replied_user),
+                "parse": self.payload()["parse"]}
+
+
+# 既定は全抑制。設定で明示許可しない限り通知は飛ばない。
+DEFAULT_MENTION_POLICY = MentionPolicy()
+
+
+@dataclass(frozen=True)
 class DiscordSendRequest:
     channel_id: str
     content: str
@@ -39,6 +79,9 @@ class DiscordSendRequest:
     # Discord側の二重投稿防止に使う冪等キー（nonce相当）。
     nonce: str = ""
     timeout_seconds: float = 10.0
+    # メンション通知方針。両transportが必ずpayloadへ写すため、
+    # 送信要求を作る全経路で抑制が構造的に効く。
+    mention_policy: MentionPolicy = DEFAULT_MENTION_POLICY
 
 
 @dataclass(frozen=True)
@@ -110,20 +153,23 @@ def normalize_gateway_event(raw: dict, *, self_author_id: str = "") -> dict:
     }
 
 
-def instruction_to_request(instruction: Instruction,
-                           timeout_seconds: float = 10.0
-                           ) -> DiscordSendRequest:
+def instruction_to_request(
+        instruction: Instruction, timeout_seconds: float = 10.0,
+        mention_policy: MentionPolicy = DEFAULT_MENTION_POLICY
+        ) -> DiscordSendRequest:
     return DiscordSendRequest(
         channel_id=instruction.channel_id,
         content=instruction.text,
         reply_to_message_id=instruction.reply_to
         if instruction.action == "reply" else None,
         nonce=instruction.idempotency_key,
-        timeout_seconds=timeout_seconds)
+        timeout_seconds=timeout_seconds,
+        mention_policy=mention_policy)
 
 
 def make_sender(transport: DiscordTransport,
-                timeout_seconds: float = 10.0
+                timeout_seconds: float = 10.0,
+                mention_policy: MentionPolicy = DEFAULT_MENTION_POLICY
                 ) -> Callable[[Instruction], str]:
     """egressへ注入するsenderを作る。送信経路はegressだけに保つ。
 
@@ -131,7 +177,7 @@ def make_sender(transport: DiscordTransport,
     確認質問への返信照合（reply_to）に使う。
     """
     def sender(instruction: Instruction) -> str:
-        result = transport.send_message(
-            instruction_to_request(instruction, timeout_seconds))
+        result = transport.send_message(instruction_to_request(
+            instruction, timeout_seconds, mention_policy))
         return str(getattr(result, "message_id", "") or "")
     return sender

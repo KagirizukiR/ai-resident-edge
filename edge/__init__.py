@@ -1,7 +1,8 @@
 """Customer Edge MVP雛形。境界は README.md を参照。"""
 from .candidate import CandidateExtractor
 from .consent import ConsentStore
-from .discord_adapter import (MockDiscordTransport, make_sender,
+from .discord_adapter import (DEFAULT_MENTION_POLICY, MentionPolicy,
+                              MockDiscordTransport, make_sender,
                               normalize_gateway_event)
 from .discord_live import (ConsentVoiceBuffer, DiscordLiveAdapter,
                            DiscordLiveConfig, GatewayHealth)
@@ -22,7 +23,7 @@ from .voice import TranscriptionRequest, VoicePipeline, VoiceSegment
 __all__ = ["CandidateExtractor", "ConsentStore", "ConsentVoiceBuffer",
            "DiscordLiveAdapter", "DiscordLiveConfig", "Egress",
            "FasterWhisperBackend", "GatewayHealth", "Guard",
-           "HeartbeatSender",
+           "DEFAULT_MENTION_POLICY", "HeartbeatSender", "MentionPolicy",
            "LocalTranscriber", "MemoryStore", "MockDiscordTransport",
            "PermissionPreflight", "ResourceSampler",
            "RestEgressTransport", "RestPollingConfig",
