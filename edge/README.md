@@ -13,7 +13,10 @@ Python標準ライブラリのみ。Discord実接続はなく、イベントは�
 | モジュール | 責務 | 所有state | 公開API |
 |---|---|---|---|
 | `candidate.py` | 機械的候補抽出、重複排除、優先度付け。LLMを呼ばない | 既処理イベントID | `extract(event)` / `mark_processed(id)` |
-| `memory.py` | SQLite記憶、鮮度階層抽出（immediate/today/recent_7d/archive、階層予算付き） | 記憶テーブル | `record(...)` / `context_for(candidate, now)` / `delete_user(id)` |
+| `memory.py` | SQLite記憶、鮮度階層抽出（immediate/today/recent_7d/archive、階層予算付き）、固定事実（安全・禁止・約束・確定予約を鮮度と独立に常時抽出） | 記憶テーブル、固定事実テーブル | `record(...)` / `context_for(candidate, now)` / `delete_user(id)` / `pin_fact(...)` / `unpin_fact(id)` / `pinned_facts_for(channel)` |
+| `pinned_classifier.py` | 固定事実候補の機械判定（分類・自動登録/確認/棄却）。LLMなし | なし | `classify(text, actor_role)` |
+| `pinned_registration.py` | 固定事実の登録・確認・解除・訂正フローと監査台帳。保持はmemoryの公開API経由 | 確認待ち候補、監査台帳 | `propose(...)` / `confirm(id, actor, now)` / `unpin(...)` / `correct(...)` |
+| `pinned_delivery.py` | 確認質問の配送台帳と再提示間隔（即時・1日後・3日後の最大3回）。本人申告は申告チャンネル、第三者申告は本人DMだけ。質問文・候補本文は保持しない | 配送台帳（宛先・提示回数・次回時刻） | `enqueue(candidate, now)` / `tick(now, deliver_fn)` / `close(id)` |
 | `consent.py` | 同意記録と撤回状態の正本。時刻指定・区間全体の同意判定も履歴から行う | 同意記録テーブル | `grant` / `revoke` / `is_consented(user, scope, at, through)` / `history` |
 | `guard.py` | チャンネル許可、頻度上限、連続制限、kill switch、投稿前再検証 | 上限カウンタ、連続数、停止状態 | `precheck` / `verify` / `note_human_activity` / `note_posted` / `set_kill_switch` |
 | `egress.py` | Discordへの唯一の送信経路。署名・冪等キー必須、dead letter | 配送台帳、dead letter | `deliver(instruction, now)` / `status(key)` / `dead_letters()` |

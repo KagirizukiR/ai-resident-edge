@@ -1,0 +1,19 @@
+# AI住人システムの実行時依存（全部無料・商用利用可ライセンスのみ）。
+# PyNaCl: Ed25519署名・検証の本番経路（libsodium、Apache-2.0）。
+# 未導入環境では shared/signing.py が純Python実装へ落ちるが、
+# 本番では導入を必須とする（deploy/docs/KEY_MANAGEMENT.md）。
+PyNaCl>=1.5,<2
+# discord.py: Discord Gateway接続・text送受信・VC接続（MIT）。
+# discord-ext-voice-recv: VC音声受信（話者別PCM、MIT）。
+# 未導入でも edge/discord_live.py のimportと単体テストは通るが、
+# 実接続の開始には導入が必須。Botトークンは環境変数で渡す。
+# 注意: discord-ext-voice-recv は2026-12-17時点でalpha版のみ公開
+# （安定版なし）。範囲指定では解決できないため実測済み版を固定する。
+# 顧客VM導入時にalpha依存であることを明示し、安定版が出たら移行する。
+discord.py>=2.7,<3
+discord-ext-voice-recv==0.5.2a179
+# faster-whisper / onnxruntime: ローカル文字起こし（edge/transcribe_local.py）。
+# 音声を外部事業者へ送らない構成の実行時依存（MIT）。モデル重みは
+# 別途配置し、実行時の自動ダウンロードはしない（local_files_only）。
+faster-whisper>=1.2,<2
+onnxruntime>=1.20,<2

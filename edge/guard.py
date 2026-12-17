@@ -87,3 +87,33 @@ class Guard:
             return GuardVerdict(False, "consent_missing")
         with self._lock:
             return self._channel_verdict(instruction.channel_id, now)
+
+    def verify_mechanical(self, instruction: Instruction, now: float,
+                          consent_ok: bool = True) -> GuardVerdict:
+        """機械定型文（固定事実の確認質問）専用の投稿前再検証。
+
+        住人の発言ではないため頻度・連続制限の対象にしないが、
+        kill switch・期限・同意・本文長は通常経路と同じく閉じる。
+        宛先は許可チャンネルか本人DM（dm:<subject_id>）だけを許す。
+        第三者申告の確認質問を公開チャンネルへ出さないための宛先契約。
+        """
+        if instruction.action not in ("post", "reply"):
+            return GuardVerdict(False, "unknown_action")
+        if not instruction.idempotency_key:
+            return GuardVerdict(False, "missing_idempotency_key")
+        if now > instruction.expires_at:
+            return GuardVerdict(False, "expired")
+        if not instruction.text or \
+                len(instruction.text) > self._max_text_chars:
+            return GuardVerdict(False, "text_length")
+        if not consent_ok:
+            return GuardVerdict(False, "consent_missing")
+        with self._lock:
+            if self._stopped:
+                return GuardVerdict(False, "kill_switch")
+            channel = instruction.channel_id
+            if channel in self._allowed:
+                return GuardVerdict(True)
+            if channel.startswith("dm:") and len(channel) > 3:
+                return GuardVerdict(True)
+            return GuardVerdict(False, "channel_not_allowed")

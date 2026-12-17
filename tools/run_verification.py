@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""検証用runnerの薄い入口。配線の正本は integration.verification_runner。
+
+使い方（トークンは環境変数で渡す。値を引数・ファイルへ書かない）:
+  AI_RESIDENT_DISCORD_TOKEN=... AI_RESIDENT_TENANT_TOKEN=... \\
+  AI_RESIDENT_VERIFY_PUBLIC_KEY=... \\
+  python3 tools/run_verification.py run --config edge.toml
+  python3 tools/run_verification.py run --config edge.toml \\
+      --duration-seconds 600
+  python3 tools/run_verification.py status --config edge.toml
+  python3 tools/run_verification.py consent grant --config edge.toml \\
+      --user-id <DiscordユーザーID>
+  python3 tools/run_verification.py consent revoke --config edge.toml \\
+      --user-id <DiscordユーザーID>
+  python3 tools/run_verification.py consent status --config edge.toml \\
+      --user-id <DiscordユーザーID>
+
+kill switchは state_dir/KILL_SWITCH ファイルの作成/削除で操作する
+（runnerが1秒間隔で反映する。状態はstatusとmetrics.jsonlで可視）。
+
+終了コード: 0=正常、2=設定/トークン不足、3=セッション確認失敗。
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import signal
+import sys
+import time
+from pathlib import Path
+
+if __package__ in (None, ""):  # direct script execution
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from edge.consent import ConsentStore
+from edge.voice import VOICE_CONSENT_SCOPE
+from integration.verification_runner import (VerificationConfig,
+                                             VerificationRunner)
+from shared.config import ConfigError, load_config
+
+
+def _load_runner(config_path: str) -> VerificationRunner:
+    config = VerificationConfig.from_config_dict(load_config(config_path))
+    return VerificationRunner(config)
+
+
+def _consent_command(args) -> int:
+    config = VerificationConfig.from_config_dict(
+        load_config(args.config))
+    store = ConsentStore(config.db_path)
+    try:
+        if args.action == "grant":
+            store.grant(args.user_id, VOICE_CONSENT_SCOPE, time.time())
+        elif args.action == "revoke":
+            store.revoke(args.user_id, VOICE_CONSENT_SCOPE, time.time())
+        print(json.dumps({
+            "user_id": args.user_id, "scope": VOICE_CONSENT_SCOPE,
+            "consented": store.is_consented(args.user_id,
+                                            VOICE_CONSENT_SCOPE)},
+            ensure_ascii=False))
+        return 0
+    finally:
+        store.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="AI住人システム検証用runner（実証6点の配線）")
+    sub = parser.add_subparsers(dest="command", required=True)
+    run_parser = sub.add_parser("run", help="セッション確認から常駐する")
+    run_parser.add_argument("--config", required=True)
+    run_parser.add_argument("--duration-seconds", type=float, default=None,
+                            help="指定秒数で自動停止する（実証用）")
+    status_parser = sub.add_parser(
+        "status", help="設定不足と証拠ファイル件数だけを表示する")
+    status_parser.add_argument("--config", required=True)
+    consent_parser = sub.add_parser(
+        "consent", help="VC同意の付与/撤回/照会（同意記録の正本へ書く）")
+    consent_parser.add_argument("action",
+                                choices=["grant", "revoke", "status"])
+    consent_parser.add_argument("--config", required=True)
+    consent_parser.add_argument("--user-id", required=True)
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "consent":
+            return _consent_command(args)
+        runner = _load_runner(args.config)
+        if args.command == "status":
+            print(json.dumps(runner.status(), ensure_ascii=False))
+            return 0 if not runner.config.missing_fields() else 2
+        if args.duration_seconds is not None \
+                and args.duration_seconds <= 0:
+            parser.error("--duration-seconds must be positive")
+
+        async def _run() -> int:
+            task = asyncio.ensure_future(
+                runner.run(duration_seconds=args.duration_seconds))
+            loop = asyncio.get_running_loop()
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                try:
+                    loop.add_signal_handler(sig, task.cancel)
+                except NotImplementedError:  # pragma: no cover
+                    pass
+            try:
+                return await task
+            except asyncio.CancelledError:
+                return 0
+
+        return asyncio.run(_run())
+    except (ConfigError, ValueError, OSError) as exc:
+        print(json.dumps({"ok": False, "error": type(exc).__name__,
+                          "detail": str(exc)}, ensure_ascii=False))
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -31,7 +31,8 @@ class Candidate:
 
 @dataclass(frozen=True)
 class ContextItem:
-    tier: str  # "immediate" | "today" | "recent_7d" | "archive"
+    # "immediate" | "today" | "recent_7d" | "archive" | "pinned:<分類>"
+    tier: str
     author_id: str
     text: str
     created_at: float
@@ -39,10 +40,15 @@ class ContextItem:
 
 @dataclass(frozen=True)
 class ContextPacket:
-    """edge.memory が返す最小文脈。階層予算の内側に収まっている。"""
+    """edge.memory が返す最小文脈。
+
+    鮮度階層の項目は階層予算の内側に収まる。固定事実（pinned）は
+    階層予算の外で常時全件入り、pinned_chars に別計上する。
+    """
 
     items: tuple[ContextItem, ...] = ()
     total_chars: int = 0
+    pinned_chars: int = 0
 
 
 @dataclass(frozen=True)

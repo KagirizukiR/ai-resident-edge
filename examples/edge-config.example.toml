@@ -19,3 +19,26 @@ kind = "text"
 [[edge.channels]]
 channel_id = "222222222222222222"
 kind = "voice"
+
+# Core接続。別ホスト間はTLS必須（平文はloopback限定でコードが拒否する）。
+# 公開CA証明書前提のため、渡すのはホスト名とポートだけである。
+[edge.core_connection]
+host = "core.example.jp"
+port = 8443
+use_tls = true
+# ca_file = "/etc/ai-resident/tls/ca.pem"  # 私有CAの場合だけ
+
+# Discord実接続（tools/run_verification.py が読む）。IDは検証用
+# サーバーの実物に差し替える。Botトークンは環境変数参照だけを書く。
+[edge.discord]
+guild_id = "333333333333333333"
+# 18歳以上確認済みロール。未設定・未付与の話者はVC対象にならない。
+adult_role_id = "444444444444444444"
+discord_token = "env:AI_RESIDENT_DISCORD_TOKEN"
+
+# 検証runnerの証拠置き場（台帳・metrics・通知outbox・KILL_SWITCH）。
+# 省略時は db_path と同じディレクトリの verification/ を使う。
+[edge.verification]
+state_dir = "data/verification"
+metrics_interval_seconds = 60
+preflight_interval_seconds = 30

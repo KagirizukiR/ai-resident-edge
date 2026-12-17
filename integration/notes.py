@@ -25,7 +25,8 @@ from dataclasses import dataclass
 from edge.contracts import Candidate, verify_signature
 from edge.contracts import Instruction as EdgeInstruction
 from shared.storage import connect, migrate
-from shared.wire import GatewayError, GenerationKind, Signals
+from shared.wire import (GatewayError, GenerationKind,
+                         PinnedFactsBudgetExceededError, Signals)
 
 DAY = 86400.0
 
@@ -78,6 +79,7 @@ class PeriodicGenerator:
                  context_char_limits: dict[GenerationKind, int]
                  | None = None,
                  ack_sink=None,
+                 budget_alert_sink=None,
                  self_author_id: str = "self",
                  db_path: str = ":memory:") -> None:
         self._memory = memory
@@ -93,6 +95,7 @@ class PeriodicGenerator:
         self._context_char_limits = dict(
             context_char_limits or DEFAULT_CONTEXT_CHAR_LIMITS)
         self._ack_sink = ack_sink
+        self._budget_alert_sink = budget_alert_sink
         self._self_author_id = self_author_id
         self._lock = threading.Lock()
         self._conn = connect(db_path)
@@ -151,13 +154,21 @@ class PeriodicGenerator:
                           kind="message", text="", created_at=now)
         packet = self._memory.context_for(probe, now)
         tiers = _CONTEXT_TIERS.get(kind, ("immediate", "today"))
+        # 固定事実は種別ごとの鮮度階層フィルタの外で常時全件入れる。
         lines = [f"[{item.tier}] {item.author_id}: {item.text}"
-                 for item in packet.items if item.tier in tiers]
-        # 送信量を抑えるよう、古い行から落とす。
-        # 文脈予算の最終門はゲートウェイ側であり、ここは事前の切り詰め。
+                 for item in packet.items
+                 if item.tier in tiers or item.tier.startswith("pinned")]
+        # 送信量を抑えるよう、固定事実でない古い行から落とす。
+        # 固定事実だけが残って上限を超える場合は落とさず送り、
+        # 文脈予算の最終門（ゲートウェイ側）が生成を閉じる。
         max_chars = self._context_char_limits.get(kind, 16_200)
-        while lines and sum(len(line) + 1 for line in lines) > max_chars:
-            lines.pop(0)
+        while sum(len(line) + 1 for line in lines) > max_chars:
+            droppable = next(
+                (i for i, line in enumerate(lines)
+                 if not line.startswith("[pinned")), None)
+            if droppable is None:
+                break
+            lines.pop(droppable)
         return "\n".join(lines)
 
     # -- 生成1回 ------------------------------------------------------------
@@ -188,6 +199,13 @@ class PeriodicGenerator:
                 destination=channel_id, now=now, reply_to=None,
                 delivery_action=_DELIVERY_ACTION[kind])
         except GatewayError as exc:
+            if self._budget_alert_sink is not None and isinstance(
+                    exc, PinnedFactsBudgetExceededError):
+                try:
+                    self._budget_alert_sink(
+                        {**exc.alert_metadata(), "at": now})
+                except Exception:
+                    pass  # 通知失敗で拒否の閉じ方を変えない
             self._record(request_id, kind, channel_id, "rejected", now)
             return PeriodicResult("rejected", kind.value, channel_id,
                                   type(exc).__name__, request_id)

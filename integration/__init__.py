@@ -5,11 +5,15 @@ importしない。顧客VMで integration.adapter 等をimportしても、
 サーバ側コードへ到達しないことが配布境界である。
 """
 from .adapter import GatewayClient, IntegrationAdapter, Prepared, Result
+from .event_pipeline import EventPipeline
 from .notes import PeriodicGenerator, PeriodicResult
 from .resident_worker import ResidentWorker, build_resident_worker
+from .verification_runner import VerificationConfig, VerificationRunner
 from .worker import AckOutbox, MockAckTransport, PendingWorker
 
-__all__ = ["AckOutbox", "GatewayClient", "IntegrationAdapter",
+__all__ = ["AckOutbox", "EventPipeline", "GatewayClient",
+           "IntegrationAdapter",
            "MockAckTransport", "PendingWorker", "PeriodicGenerator",
            "PeriodicResult", "Prepared", "ResidentWorker", "Result",
+           "VerificationConfig", "VerificationRunner",
            "build_resident_worker"]

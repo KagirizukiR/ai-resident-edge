@@ -2,15 +2,23 @@
 
 責務: イベントと結果をSQLiteへ記録し、候補に対して鮮度階層
 (immediate / today / recent_7d / archive) の予算内で最小文脈を返す。
-所有state: 記憶テーブル（このモジュールだけが書き換える）。
+あわせて固定事実（pinned facts: 安全・禁止・約束・確定予約）を
+鮮度階層とは独立したテーブルで保持し、古さ・階層予算・保持期間
+パージによらず文脈へ常時全件入れる。固定事実の解除は明示的な
+unpin_fact か delete_user（本人の削除請求）だけであり、古い順の
+自動追い出しは構造的に持たない。
+所有state: 記憶テーブルと固定事実テーブル（このモジュールだけが書き換える）。
 公開API: record(...) / context_for(candidate, now) / delete_user(user_id)
          / purge_expired(now, retention_seconds) / count_user(user_id)
+         / pin_fact(...) / unpin_fact(fact_id) / pinned_facts_for(channel_id)
 """
 from __future__ import annotations
 
 import threading
 
 from shared.storage import connect, migrate
+from shared.wire import (PINNED_FACT_CATEGORIES,
+                         PinnedRegistrationBudgetExceededError)
 
 from .contracts import Candidate, ContextItem, ContextPacket
 
@@ -22,6 +30,14 @@ DEFAULT_TIER_BUDGETS = {
     "archive": 8 * 160,
 }
 _DAY = 86400.0
+
+# 固定事実の上限。圧縮プロファイルの返信文脈予算2,000トークン
+# （約3,000文字）の内側で、候補本文と当日文脈の余地を残す値。
+# 上限超過は最古の自動追い出しではなく登録拒否で閉じ、運用側が
+# 統合・解除してから登録し直す。
+DEFAULT_PINNED_CHAR_BUDGET = 1_800
+DEFAULT_PINNED_MAX_FACTS = 32
+MAX_PINNED_FACT_CHARS = 500
 
 
 def _tier_of(created_at: float, now: float) -> str:
@@ -37,10 +53,14 @@ def _tier_of(created_at: float, now: float) -> str:
 
 class MemoryStore:
     def __init__(self, db_path: str = ":memory:",
-                 tier_budgets: dict[str, int] | None = None) -> None:
+                 tier_budgets: dict[str, int] | None = None,
+                 pinned_char_budget: int = DEFAULT_PINNED_CHAR_BUDGET,
+                 pinned_max_facts: int = DEFAULT_PINNED_MAX_FACTS) -> None:
         self._conn = connect(db_path)
         self._lock = threading.Lock()
         self._budgets = dict(tier_budgets or DEFAULT_TIER_BUDGETS)
+        self._pinned_char_budget = int(pinned_char_budget)
+        self._pinned_max_facts = int(pinned_max_facts)
         with self._lock:
             migrate(self._conn, [
                 (1, [
@@ -57,6 +77,24 @@ class MemoryStore:
                     "CREATE INDEX IF NOT EXISTS idx_memory_author"
                     " ON memory(author_id)",
                 ]),
+                (3, [
+                    "CREATE TABLE IF NOT EXISTS pinned_facts ("
+                    " id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                    " channel_id TEXT NOT NULL,"
+                    " author_id TEXT NOT NULL,"
+                    " category TEXT NOT NULL,"
+                    " text TEXT NOT NULL,"
+                    " created_at REAL NOT NULL,"
+                    " UNIQUE(channel_id, author_id, category, text))",
+                    "CREATE INDEX IF NOT EXISTS idx_pinned_channel"
+                    " ON pinned_facts(channel_id, id)",
+                ]),
+                (4, [
+                    # promise / reservation の有効期限。期限切れは文脈へ
+                    # 入れない（古い約束・過ぎた予約が常時有効化する事故
+                    # の防止）。safety / prohibition は原則期限なし(NULL)。
+                    "ALTER TABLE pinned_facts ADD COLUMN expires_at REAL",
+                ]),
             ], namespace="edge.memory")
 
     def record(self, channel_id: str, author_id: str, text: str,
@@ -70,8 +108,109 @@ class MemoryStore:
                 (channel_id, author_id, text, float(created_at)))
             self._conn.commit()
 
+    # -- 固定事実 ------------------------------------------------------
+    def pin_fact(self, channel_id: str, author_id: str, category: str,
+                 text: str, created_at: float,
+                 expires_at: float | None = None) -> int:
+        """安全・禁止・約束・確定予約を固定事実として登録しidを返す。
+
+        同一内容の再登録は既存idを返す（冪等）。分類不正・本文空・
+        上限超過は登録拒否（ValueError）で閉じ、既存の固定事実を
+        追い出して空けることはしない。
+        """
+        if category not in PINNED_FACT_CATEGORIES:
+            raise ValueError(f"unknown pinned fact category: {category!r}")
+        text = text.strip()
+        if not channel_id or not author_id or not text:
+            raise ValueError("pinned fact needs channel, author and text")
+        if len(text) > MAX_PINNED_FACT_CHARS:
+            raise ValueError(
+                f"pinned fact exceeds {MAX_PINNED_FACT_CHARS} chars")
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT id FROM pinned_facts WHERE channel_id = ?"
+                " AND author_id = ? AND category = ? AND text = ?",
+                (channel_id, author_id, category, text)).fetchone()
+            if existing is not None:
+                return int(existing[0])
+            count, chars = self._conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(text)), 0)"
+                " FROM pinned_facts WHERE channel_id = ?",
+                (channel_id,)).fetchone()
+            if count + 1 > self._pinned_max_facts:
+                raise PinnedRegistrationBudgetExceededError(
+                    "pinned fact count budget exceeded for channel; "
+                    "consolidate or unpin before adding",
+                    count=count + 1, limit=self._pinned_max_facts,
+                    resource="pinned_fact_count")
+            if chars + len(text) > self._pinned_char_budget:
+                raise PinnedRegistrationBudgetExceededError(
+                    "pinned fact char budget exceeded for channel; "
+                    "consolidate or unpin before adding",
+                    count=chars + len(text),
+                    limit=self._pinned_char_budget,
+                    resource="pinned_fact_chars")
+            cur = self._conn.execute(
+                "INSERT INTO pinned_facts"
+                " (channel_id, author_id, category, text, created_at,"
+                "  expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (channel_id, author_id, category, text, float(created_at),
+                 None if expires_at is None else float(expires_at)))
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def unpin_fact(self, fact_id: int) -> bool:
+        """固定事実を明示的に解除する。解除したときだけTrue。"""
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM pinned_facts WHERE id = ?", (int(fact_id),))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def pinned_fact_records(self, channel_id: str) -> tuple[dict, ...]:
+        """固定事実の台帳行（id・主体・分類・期限）を登録順に返す。
+
+        登録フロー（edge.pinned_registration）の権限判定・解除・訂正が
+        使う公開API。本文の所有はこのモジュールのまま。
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, author_id, category, text, created_at,"
+                " expires_at FROM pinned_facts WHERE channel_id = ?"
+                " ORDER BY id", (channel_id,)).fetchall()
+        return tuple(
+            {"id": int(r[0]), "author_id": r[1], "category": r[2],
+             "text": r[3], "created_at": float(r[4]),
+             "expires_at": None if r[5] is None else float(r[5])}
+            for r in rows)
+
+    def pinned_facts_for(self, channel_id: str,
+                         now: float | None = None) -> tuple[ContextItem, ...]:
+        """チャンネルの固定事実を登録順に返す（鮮度で絞らない）。
+
+        now を渡した場合は有効期限切れ（expires_at <= now）を除く。
+        期限切れ行自体は台帳に残り、明示解除か削除請求で消える。
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT author_id, category, text, created_at"
+                " FROM pinned_facts WHERE channel_id = ?"
+                " AND (? IS NULL OR expires_at IS NULL OR expires_at > ?)"
+                " ORDER BY id",
+                (channel_id, now, now)).fetchall()
+        return tuple(
+            ContextItem(tier=f"pinned:{category}", author_id=author_id,
+                        text=text, created_at=float(created_at))
+            for author_id, category, text, created_at in rows)
+
     def context_for(self, candidate: Candidate, now: float) -> ContextPacket:
-        """候補チャンネルの文脈を鮮度階層の予算内で新しい順に返す。"""
+        """候補チャンネルの文脈を返す。
+
+        固定事実は鮮度・階層予算・直近500件制限の外で常時全件を
+        先頭へ入れ、その後に鮮度階層の予算内で選んだ項目を古い順に
+        並べる。
+        """
+        pinned = self.pinned_facts_for(candidate.channel_id, now=now)
         with self._lock:
             rows = self._conn.execute(
                 "SELECT author_id, text, created_at FROM memory"
@@ -89,16 +228,27 @@ class MemoryStore:
                                      text=text,
                                      created_at=float(created_at)))
         items.reverse()  # 古い順に戻して会話の流れを保つ
-        return ContextPacket(items=tuple(items),
-                             total_chars=sum(used.values()))
+        pinned_chars = sum(len(item.text) for item in pinned)
+        return ContextPacket(
+            items=pinned + tuple(items),
+            total_chars=pinned_chars + sum(used.values()),
+            pinned_chars=pinned_chars)
 
     def delete_user(self, author_id: str) -> int:
-        """削除要求に応じ、対象ユーザーの記憶を消して件数を返す。"""
+        """削除要求に応じ、対象ユーザーの記憶と固定事実を消す。
+
+        本人の削除請求は固定事実の保持より優先する。返り値は
+        記憶＋固定事実の削除件数合計。
+        """
         with self._lock:
             cur = self._conn.execute(
                 "DELETE FROM memory WHERE author_id = ?", (author_id,))
+            deleted = cur.rowcount
+            cur = self._conn.execute(
+                "DELETE FROM pinned_facts WHERE author_id = ?", (author_id,))
+            deleted += cur.rowcount
             self._conn.commit()
-            return cur.rowcount
+            return deleted
 
     def purge_expired(self, now: float,
                       retention_seconds: float = 180 * _DAY) -> int:
@@ -106,7 +256,8 @@ class MemoryStore:
 
         境界ちょうど（now - created_at == retention）は保持し、
         それより古いものだけを消す。secure_delete有効化済みのため、
-        削除行の本文は空きページにも残らない。
+        削除行の本文は空きページにも残らない。固定事実は保持期間
+        パージの対象外であり、明示解除か削除請求でのみ消える。
         """
         cutoff = float(now) - float(retention_seconds)
         with self._lock:

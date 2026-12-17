@@ -29,9 +29,17 @@ ALLOWLIST: dict[str, tuple[frozenset[str], str]] = {
                        "Edgeの単一egress。Discord実送信はここにだけ実装する"),
     "edge/discord_adapter.py": (frozenset({"network"}),
                                 "Discord接続境界。送信transportはここにだけ置く"),
-    "client/http_client.py": (frozenset({"http"}),
-                              "Edge側HTTPクライアント境界（配布対象）。"
-                              "loopback限定をコードで強制し、http以外は許可しない"),
+    "edge/discord_live.py": (frozenset({"network"}),
+                             "discord.py実接続境界。Gateway接続とegress注入"
+                             "transport、同意限定VC受信はここにだけ置く"),
+    "client/http_client.py": (frozenset({"http", "ssl"}),
+                              "Edge側HTTP(S)クライアント境界（配布対象）。"
+                              "平文はloopback限定、別ホスト間は証明書検証付き"
+                              "TLSをコードで強制する"),
+    "edge/tests/test_discord_live.py": (
+        frozenset({"urllib"}),
+        "Botセッション確認テストでHTTPError/URLErrorを合成するだけ。"
+        "opener注入で実接続はしない"),
     "checks/run_all.py": (frozenset({"subprocess"}),
                           "CI入口。固定argvでローカルテストを実行するだけで、"
                           "shellもネットワークも使わない"),

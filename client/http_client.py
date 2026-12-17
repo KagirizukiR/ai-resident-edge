@@ -1,12 +1,22 @@
-"""client.http_client: ゲートウェイへのHTTPクライアント（配布対象）。
+"""client.http_client: ゲートウェイへのHTTP(S)クライアント（配布対象）。
 
-TLS境界・必読:
-この雛形は平文HTTPであり、localhost（loopback）限定である。
-loopback以外の宛先はコードで拒否する。本番でEdge（相手方VM）と
-ゲートウェイ（こちら側）を別ホスト間で接続する場合は、TLS終端
-（証明書検証付きHTTPS、またはmTLS）をこのtransportの外側／
-差し替え先で必ず用意すること。平文のまま外部ネットワークへ
-出すことは、顧客トークンと最小文脈が盗聴・改竄されるため禁止である。
+TLS境界・必読（顧客VM前提で確定した方式）:
+Edgeは顧客VM上で常駐し、接続は常にEdge→Coreの外向きだけである。
+顧客VM側に待ち受けポートもサーバー証明書も置かない。TLS終端は
+Core側（core.http_server）が行い、Edgeは証明書検証付きHTTPSで
+接続する（use_tls=True）。証明書はCoreの公開ドメインに対する
+公開CA証明書を前提とし、EdgeはOS標準の信頼ストアで検証する
+（私有CAを使う場合だけ ca_file で明示する。mTLSは任意の追加層で、
+client_cert_file/client_key_file を渡した場合だけ有効になる）。
+
+fail-closed: loopback以外への平文接続はコードで拒否する。
+TLS接続が失敗しても平文へフォールバックしない。証明書検証失敗は
+TransportError(code="tls_certificate_invalid", retryable=False) と
+して区別し、接続失敗・timeout（retryable=True）と分ける。
+再試行の所有者はここではなくpendingワーカーであり、本クライアント
+は1回だけ試す。失敗は on_transport_failure コールバックへ
+メタデータだけ（コード・再試行可否・時刻。トークン・本文なし）を
+渡して機械記録できるようにする。
 
 責務: HTTPの送り口だけを持つ。判断・生成・上限はゲートウェイ側、
 候補抽出・guard・egressはEdgeの責務のままで、ここでは触らない。
@@ -25,6 +35,7 @@ from __future__ import annotations
 import http.client
 import json
 import secrets
+import ssl
 import time
 from typing import Callable
 
@@ -58,21 +69,51 @@ class TransportError(Exception):
 
     status: HTTPステータス（接続失敗時は0）。
     error: サーバーが返したエラー種別名（あれば）。
+    code: 機械判定用コード（tls_certificate_invalid / tls_failed /
+          connect_failed / timeout / http_error）。
+    retryable: 再試行で直りうるか。証明書検証失敗は設定・証明書側の
+          問題であり、再試行しても直らないためFalse。
     """
 
     def __init__(self, message: str, *, status: int = 0,
-                 error: str = "") -> None:
+                 error: str = "", code: str = "http_error",
+                 retryable: bool = False) -> None:
         super().__init__(message)
         self.status = status
         self.error = error
+        self.code = code
+        self.retryable = retryable
 
 
 def _require_loopback(host: str) -> None:
     if host not in LOOPBACK_HOSTS:
         raise ValueError(
-            "平文HTTP雛形はlocalhost限定である。"
-            f"loopback以外の宛先は拒否する: {host!r}。"
-            "本番はTLS終端を用意してtransportを差し替えること。")
+            "平文HTTPはlocalhost限定である。"
+            f"loopback以外の平文宛先は拒否する: {host!r}。"
+            "別ホスト間はuse_tls=True（証明書検証付きHTTPS）を使うこと。")
+
+
+def build_client_ssl_context(*, ca_file: str | None = None,
+                             client_cert_file: str | None = None,
+                             client_key_file: str | None = None
+                             ) -> ssl.SSLContext:
+    """Edge側TLS文脈。検証は常時有効で、無効化する経路は置かない。
+
+    ca_file未指定時はOS標準の信頼ストア（公開CA前提）。
+    client証明書は cert/key 両方そろった場合だけ読み込む（mTLS）。
+    ファイル欠落・形式不正はここで例外にし、平文へ落とさない。
+    """
+    if bool(client_cert_file) != bool(client_key_file):
+        raise ValueError(
+            "client_cert_file and client_key_file must be given together")
+    context = ssl.create_default_context(cafile=ca_file)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.check_hostname = True
+    context.verify_mode = ssl.CERT_REQUIRED
+    if client_cert_file:
+        context.load_cert_chain(certfile=client_cert_file,
+                                keyfile=client_key_file)
+    return context
 
 
 def instruction_from_dict(data: dict) -> WireInstruction:
@@ -106,8 +147,24 @@ class HttpCoreClient:
                  host: str = "127.0.0.1", port: int,
                  timeout_seconds: float = 10.0,
                  now_fn: Callable[[], float] = time.time,
-                 nonce_fn: Callable[[], str] | None = None) -> None:
-        _require_loopback(host)
+                 nonce_fn: Callable[[], str] | None = None,
+                 use_tls: bool = False,
+                 ca_file: str | None = None,
+                 client_cert_file: str | None = None,
+                 client_key_file: str | None = None,
+                 on_transport_failure: Callable[[dict], None] | None = None
+                 ) -> None:
+        if not use_tls:
+            _require_loopback(host)
+            if ca_file or client_cert_file or client_key_file:
+                raise ValueError(
+                    "TLS options require use_tls=True")
+        self._use_tls = bool(use_tls)
+        self._ssl_context = (
+            build_client_ssl_context(
+                ca_file=ca_file, client_cert_file=client_cert_file,
+                client_key_file=client_key_file) if use_tls else None)
+        self._on_transport_failure = on_transport_failure
         self._tenant_id = tenant_id
         self._token = token
         self._host = host
@@ -171,9 +228,23 @@ class HttpCoreClient:
     def health(self) -> bool:
         try:
             status, _ = self._request("GET", "/v1/health", None, {})
-        except ConnectionError:
+        except (ConnectionError, TransportError):
             return False
         return status == 200
+
+    @property
+    def use_tls(self) -> bool:
+        return self._use_tls
+
+    def _record_failure(self, code: str, retryable: bool) -> None:
+        if self._on_transport_failure is None:
+            return
+        try:
+            self._on_transport_failure({
+                "code": code, "retryable": bool(retryable),
+                "at": float(self._now_fn()), "tls": self._use_tls})
+        except Exception:
+            pass  # 記録の失敗で配送経路を止めない
 
     def _post(self, path: str, tenant_id: str, token: str,
               payload: dict) -> dict:
@@ -203,13 +274,36 @@ class HttpCoreClient:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             all_headers["Content-Type"] = "application/json"
             all_headers["Content-Length"] = str(len(body))
-        conn = http.client.HTTPConnection(
-            self._host, self._port, timeout=self._timeout)
+        # hostは証明書の名前（公開ドメイン）と一致させる。SNIと
+        # 証明書検証はHTTPSConnectionがhostに対して行う。
+        if self._use_tls:
+            conn: http.client.HTTPConnection = \
+                http.client.HTTPSConnection(
+                    self._host, self._port, timeout=self._timeout,
+                    context=self._ssl_context)
+        else:
+            conn = http.client.HTTPConnection(
+                self._host, self._port, timeout=self._timeout)
         try:
             conn.request(method, path, body=body, headers=all_headers)
             response = conn.getresponse()
             raw = response.read()
+        except ssl.SSLCertVerificationError as exc:
+            self._record_failure("tls_certificate_invalid", False)
+            raise TransportError(
+                "gateway TLS certificate verification failed",
+                code="tls_certificate_invalid", retryable=False) from exc
+        except ssl.SSLError as exc:
+            self._record_failure("tls_failed", True)
+            raise TransportError(
+                f"gateway TLS failed: {type(exc).__name__}",
+                code="tls_failed", retryable=True) from exc
+        except TimeoutError as exc:
+            self._record_failure("timeout", True)
+            raise ConnectionError(
+                "gateway unreachable: timeout") from exc
         except OSError as exc:
+            self._record_failure("connect_failed", True)
             raise ConnectionError(
                 f"gateway unreachable: {type(exc).__name__}") from exc
         finally:
@@ -222,4 +316,4 @@ class HttpCoreClient:
 
 
 __all__ = ["HttpCoreClient", "LOOPBACK_HOSTS", "TransportError",
-           "instruction_from_dict"]
+           "build_client_ssl_context", "instruction_from_dict"]

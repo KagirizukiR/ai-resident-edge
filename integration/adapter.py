@@ -34,7 +34,8 @@ from edge.contracts import verify_signature
 from edge.egress import Egress
 from edge.guard import Guard
 from edge.memory import MemoryStore
-from shared.wire import Action, GatewayError, GenerationKind, Signals
+from shared.wire import (Action, GatewayError, GenerationKind,
+                         PinnedFactsBudgetExceededError, Signals)
 from shared.wire import WireInstruction as CoreInstruction
 
 
@@ -124,6 +125,7 @@ class IntegrationAdapter:
         ack_sink: AckSink | None = None,
         pending_max_attempts: int = 5,
         pending_backoff_base_seconds: float = 30.0,
+        budget_alert_sink=None,
     ) -> None:
         self._extractor = extractor
         self._memory = memory
@@ -139,6 +141,10 @@ class IntegrationAdapter:
         self._ack_sink = ack_sink
         self._pending_max_attempts = pending_max_attempts
         self._pending_backoff_base = pending_backoff_base_seconds
+        # 固定事実の予算超過で生成が閉じた時の運用通知受け口。
+        # メタデータ dict だけを渡す（本文なし）。未配線なら通知なしで
+        # 従来どおり rejected として閉じる。実配送は注入先（ops側）。
+        self._budget_alert_sink = budget_alert_sink
         self._consecutive: dict[str, int] = {}
         self._pending: list[_PendingEntry] = []
         self._pending_ids: set[str] = set()
@@ -310,11 +316,14 @@ class IntegrationAdapter:
         )
 
     # -- 全体: 1イベントを1周させる --------------------------------------
-    def process_event(self, event: dict, now: float,
-                      kind: GenerationKind = GenerationKind.REPLY) -> Result:
-        prepared = self.prepare(event, now)
-        if isinstance(prepared, Result):
-            return prepared
+    def decide_and_deliver(self, prepared: Prepared, now: float,
+                           kind: GenerationKind = GenerationKind.REPLY
+                           ) -> Result:
+        """検知済み候補の判断・配送（遅い段階）。
+
+        event_pipeline が検知（prepare）と分離して呼ぶ公開API。
+        Core停止はpending退避、上限・認証等はrejectedで閉じる。
+        """
         try:
             core_instruction = self.request_core(prepared, now, kind=kind)
         except CoreUnavailable:
@@ -322,9 +331,27 @@ class IntegrationAdapter:
             return Result("core_unavailable", "pending")
         except GatewayError as exc:
             # 上限到達・認証・緊急停止など。投稿せず沈黙として閉じる。
+            # 固定事実の予算超過だけは運用通知へ配線する。
+            self._alert_pinned_budget(exc, now)
             self._extractor.mark_processed(prepared.candidate.event_id)
             return Result("rejected", type(exc).__name__)
         return self.deliver(prepared, core_instruction, now)
+
+    def _alert_pinned_budget(self, exc: Exception, now: float) -> None:
+        if self._budget_alert_sink is None or not isinstance(
+                exc, PinnedFactsBudgetExceededError):
+            return
+        try:
+            self._budget_alert_sink({**exc.alert_metadata(), "at": now})
+        except Exception:
+            pass  # 通知失敗で生成拒否の閉じ方を変えない
+
+    def process_event(self, event: dict, now: float,
+                      kind: GenerationKind = GenerationKind.REPLY) -> Result:
+        prepared = self.prepare(event, now)
+        if isinstance(prepared, Result):
+            return prepared
+        return self.decide_and_deliver(prepared, now, kind=kind)
 
     def _stash_pending(self, prepared: Prepared, now: float,
                        attempts: int = 0) -> None:
@@ -370,6 +397,7 @@ class IntegrationAdapter:
                     results.append(Result("core_unavailable", "pending"))
                 continue
             except GatewayError as exc:
+                self._alert_pinned_budget(exc, now)
                 self._extractor.mark_processed(
                     entry.prepared.candidate.event_id)
                 results.append(Result("rejected", type(exc).__name__))

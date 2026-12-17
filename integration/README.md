@@ -110,7 +110,26 @@ heartbeat、定期生成の標準構成を組み立てる。停止信号
 素材が無い日は生成せず上限も消費しない。失敗時はクールダウン後に
 再試行し、request_idは決定的に作って二重生成を防ぐ。
 
+## 固定事実の確認質問レーンと予算超過通知
+
+`pinned_lane.py` の `PinnedConfirmationLane` が確認待ち候補の提示を
+束ねる。質問文は `shared.wire` の定型テンプレートから機械生成し、
+ゲートウェイの機械署名（定型文だけ署名。LLM・自由意志・上限予約を
+通らない）→署名検証→`guard.verify_mechanical`（kill switch・宛先
+契約。本人申告は申告チャンネル、第三者申告は本人DMだけ）→egress
+の単一経路で配送する。再提示は発生直後・1日後・3日後の最大3回、
+候補失効（7日）後は提示しない。
+
+固定事実が文脈予算に収まらず生成が閉じた場合と、登録上限超過で
+確定が閉じた場合は、メタデータだけ（件数・必要量・予算。本文なし）
+を `budget_alert_sink` へ渡す。運用通知の文面生成と実配送は注入先
+（ops側 `pinned_budget_alert_sink`）が担い、重複抑制は通知
+dispatcher の dedupe 窓で行う。
+
 ## 未実装範囲
+
+- 確認質問の機械署名のHTTP transport（`handle_mechanical_confirmation`
+  は同一プロセス面まで。HTTPクライアント/サーバへの追加は実接続時）。
 
 - 本番通信経路のTLS終端と接続再試行の高度化。HTTP transport雛形は
   localhost限定・平文まで実装済み（上記TLS境界を参照）。

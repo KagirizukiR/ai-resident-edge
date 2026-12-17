@@ -3,16 +3,24 @@ from .candidate import CandidateExtractor
 from .consent import ConsentStore
 from .discord_adapter import (MockDiscordTransport, make_sender,
                               normalize_gateway_event)
+from .discord_live import (ConsentVoiceBuffer, DiscordLiveAdapter,
+                           DiscordLiveConfig, GatewayHealth)
 from .egress import Egress
 from .guard import Guard
 from .memory import MemoryStore
 from .observe import HeartbeatSender, PermissionPreflight
 from .retention import RetentionPolicy, RetentionSweeper
+from .transcribe_local import (FasterWhisperBackend, LocalTranscriber,
+                               SileroVadOnnxBackend, TranscriptResult)
 from .update import UpdateManager
 from .voice import TranscriptionRequest, VoicePipeline, VoiceSegment
 
-__all__ = ["CandidateExtractor", "ConsentStore", "Egress", "Guard",
-           "HeartbeatSender", "MemoryStore", "MockDiscordTransport",
+__all__ = ["CandidateExtractor", "ConsentStore", "ConsentVoiceBuffer",
+           "DiscordLiveAdapter", "DiscordLiveConfig", "Egress",
+           "FasterWhisperBackend", "GatewayHealth", "Guard",
+           "HeartbeatSender",
+           "LocalTranscriber", "MemoryStore", "MockDiscordTransport",
            "PermissionPreflight", "RetentionPolicy", "RetentionSweeper",
+           "SileroVadOnnxBackend", "TranscriptResult",
            "TranscriptionRequest", "UpdateManager", "VoicePipeline",
            "VoiceSegment", "make_sender", "normalize_gateway_event"]
