@@ -19,7 +19,7 @@ Copyright (c) 2026 All rights reserved.
 - numpy — BSD-3-Clause License（同梱部品の表記はwheel内
   ライセンスファイルに従います）
 
-推移的依存を含む全37件の固定版とライセンスは
+推移的依存を含む全38件（Python 3.13未満では37件）の固定版とライセンスは
 requirements-lock.txt と、別束オフライン依存束同梱の
 THIRD_PARTY_LICENSES.md に記録します。各wheel内の
 ライセンスファイルが正本です。

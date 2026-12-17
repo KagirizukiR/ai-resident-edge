@@ -7,13 +7,14 @@
 
 ## 前提
 
-- Linux + systemd、Python 3.11以上（`tomllib` 使用のため必須。
-  3.10以下では起動しない）。実行時依存は導入時にインストール
-  する。標準経路は別束のオフライン依存束（wheelhouse、約207MB）
-  ＋配布物同梱 `requirements-lock.txt`（全37件・版固定・
+- Linux + systemd、Python 3.11〜3.13（`tomllib` 使用のため3.11以上が必須。
+  3.10以下では起動せず、3.14以上は未実測）。実行時依存は導入時にインストール
+  する。標準経路は別束のオフライン依存束（wheelhouse、約285MB）
+  ＋配布物同梱 `requirements-lock.txt`（全38件・版固定・
   sha256付き）で、顧客VM側のネットワークは不要。対象は
-  Linux x86_64 / glibc 2.28以上 / CPython 3.11・3.12。
-  対象外（arm64、glibc 2.28未満、Python 3.13以上等）では
+  Linux x86_64 / glibc 2.28以上 / CPython 3.11・3.12・3.13
+  （arm64はarm64別束＋`requirements-lock-arm64.txt` を使う）。
+  対象外（glibc 2.28未満、Python 3.14以上等）では
   オフライン束を使わず、ネットワーク経路で
   `requirements.txt`（版範囲固定）を入れる。
 - VM最小要件（実測値。詳細は `deploy/CUSTOMER_README.md`）:

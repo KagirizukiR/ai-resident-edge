@@ -25,7 +25,7 @@
 - `deploy/LICENSE.txt` — ライセンス表記
 - `requirements.txt` — 実行時依存（版範囲固定、オンライン経路用）
 - `requirements-lock.txt` — オフライン導入用の固定版lock
-  （全37件・sha256付き。別束のオフライン依存束と対で使う）
+  （全38件・sha256付き。3.11/3.12では37件、3.13ではaudioop-lts含む38件。別束のオフライン依存束と対で使う）
 - `VERSION` — 本配布物の版
 - `package-manifest.json` — 同梱ファイル一覧と各ファイルの
   sha256（改変・欠落の機械確認用）
@@ -37,7 +37,7 @@
 | RAM | 最低512MB／推奨1GB | 最低2GB／推奨4GB（他サービス同居時） |
 | CPU | 1コア | 最低1専有コア／推奨2コア |
 | ディスク空き | 1GB以上 | 2GB以上（VM全体は10GB級） |
-| Python | 3.11以上 | 3.11以上 |
+| Python | 3.11〜3.13 | 3.11〜3.13 |
 | OS | Linux + systemd | Linux + systemd |
 
 根拠（実測）: text常駐は監督＋子プロセス合計約102MiB。
@@ -48,11 +48,11 @@ CPUは専有1コアでも実時間の約1/3で文字起こしできるが、
 常駐と同時実行するため2コアを推奨。ディスクは配布物＋
 実行時依存＋ASRモデルで約860MiB、更新・ログ分を見て
 空き2GB以上。Pythonは標準ライブラリ `tomllib` を使うため
-3.11以上が必須（3.10以下では起動しない）。
+3.11〜3.13が対象（`tomllib` のため3.10以下では起動せず、3.14以上は未実測）。
 
 ## 起動手順（要約。詳細は deploy/docs/INSTALL.md）
 
-前提: Linux + systemd、Python 3.11以上、上記最小要件。
+前提: Linux + systemd、Python 3.11〜3.13、上記最小要件。
 専用ユーザー
 `ai-resident` で常駐させ、rootで常駐させません。配置先は
 `/opt/ai-resident`、設定は `/etc/ai-resident`、データは
@@ -71,8 +71,8 @@ CPUは専有1コアでも実時間の約1/3で文字起こしできるが、
    # 依存は設置先venvへ（OS標準pythonへのpip installは
    # externally-managed環境で拒否される。python3-venv前提）。
    sudo python3 -m venv .venv
-   # 標準はオフライン依存束（別束、約207MB。Linux x86_64 /
-   # glibc 2.28以上 / CPython 3.11・3.12）でネットワークなし導入。
+   # 標準はオフライン依存束（別束、約285MB。Linux x86_64 /
+   # glibc 2.28以上 / CPython 3.11・3.12・3.13）でネットワークなし導入。
    sudo install -d -m 755 /opt/ai-resident-deps
    sudo tar -xzf ai-resident-edge-offline-deps-<版>.tar.gz \
      -C /opt/ai-resident-deps
