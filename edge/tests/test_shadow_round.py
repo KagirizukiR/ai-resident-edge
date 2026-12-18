@@ -8,10 +8,13 @@ from pathlib import Path
 
 from edge.discord_live import BotSessionHealth, GatewayHealth
 from integration.live_preflight import offline_preflight
-from integration.shadow_round import (DAY, ShadowPipeline,
+from integration.shadow_round import (DAY, GenerationResult,
+                                      ShadowPipeline, ShadowRefuse,
                                       ShadowSettings, aggregate_shadow,
-                                      evaluate_shadow_gate, read_ledger,
-                                      shadow_daily_report, shadow_gate,
+                                      evaluate_shadow_gate,
+                                      make_env_groq_generate,
+                                      read_ledger, shadow_daily_report,
+                                      shadow_gate,
                                       shadow_offline_preflight,
                                       shadow_round)
 from integration.verification_runner import VerificationConfig
@@ -158,34 +161,212 @@ class SyntheticRoundTest(unittest.TestCase):
             finally:
                 pipeline.close()
 
-    def test_groq_without_injected_evaluator_defers(self):
+    def test_groq_without_key_or_injection_defers(self):
+        # envキーも注入callableも無い Groq 設定は preflight で弾く。
         with tempfile.TemporaryDirectory() as tmp:
             cfg = config(tmp, shadow={
                 "generator": "groq",
                 "groq_api_key": "env:GROQ_API_KEY"})
             result = asyncio.run(shadow_round(
-                cfg, {"GROQ_API_KEY": "test-only-key"},
+                cfg, {},
                 synthetic_events=[event("g1", kind="mention")],
                 now_fn=lambda: 1000.0))
-            self.assertEqual(result["records"][0]["decision"], "defer")
+            self.assertFalse(result["ok"])
             self.assertEqual(
-                result["records"][0]["reason"], "llm_unavailable")
-            self.assertEqual(result["sink"]["records_total"], 0)
-            self.assertNotIn("test-only-key", str(result))
+                result["error"], "shadow_preflight_failed")
+            self.assertFalse(result["preflight"]["checks"][
+                "groq_key_present_if_selected"])
 
     def test_groq_injected_evaluator_generates(self):
+        # 注入経路は envキー無しでもよい（キーは注入側保持）。
+        # 台帳は key_source=injected で env経路と区別する。
         with tempfile.TemporaryDirectory() as tmp:
             cfg = config(tmp, shadow={
                 "generator": "groq",
                 "groq_api_key": "env:GROQ_API_KEY"})
             result = asyncio.run(shadow_round(
-                cfg, {"GROQ_API_KEY": "test-only-key"},
+                cfg, {},
                 synthetic_events=[event("g2", kind="mention")],
-                groq_generate=lambda _c: "評価枠生成文",
+                groq_generate=lambda _c: GenerationResult(
+                    text="評価枠生成文", evidence="groq",
+                    model="openai/gpt-oss-20b",
+                    key_source="injected", prompt_tokens=100,
+                    completion_tokens=20, total_tokens=120,
+                    latency_s=0.5, cost_usd_estimate=0.0000242,
+                    http_status=200),
                 now_fn=lambda: 1000.0))
+            record = result["records"][0]
+            self.assertEqual(record["decision"], "would_post")
+            self.assertEqual(record["generation_evidence"], "groq")
+            self.assertTrue(record["groq_quality_evidence"])
             self.assertEqual(
-                result["records"][0]["decision"], "would_post")
+                record["generation_key_source"], "injected")
+            self.assertEqual(record["total_tokens"], 120)
             self.assertEqual(result["sink"]["records_total"], 1)
+            self.assertEqual(
+                result["preflight"]["groq_key_source"], "injected")
+
+    def test_mock_ledger_is_not_groq_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = asyncio.run(shadow_round(
+                config(tmp), {},
+                synthetic_events=[event("m1", kind="mention"),
+                                  event("m2", kind="message")],
+                now_fn=lambda: 1000.0))
+            would, silence = result["records"]
+            self.assertEqual(would["generation_evidence"], "mock")
+            self.assertFalse(would["groq_quality_evidence"])
+            self.assertEqual(
+                would["generation_key_source"], "mock")
+            self.assertIsNone(would["total_tokens"])
+            self.assertEqual(silence["generation_evidence"], "none")
+            aggregate = aggregate_shadow(
+                read_ledger(result["ledger_path"]),
+                started_at=0.0, days=1)
+            # event_at=1000 は day0 窓内
+            self.assertEqual(
+                aggregate["would_post_by_evidence"],
+                {"mock": 1, "groq": 0, "none": 0})
+            self.assertEqual(aggregate["groq_quality_evidence"], 0)
+
+
+class _FakeResponse:
+    status = 200
+
+    def __init__(self, payload):
+        self._body = json.dumps(payload).encode("utf-8")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self):
+        return self._body
+
+
+class EnvGroqGenerateTest(unittest.TestCase):
+    """envキー直結callable。実ネットワーク・実キーは使わない。"""
+
+    def _candidate(self):
+        from edge.contracts import Candidate
+        return Candidate(
+            event_id="c1", channel_id=TEXT,
+            author_id="111111111111111111", kind="mention",
+            text="合成の呼びかけ", created_at=1000.0)
+
+    def _settings(self):
+        return ShadowSettings(
+            egress_mode="shadow", generator="groq",
+            groq_key_env="GROQ_API_KEY")
+
+    def test_env_key_call_metadata_and_no_key_leak(self):
+        seen = {}
+
+        def opener(request, timeout=None):
+            seen["url"] = request.full_url
+            seen["auth_present"] = bool(
+                request.get_header("Authorization"))
+            seen["payload"] = json.loads(request.data.decode())
+            return _FakeResponse({
+                "model": "openai/gpt-oss-20b",
+                "choices": [{"message": {"content": "合成返信です。"}}],
+                "usage": {"prompt_tokens": 100,
+                          "completion_tokens": 20,
+                          "total_tokens": 120}})
+
+        generate = make_env_groq_generate(
+            self._settings(), {"GROQ_API_KEY": "test-only-key"},
+            opener=opener, clock=iter([10.0, 10.4]).__next__)
+        result = generate(self._candidate())
+        self.assertEqual(result.text, "合成返信です。")
+        self.assertEqual(result.key_source, "env:GROQ_API_KEY")
+        self.assertEqual(result.total_tokens, 120)
+        self.assertAlmostEqual(result.latency_s, 0.4)
+        self.assertAlmostEqual(
+            result.cost_usd_estimate,
+            (100 * 0.17 + 20 * 0.36) / 1_000_000)
+        self.assertTrue(seen["auth_present"])
+        self.assertEqual(
+            seen["payload"]["reasoning_effort"], "low")
+        self.assertNotIn("test-only-key", str(result))
+        self.assertNotIn("test-only-key", str(seen["payload"]))
+
+    def test_missing_env_key_refuses_without_call(self):
+        calls = []
+        generate = make_env_groq_generate(
+            self._settings(), {},
+            opener=lambda *a, **k: calls.append(1))
+        with self.assertRaises(ShadowRefuse) as ctx:
+            generate(self._candidate())
+        self.assertEqual(ctx.exception.reason_code, "llm_unavailable")
+        self.assertEqual(
+            ctx.exception.metadata["generation_error"],
+            "key_env_missing")
+        self.assertEqual(calls, [])
+
+    def test_429_rate_limited_and_pipeline_latches(self):
+        import urllib.error
+        calls = []
+
+        def opener(request, timeout=None):
+            calls.append(1)
+            raise urllib.error.HTTPError(
+                request.full_url, 429, "rate", {}, None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = config(tmp, shadow={
+                "generator": "groq",
+                "groq_api_key": "env:GROQ_API_KEY"})
+            vconfig = VerificationConfig.from_config_dict(cfg, {})
+            pipeline = ShadowPipeline(
+                vconfig=vconfig,
+                settings=ShadowSettings.from_config_dict(cfg),
+                environ={"GROQ_API_KEY": "test-only-key"},
+                groq_generate=make_env_groq_generate(
+                    ShadowSettings.from_config_dict(cfg),
+                    {"GROQ_API_KEY": "test-only-key"},
+                    opener=opener),
+                now_fn=lambda: 1000.0)
+            try:
+                first = pipeline.process_event(
+                    event("r1", kind="mention"))
+                second = pipeline.process_event(
+                    event("r2", kind="mention", at=1001.0))
+            finally:
+                pipeline.close()
+            self.assertEqual(first["decision"], "defer")
+            self.assertEqual(first["reason"], "llm_rate_limited")
+            self.assertEqual(
+                first["generation_evidence"], "groq_failed")
+            self.assertEqual(first["generation_http_status"], 429)
+            self.assertFalse(first["groq_quality_evidence"])
+            # ラッチ: 2件目は再呼出せず defer（429即停止）
+            self.assertEqual(second["decision"], "defer")
+            self.assertEqual(second["reason"], "llm_rate_limited")
+            self.assertEqual(second["generation_attempts"], 0)
+            self.assertEqual(len(calls), 1)
+            self.assertNotIn("test-only-key", str(first))
+
+    def test_empty_response_retries_once(self):
+        bodies = [
+            {"model": "openai/gpt-oss-20b",
+             "choices": [{"message": {"content": ""}}],
+             "usage": {"prompt_tokens": 10,
+                       "completion_tokens": 5, "total_tokens": 15}},
+            {"model": "openai/gpt-oss-20b",
+             "choices": [{"message": {"content": "再試行で生成。"}}],
+             "usage": {"prompt_tokens": 10,
+                       "completion_tokens": 8, "total_tokens": 18}},
+        ]
+        generate = make_env_groq_generate(
+            self._settings(), {"GROQ_API_KEY": "test-only-key"},
+            opener=lambda req, timeout=None: _FakeResponse(
+                bodies.pop(0)))
+        result = generate(self._candidate())
+        self.assertEqual(result.attempts, 2)
+        self.assertEqual(result.total_tokens, 33)
 
 
 class FakeAdapter:

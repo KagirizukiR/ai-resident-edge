@@ -10,10 +10,20 @@ ShadowSinkTransport / shadow_quality分類器）を束ね、次の1周を閉じ�
 
 - 生成は mock が既定（決定的・外部呼出なし・利用者本文を写さない）。
   ``edge.shadow.generator = "groq"`` はキー env 参照
-  （``edge.shadow.groq_api_key = "env:NAME"``）だけを受け付け、実呼出は
-  既存評価枠が注入する callable がある時だけ行う。注入が無ければ
-  生成段で fail-closed に defer（llm_unavailable）へ倒し、mock生成文を
-  Groq生成と偽らない。キー実値は読んでも結果・台帳へ出さない。
+  （``edge.shadow.groq_api_key = "env:NAME"``）だけを受け付け、組み込み
+  callable が呼出時に env からキーを読んで Groq API を直接呼ぶ
+  （レーンC第274波で実配線）。既存評価枠／コネクタ経路の callable 注入
+  も併用でき、その場合は env キーが無くてもよい（キーは注入側が保持し
+  本モジュールは値を見ない）。どちらも無い／失敗時は生成段で
+  fail-closed に defer へ倒し、mock生成文を Groq生成と偽らない。
+  HTTP 429 等の生成失敗はラッチし、以後の宛先ありイベントは再呼出
+  せず defer する。キー実値は結果・台帳・ログへ出さない。
+- 台帳は生成証拠を区別する: ``generation_evidence`` は
+  mock / groq / groq_failed / none、``groq_quality_evidence`` は
+  Groq生成で would_post になった記録だけ true。Groq記録には
+  key_source（``env:<名前>`` または ``injected``）・model・
+  prompt/completion/total トークン・遅延・原価見積・HTTP status を
+  メタデータとして残す（本文・生成文は従来どおり残さない）。
 - 判定は機械規則: 宛先あり（mention/reply）だけ生成して would_post、
   通常発言は沈黙（no_reason_to_speak）。guard（kill switch・頻度・
   連続・許可チャンネル）は生成前に効き、止められた判断は rejected。
@@ -65,6 +75,11 @@ from edge.discord_adapter import DiscordSendRequest
 from edge.discord_live import (HAS_DISCORD, DiscordLiveAdapter,
                                DiscordLiveConfig, ShadowSinkTransport,
                                check_bot_session)
+from edge.groq_client import (DEFAULT_GROQ_MODEL, GenerationResult,
+                              GroqGenerateError, groq_cost_usd_estimate,
+                              groq_prompt)
+from edge.groq_client import (
+    make_env_groq_generate as _make_env_groq_generate)
 from edge.guard import Guard
 from edge.shadow_quality import DecisionSignals, VerdictSinkWriter
 
@@ -92,10 +107,16 @@ _SNOWFLAKE = re.compile(r"^[0-9]{17,20}$")
 
 
 class ShadowRefuse(Exception):
-    """生成・開始の fail-closed 拒否。理由コードだけを持つ。"""
+    """生成・開始の fail-closed 拒否。理由コードと安全なメタデータを持つ。
 
-    def __init__(self, reason_code: str):
+    metadata には model / key_source / http_status / latency 等だけを
+    入れる。キー実値・本文・生成文は入れない。
+    """
+
+    def __init__(self, reason_code: str,
+                 metadata: dict | None = None):
         self.reason_code = reason_code
+        self.metadata = dict(metadata or {})
         super().__init__(reason_code)
 
 
@@ -138,7 +159,8 @@ class ShadowSettings:
 
 def shadow_offline_preflight(
         config: dict, environ: Mapping[str, str] | None = None,
-        *, has_discord: bool = HAS_DISCORD) -> dict:
+        *, has_discord: bool = HAS_DISCORD,
+        groq_injected: bool = False) -> dict:
     """影武者開始前の無接続判定。秘密の実値は結果へ含めない。
 
     live-round の ready_for_live とは別判定: 影武者は投稿・VC接続を
@@ -180,18 +202,22 @@ def shadow_offline_preflight(
         "egress_mode_shadow": settings.egress_mode == "shadow",
         "generator_known": settings.generator in GENERATORS,
         "groq_key_env_ref": settings.groq_key_ref_ok,
+        # Groq選択時は env キーか、注入callable（コネクタ/評価枠が
+        # キーを保持する経路）のどちらかが要る。どちらも無ければ
+        # 生成できない設定として structural に弾く。
         "groq_key_present_if_selected": settings.generator != "groq"
-        or groq_key_present,
+        or groq_key_present or groq_injected,
     }
     warnings = []
     if vconfig is not None and not vconfig.adult_role_id:
         warnings.append(
             "adult_role_missing: VCは影武者で無効のため開始は妨げない"
             "（VC拝聴はlive-round/常駐側でadult_role必須のまま）")
-    if settings.generator == "groq":
+    if settings.generator == "groq" and groq_injected \
+            and not groq_key_present:
         warnings.append(
-            "groq_real_call_requires_injected_evaluator: キーはenv参照"
-            "のみ。注入が無い生成はllm_unavailableでdeferに倒れる")
+            "groq_via_injected_callable: envキーは無く、注入callable"
+            "（コネクタ/評価枠）経由で生成する。台帳 key_source=injected")
     structural_ok = all(checks.values())
     return {
         "ok": bool(structural_ok and token_present and has_discord),
@@ -213,6 +239,12 @@ def shadow_offline_preflight(
         if settings.generator == "groq" else None,
         "groq_key_present": groq_key_present
         if settings.generator == "groq" else None,
+        "groq_key_source": (
+            f"env:{settings.groq_key_env}" if groq_key_present
+            else "injected" if groq_injected else None)
+        if settings.generator == "groq" else None,
+        "groq_model": (settings.groq_model or DEFAULT_GROQ_MODEL)
+        if settings.generator == "groq" else None,
         "discord_token_env": token_env or None,
         "discord_token_present": token_present,
         "discord_py_installed": bool(has_discord),
@@ -220,6 +252,33 @@ def shadow_offline_preflight(
         "stages": ["candidate_extract", "silence_reply_decision",
                    "generate", "shadow_sink_record", "ledger_record"],
     }
+
+
+_groq_prompt = groq_prompt
+
+
+def make_env_groq_generate(settings: ShadowSettings,
+                           environ: Mapping[str, str] | None = None,
+                           *, opener=None, timeout_s: float = 60.0,
+                           clock: Callable[[], float] = time.monotonic):
+    """ShadowSettings から envキー直結callableを作る薄い配線。
+
+    HTTP実体は edge.groq_client（単一境界）に置き、ここでは
+    GroqGenerateError を ShadowRefuse へ変換するだけ。
+    """
+    inner = _make_env_groq_generate(
+        key_env=settings.groq_key_env, model=settings.groq_model,
+        environ=environ, opener=opener, timeout_s=timeout_s,
+        clock=clock)
+
+    def generate(candidate: Candidate) -> GenerationResult:
+        try:
+            return inner(candidate)
+        except GroqGenerateError as exc:
+            raise ShadowRefuse(
+                exc.reason_code, exc.metadata) from None
+
+    return generate
 
 
 def mock_generate(candidate: Candidate) -> str:
@@ -237,8 +296,10 @@ class ShadowPipeline:
     vconfig: VerificationConfig
     settings: ShadowSettings = field(default_factory=ShadowSettings)
     environ: Mapping[str, str] | None = None
-    # Groq実呼出は既存評価枠の注入だけ。未注入なら fail-closed。
-    groq_generate: Callable[[Candidate], str] | None = None
+    # Groq実呼出: 注入callable（コネクタ/評価枠）があればそれを、
+    # 無ければ env キー直結の組み込みcallableを使う。どちらも
+    # 使えなければ fail-closed に defer する。
+    groq_generate: Callable | None = None
     now_fn: Callable[[], float] = time.time
     self_author_id: str = ""
 
@@ -249,6 +310,12 @@ class ShadowPipeline:
     _sink: ShadowSinkTransport = field(init=False, repr=False)
     _verdicts: VerdictSinkWriter = field(init=False, repr=False)
     _counts: dict = field(init=False, default_factory=dict, repr=False)
+    # 生成失敗ラッチ: 429等で一度倒れたら以後の宛先ありイベントは
+    # 再呼出せず defer する（429即停止・連打防止）。
+    _generation_latch: str = field(
+        init=False, default="", repr=False)
+    _env_groq_generate: Callable | None = field(
+        init=False, default=None, repr=False)
     _lock: threading.Lock = field(
         init=False, default_factory=threading.Lock, repr=False)
 
@@ -290,23 +357,60 @@ class ShadowPipeline:
         self._extractor.close()
         self._sink.close()
 
-    def _generate(self, candidate: Candidate) -> str:
+    def _generate(self, candidate: Candidate) -> GenerationResult:
         if self.settings.generator == "mock":
-            return mock_generate(candidate)
-        if self.settings.generator == "groq":
-            env = os.environ if self.environ is None else self.environ
-            if not env.get(self.settings.groq_key_env, "").strip():
-                raise ShadowRefuse("llm_unavailable")
-            if self.groq_generate is None:
-                # キー参照だけでは実呼出しない。mockで代用もしない。
-                raise ShadowRefuse("llm_unavailable")
-            return str(self.groq_generate(candidate))
-        raise ShadowRefuse("llm_unavailable")
+            return GenerationResult(
+                text=mock_generate(candidate), evidence="mock",
+                key_source="mock")
+        if self.settings.generator != "groq":
+            raise ShadowRefuse("llm_unavailable")
+        if self._generation_latch:
+            raise ShadowRefuse(self._generation_latch, {
+                "generation_evidence": "groq_failed",
+                "generation_model": (self.settings.groq_model
+                                     or DEFAULT_GROQ_MODEL),
+                "generation_key_source": (
+                    "injected" if self.groq_generate is not None
+                    else f"env:{self.settings.groq_key_env}"),
+                "generation_error": "latched_after_failure",
+                "generation_attempts": 0})
+        try:
+            if self.groq_generate is not None:
+                raw = self.groq_generate(candidate)
+                if isinstance(raw, GenerationResult):
+                    return raw
+                # 旧来の str 戻り注入: usage等は不明として null で残し、
+                # env経路の証拠とは key_source で区別する。
+                return GenerationResult(
+                    text=str(raw), evidence="groq",
+                    model=self.settings.groq_model or None,
+                    key_source="injected")
+            if self._env_groq_generate is None:
+                self._env_groq_generate = make_env_groq_generate(
+                    self.settings, self.environ)
+            return self._env_groq_generate(candidate)
+        except ShadowRefuse as exc:
+            self._generation_latch = exc.reason_code
+            raise
+        except Exception as exc:
+            # 注入callableの想定外例外も fail-closed + ラッチ。
+            self._generation_latch = "llm_unavailable"
+            raise ShadowRefuse("llm_unavailable", {
+                "generation_evidence": "groq_failed",
+                "generation_model": (self.settings.groq_model
+                                     or DEFAULT_GROQ_MODEL),
+                "generation_key_source": (
+                    "injected" if self.groq_generate is not None
+                    else f"env:{self.settings.groq_key_env}"),
+                "generation_error": type(exc).__name__,
+            }) from None
 
     def _record(self, *, event: dict, decision: str, reason: str,
                 kind: str, detected_at: float, decided_at: float,
                 generated_text: str = "", sink_message_id: str = "",
-                guard_passed: bool = False) -> dict:
+                guard_passed: bool = False,
+                generation: GenerationResult | None = None,
+                generation_failure: dict | None = None) -> dict:
         event_at = float(event.get("created_at") or 0.0) or detected_at
         record = {
             "type": "shadow_decision",
@@ -329,7 +433,35 @@ class ShadowPipeline:
             if generated_text else None,
             "sink_message_id": sink_message_id or None,
             "posted": False,
+            # 生成証拠の区別: mock判定をGroq品質証拠にしない。
+            "generation_evidence": "none",
+            "groq_quality_evidence": bool(
+                generation is not None
+                and generation.evidence == "groq"
+                and decision == "would_post"),
+            "generation_model": None,
+            "generation_key_source": None,
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "total_tokens": None,
+            "generation_latency_s": None,
+            "generation_cost_usd_estimate": None,
+            "generation_http_status": None,
+            "generation_attempts": None,
+            "generation_error": None,
         }
+        if generation is not None:
+            record.update(generation.ledger_metadata())
+        if generation_failure:
+            for key in ("generation_evidence", "generation_model",
+                        "generation_key_source", "prompt_tokens",
+                        "completion_tokens", "total_tokens",
+                        "generation_latency_s",
+                        "generation_cost_usd_estimate",
+                        "generation_http_status",
+                        "generation_attempts", "generation_error"):
+                if key in generation_failure:
+                    record[key] = generation_failure[key]
         self._ledger.append(record)
         with self._lock:
             self._counts[decision] = self._counts.get(decision, 0) + 1
@@ -379,21 +511,23 @@ class ShadowPipeline:
                     decided_at=float(self.now_fn()),
                     guard_passed=True)
             try:
-                text = self._generate(candidate)
+                generation = self._generate(candidate)
             except ShadowRefuse as exc:
                 return self._record(
                     event=event, decision="defer",
                     reason=exc.reason_code, kind=candidate.kind,
                     detected_at=detected_at,
                     decided_at=float(self.now_fn()),
-                    guard_passed=True)
+                    guard_passed=True,
+                    generation_failure=exc.metadata)
+            text = generation.text
             if not text.strip() or len(text) > 2000:
                 return self._record(
                     event=event, decision="rejected",
                     reason="text_length", kind=candidate.kind,
                     detected_at=detected_at,
                     decided_at=float(self.now_fn()),
-                    guard_passed=True)
+                    guard_passed=True, generation=generation)
             result = self._sink.send_message(DiscordSendRequest(
                 channel_id=candidate.channel_id, content=text,
                 reply_to_message_id=candidate.event_id
@@ -408,7 +542,7 @@ class ShadowPipeline:
                 decided_at=float(self.now_fn()),
                 generated_text=text,
                 sink_message_id=result.message_id,
-                guard_passed=True)
+                guard_passed=True, generation=generation)
         finally:
             self._extractor.mark_processed(
                 candidate.event_id, at=detected_at)
@@ -491,12 +625,28 @@ def aggregate_shadow(rows: list[dict], *, started_at: float,
                 i += 1
         return windows
 
+    would_by_evidence = {
+        name: sum(1 for r in window
+                  if r.get("decision") == "would_post"
+                  and r.get("generation_evidence") == name)
+        for name in ("mock", "groq", "none")}
     return {
         "started_at": started_at,
         "days": days,
         "per_day": per_day,
         "final_decisions": len(final),
         "would_post": len(post_times),
+        # mock の would_post と Groq品質証拠を集計でも混ぜない。
+        "would_post_by_evidence": would_by_evidence,
+        "groq_quality_evidence": sum(
+            1 for r in window if r.get("groq_quality_evidence")),
+        "groq_total_tokens": sum(
+            int(r.get("total_tokens") or 0) for r in window
+            if r.get("generation_evidence") == "groq"),
+        "groq_cost_usd_estimate": round(sum(
+            float(r.get("generation_cost_usd_estimate") or 0)
+            for r in window
+            if r.get("generation_evidence") == "groq"), 8),
         "max_detection_delay_s": max(
             (float(r.get("detection_delay_s") or 0) for r in final),
             default=0.0),
@@ -612,7 +762,7 @@ async def shadow_round(
         synthetic_events: list[dict] | None = None,
         session_checker: Callable = check_bot_session,
         adapter_factory: Callable | None = None,
-        groq_generate: Callable[[Candidate], str] | None = None,
+        groq_generate: Callable | None = None,
         now_fn: Callable[[], float] = time.time,
         has_discord: bool = HAS_DISCORD) -> dict:
     """影武者1周入口。
@@ -624,7 +774,8 @@ async def shadow_round(
     """
     env = os.environ if environ is None else environ
     preflight = shadow_offline_preflight(
-        config, env, has_discord=has_discord)
+        config, env, has_discord=has_discord,
+        groq_injected=groq_generate is not None)
     result: dict = {"preflight": preflight, "ok": False,
                     "exit_code": 2, "posted": False}
     if not preflight["structural_ok"]:
