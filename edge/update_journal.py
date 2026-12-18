@@ -435,7 +435,13 @@ def classify_install(install_dir: str, journal: dict) -> dict:
     states: dict[str, str] = {}
     for name, entry in journal["files"].items():
         current = _file_sha256(install / _safe_relpath(name))
-        if current == entry["new_sha256"]:
+        if entry["old_sha256"] == entry["new_sha256"] \
+                and current == entry["new_sha256"]:
+            # 旧・新で内容が変わらないファイルは判定材料にならない。
+            # new扱いにすると旧版一式でもpartialになり、不要な
+            # スナップショット復旧が走る（第322波実測で検出）。
+            states[name] = "both"
+        elif current == entry["new_sha256"]:
             states[name] = "new"
         elif current == entry["old_sha256"]:
             states[name] = "old"
@@ -443,16 +449,50 @@ def classify_install(install_dir: str, journal: dict) -> dict:
             return {"state": "manual",
                     "reason": f"file_neither:{name}",
                     "version": version}
-    unique = set(states.values())
-    if unique == {"new"} and version == journal["to_version"]:
+    unique = set(states.values()) - {"both"}
+    if unique <= {"new"} and version == journal["to_version"]:
         state = "new_complete"
-    elif unique == {"old"} and version == journal["from_version"]:
+    elif unique <= {"old"} and version == journal["from_version"]:
         state = "old_complete"
     else:
         # 旧・新の混在、またはVERSION切替直前/直後の途中死。
         state = "partial"
     return {"state": state, "reason": "", "version": version,
             "file_states": states}
+
+
+# 原子置換の一時ファイル接尾辞。適用・復旧の途中でSIGKILLされると
+# 対象dirへ残り、ジャーナル分類にも復旧にも現れないため、回復確定
+# 時に掃除する（第322波実測で残存を検出）。
+STALE_TEMP_SUFFIXES = (".update", ".journal-tmp")
+
+
+def cleanup_stale_update_temps(install_dir: str,
+                               journal: dict | None = None) -> int:
+    """設置先に残った更新用一時ファイルを消し、件数を返す。
+
+    ジャーナル記載ファイル自体は対象にしない。symlinkはたどらず、
+    通常ファイルだけを消す。
+    """
+    install = Path(install_dir).expanduser()
+    declared = set((journal or {}).get("files") or ())
+    removed = 0
+    if not install.is_dir():
+        return 0
+    for path in sorted(install.rglob("*")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        rel = str(path.relative_to(install))
+        if rel in declared or rel.startswith(
+                (BACKUP_DIRNAME + "/", ARCHIVE_DIRNAME + "/")):
+            continue
+        if path.name.endswith(STALE_TEMP_SUFFIXES):
+            try:
+                path.unlink()
+                removed += 1
+            except OSError:
+                pass
+    return removed
 
 
 def restore_snapshot(install_dir: str, journal: dict,
@@ -481,6 +521,7 @@ def restore_snapshot(install_dir: str, journal: dict,
             content = (backup / "files"
                        / _safe_relpath(name)).read_bytes()
             _atomic_write(target, content)
+    cleanup_stale_update_temps(install_dir, journal)
 
 
 __all__ = [
@@ -488,8 +529,8 @@ __all__ = [
     "ENV_JOURNAL_FILE", "JOURNAL_FILENAME", "JournalError",
     "PENDING_PHASES", "PHASE_APPLYING", "PHASE_MANUAL_REQUIRED",
     "NOTIFICATION_FILENAME", "RECOVERY_LOG_FILENAME", "SCHEMA",
-    "SETTLED_PHASES",
-    "archive_dir_for", "archive_settled_snapshot", "begin_update",
+    "SETTLED_PHASES", "STALE_TEMP_SUFFIXES",
+    "archive_dir_for", "cleanup_stale_update_temps", "archive_settled_snapshot", "begin_update",
     "classify_install", "journal_paths",
     "pending_journal", "read_journal", "reserved_package_paths",
     "restore_snapshot", "settle_journal", "verify_snapshot",

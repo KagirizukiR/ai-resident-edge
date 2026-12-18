@@ -69,7 +69,9 @@ from pathlib import Path
 import edge.manual_notify as manual_notify
 from edge.update import UpdateManager
 from edge.update_apply import apply_package, load_package
+from edge.update_lock import ENV_OFFLINE_DEPS_DIR, judge_lock_change
 from edge.update_journal import (JournalError, classify_install,
+                                 cleanup_stale_update_temps,
                                  journal_paths, pending_journal,
                                  read_journal, reserved_package_paths,
                                  restore_snapshot, settle_journal,
@@ -236,7 +238,8 @@ def apply_update_and_restart(
         heartbeat_file: str = "",
         health_timeout_seconds: float = DEFAULT_HEALTH_TIMEOUT_SECONDS,
         stop_timeout_seconds: float = 10.0,
-        journal_file: str = "", backup_dir: str = "") -> dict:
+        journal_file: str = "", backup_dir: str = "",
+        offline_deps_dir: str = "") -> dict:
     """更新適用と実プロセス再起動を一連で実行する。
 
     戻り値 action: applied（新版子プロセス稼働中）/
@@ -276,6 +279,16 @@ def apply_update_and_restart(
                 "tenant_id": tenant_id,
                 "version": manager.current_version,
                 "child_pid": service.pid, "child_touched": False}
+    # lock変更判定も子停止前に行う（第322波）。判定不能・lock変更は
+    # 稼働中サービスを止めずにfail-closedで拒否する。
+    lock_judgment = judge_lock_change(
+        install_dir, files, offline_deps_dir=offline_deps_dir)
+    if lock_judgment["action"] == "refused":
+        return {"action": "refused", "reason": lock_judgment["reason"],
+                "tenant_id": tenant_id,
+                "version": manager.current_version,
+                "child_pid": service.pid, "child_touched": False,
+                "lock_judgment": lock_judgment}
 
     old_pid = service.pid
     old_exit = service.stop(timeout_seconds=stop_timeout_seconds)
@@ -297,7 +310,8 @@ def apply_update_and_restart(
             manifest=manifest, files=files, manager=manager, now=now,
             health_check=_health_check,
             journal_file=str(journal_path),
-            backup_dir=str(backup_path))
+            backup_dir=str(backup_path),
+            offline_deps_dir=offline_deps_dir)
     except Exception:
         # apply_packageは例外時もファイルを復旧済み。旧版で再起動
         # してから例外を伝える（サービスを止めたままにしない）。
@@ -448,6 +462,7 @@ def recover_pending_update(
     if classified["state"] == "new_complete":
         healthy = _start_and_probe()
         if healthy:
+            cleanup_stale_update_temps(install_dir, journal)
             settle_journal(journal_path, journal,
                            "confirmed_new_recovered",
                            outcome="health_ok")
@@ -461,6 +476,7 @@ def recover_pending_update(
             return result
         service.stop(timeout_seconds=stop_timeout_seconds)
     if classified["state"] == "old_complete":
+        cleanup_stale_update_temps(install_dir, journal)
         healthy = _start_and_probe()
         settle_journal(journal_path, journal,
                        "confirmed_old_recovered",
@@ -557,6 +573,11 @@ def main(argv: list[str] | None = None) -> int:
         help="新版子プロセスのheartbeat health確認待ち（秒）。"
              "既定120秒（冷間起動実測24.6〜31.9秒のため、"
              "短くすると遅いVMで正常な更新がロールバックする）")
+    parser.add_argument(
+        "--offline-deps-dir", default="",
+        help="lock変更判定に使うオフライン依存束の展開先"
+             "（wheelhouseを含むdir）。省略時は環境変数"
+             " AI_RESIDENT_UPDATE_OFFLINE_DEPS_DIR")
     parser.add_argument("--stop-timeout-seconds", type=float, default=10.0)
     parser.add_argument("--once", action="store_true",
                         help="更新フロー後に子プロセスを止めて結果を出す")
@@ -632,7 +653,9 @@ def main(argv: list[str] | None = None) -> int:
                 health_timeout_seconds=args.health_timeout_seconds,
                 stop_timeout_seconds=args.stop_timeout_seconds,
                 journal_file=args.update_journal_file,
-                backup_dir=args.update_backup_dir)
+                backup_dir=args.update_backup_dir,
+                offline_deps_dir=args.offline_deps_dir or os.environ.get(
+                    ENV_OFFLINE_DEPS_DIR, ""))
             _stdout_log({"event": "update_restart.result", **result})
         # 配布経路: 設定があれば起動時に1回確認する。拒否・
         # パッケージ無しでは子プロセスへ触らず監督を続ける
@@ -651,6 +674,7 @@ def main(argv: list[str] | None = None) -> int:
             stop_timeout_seconds=args.stop_timeout_seconds,
             journal_file=args.update_journal_file,
             backup_dir=args.update_backup_dir,
+            offline_deps_dir=args.offline_deps_dir,
             log=_stdout_log)
         poll_seconds = args.update_poll_seconds or float(
             os.environ.get("AI_RESIDENT_UPDATE_POLL_SECONDS", "")

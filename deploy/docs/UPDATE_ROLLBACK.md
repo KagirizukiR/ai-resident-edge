@@ -83,6 +83,17 @@ systemd unit は監督入口経由で起動する。EnvironmentFile
    ジャーナルは残らず、更新前バックアップ（下節）が復旧材料
    になる。
 
+4. **lock変更版の判定（fail-closed）**: 更新パッケージの
+   `requirements-lock.txt` が現行lockと実質的に変わる版は、
+   子プロセス停止・ジャーナル開始の前に判定される。オフライン
+   依存束（`AI_RESIDENT_UPDATE_OFFLINE_DEPS_DIR`、wheelhouseを
+   含む展開先）と新lock全件（名前・版・sha256）が整合するか
+   までを判定し、束が無い・wheel欠落・hash不一致・lock解析
+   不能・パッケージにlockが無い場合は更新を拒否する。整合して
+   いても、venv再導入を実行する経路が製品に無い間は
+   `lock_changed_requires_offline_venv_reinstall` で拒否され、
+   稼働中の旧版がそのまま継続する。lock同一の版は通常更新できる。
+
 次は成立しないため行わないこと:
 
 - **旧版の再publishによる手動ダウングレード**: 版は単調増加

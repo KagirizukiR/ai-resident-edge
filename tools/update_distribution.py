@@ -257,7 +257,7 @@ class DistributionUpdater:
                  health_timeout_seconds: float = DEFAULT_HEALTH_TIMEOUT_SECONDS,
                  stop_timeout_seconds: float = 10.0,
                  journal_file: str = "", backup_dir: str = "",
-                 log=None) -> None:
+                 offline_deps_dir: str = "", log=None) -> None:
         self.service = service
         self.install_dir = install_dir
         self.source = source
@@ -271,6 +271,7 @@ class DistributionUpdater:
         self.stop_timeout_seconds = stop_timeout_seconds
         self.journal_file = journal_file
         self.backup_dir = backup_dir
+        self.offline_deps_dir = offline_deps_dir
         self._log = log or (lambda payload: print(
             json.dumps(payload, ensure_ascii=False), flush=True))
         self._attempted: set[tuple[str, str]] = set()
@@ -362,7 +363,8 @@ class DistributionUpdater:
                 health_timeout_seconds=self.health_timeout_seconds,
                 stop_timeout_seconds=self.stop_timeout_seconds,
                 journal_file=self.journal_file,
-                backup_dir=self.backup_dir)
+                backup_dir=self.backup_dir,
+                offline_deps_dir=self.offline_deps_dir)
         except Exception as exc:  # noqa: BLE001 - 監督を殺さない境界
             # 適用例外（設置先書込不可・ディスク不足等）で監督入口
             # ごと落とすと、systemd再起動のたびに同じ適用を再試行
@@ -398,6 +400,7 @@ def updater_from_env(service: ServiceProcess, install_dir: str, *,
                      health_timeout_seconds: float = DEFAULT_HEALTH_TIMEOUT_SECONDS,
                      stop_timeout_seconds: float = 10.0,
                      journal_file: str = "", backup_dir: str = "",
+                     offline_deps_dir: str = "",
                      log=None) -> DistributionUpdater | None:
     """設定（引数優先・環境変数次点）から DistributionUpdater を作る。
 
@@ -448,6 +451,8 @@ def updater_from_env(service: ServiceProcess, install_dir: str, *,
                           "AI_RESIDENT_UPDATE_JOURNAL_FILE"),
         backup_dir=pick(backup_dir,
                         "AI_RESIDENT_UPDATE_BACKUP_DIR"),
+        offline_deps_dir=pick(
+            offline_deps_dir, "AI_RESIDENT_UPDATE_OFFLINE_DEPS_DIR"),
         log=log)
 
 

@@ -30,6 +30,7 @@ from pathlib import Path
 from .update import UpdateManager
 from .update_journal import (JournalError, begin_update, journal_paths,
                              reserved_package_paths, settle_journal)
+from .update_lock import judge_lock_change
 
 
 VERSION_MARKER = "VERSION"
@@ -106,7 +107,8 @@ def apply_package(install_dir: str, *, tenant_id: str,
                   manager: UpdateManager, now: float,
                   health_check: Callable[[], bool],
                   journal_file: str = "",
-                  backup_dir: str = "") -> dict:
+                  backup_dir: str = "",
+                  offline_deps_dir: str = "") -> dict:
     """カナリアtenantへだけ署名付きパッケージを実適用する。
 
     戻り値 action: applied / rollback / refused。refusedとrollbackでは
@@ -130,6 +132,16 @@ def apply_package(install_dir: str, *, tenant_id: str,
         return {"action": "refused", "reason": verdict.reason,
                 "tenant_id": tenant_id,
                 "version": manager.current_version}
+    # lock変更版はvenv再導入実行経路が無い間fail-closedで拒否する
+    # （edge.update_lock、第322波）。ジャーナル開始・ファイル置換の
+    # 前に判定し、拒否時は設置ファイルへ一切触れない。
+    lock_judgment = judge_lock_change(
+        install_dir, files, offline_deps_dir=offline_deps_dir)
+    if lock_judgment["action"] == "refused":
+        return {"action": "refused", "reason": lock_judgment["reason"],
+                "tenant_id": tenant_id,
+                "version": manager.current_version,
+                "lock_judgment": lock_judgment}
     names = list(files) + [VERSION_MARKER]
     before = _snapshot(root, names)
     journal_path, backup_path = journal_paths(

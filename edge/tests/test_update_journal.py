@@ -19,6 +19,7 @@ from edge.update import UpdateManager
 from edge.update_apply import apply_package
 from edge.update_apply import save_package
 from edge.update_journal import (begin_update, classify_install,
+                                 cleanup_stale_update_temps,
                                  journal_paths, pending_journal,
                                  read_journal, settle_journal,
                                  verify_snapshot)
@@ -372,6 +373,50 @@ class TestSettledOldJournalBlocksReattempt(JournalCase):
             self.assertEqual(result["reason"], "journal_settled_old")
             self.assertFalse(result["child_touched"])
             self.assertFalse(service.running)
+
+
+class TestClassifyNeutralAndStaleTemps(JournalCase):
+    """第322波: 未変更ファイルの中立扱いと一時ファイル残存掃除。"""
+
+    def test_unchanged_files_do_not_force_partial(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app.py").write_text(APP_V1, encoding="utf-8")
+            (root / "same.py").write_bytes(b"# unchanged\n")
+            (root / "VERSION").write_text("1.0.0\n", encoding="utf-8")
+            manifest, files = build_package(
+                "1.1.0",
+                {"app.py": APP_V2_GOOD.encode("utf-8"),
+                 "same.py": b"# unchanged\n"},
+                private_key=PRIVATE_KEY, expires_at=NOW + 3600)
+            journal = begin_update(
+                str(root), from_version="1.0.0", to_version="1.1.0",
+                tenant_id="tenant-canary", manifest=manifest,
+                files=files)
+            # 置換開始前に死んだ状態: 旧版一式として判定される。
+            self.assertEqual(
+                classify_install(str(root), journal)["state"],
+                "old_complete")
+            (root / "app.py").write_text(APP_V2_GOOD, encoding="utf-8")
+            (root / "VERSION").write_text("1.1.0\n", encoding="utf-8")
+            self.assertEqual(
+                classify_install(str(root), journal)["state"],
+                "new_complete")
+
+    def test_cleanup_removes_only_stale_update_temps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "sub").mkdir()
+            (root / "sub" / "tmpabc.update").write_bytes(b"x")
+            (root / "tmpdef.journal-tmp").write_bytes(b"x")
+            (root / "keep.update").write_bytes(b"x")
+            (root / "normal.py").write_bytes(b"x")
+            journal = {"files": {"keep.update": {}}}
+            removed = cleanup_stale_update_temps(str(root), journal)
+            self.assertEqual(removed, 2)
+            self.assertTrue((root / "keep.update").exists())
+            self.assertTrue((root / "normal.py").exists())
+            self.assertFalse((root / "sub" / "tmpabc.update").exists())
 
 
 if __name__ == "__main__":
