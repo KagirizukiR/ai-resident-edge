@@ -120,6 +120,70 @@ systemd unit は監督入口経由で起動する。EnvironmentFile
    稼働中プロセスと設置ファイルに触れていないため、
    原因を直したパッケージを配布し直す。
 
+## manual_required からの回復（明示選択）
+
+どちらでもない状態では監督入口が設置ファイルへ触れず
+`manual_required` で終了し続け、次の更新も拒否される。回復は
+配布物同梱の回復運用入口 `tools.manual_recovery` で、診断→
+明示選択→health確認の順に行う。選択・確認記録なしでは設置
+ファイルは一切変更されない。
+
+```bash
+# 1. 診断（読み取り専用）: ファイルごとの旧/新/どちらでもない/
+#    欠落、VERSION、ジャーナル、スナップショット検証、選択肢可否
+python3 -m tools.manual_recovery diagnose --install-dir /opt/ai-resident
+
+# 2a. スナップショットから旧版復旧（--confirm は --choice と
+#     同じ文字列、実施者・理由必須。実行後は常駐入口を実起動
+#     して heartbeat health まで確認する）
+python3 -m tools.manual_recovery execute --install-dir /opt/ai-resident \
+    --config /etc/ai-resident/edge-config.toml \
+    --heartbeat-file /var/lib/ai-resident/edge-heartbeat.json \
+    --choice restore_old --confirm restore_old \
+    --actor <実施者> --reason <理由>
+
+# 2b. 新版再適用（ジャーナルと版・署名が一致する同一パッケージ
+#     のみ。health失敗時は旧版へ戻して旧版healthまで確認する）
+python3 -m tools.manual_recovery execute --install-dir /opt/ai-resident \
+    --config /etc/ai-resident/edge-config.toml \
+    --heartbeat-file /var/lib/ai-resident/edge-heartbeat.json \
+    --choice reapply_new --confirm reapply_new \
+    --actor <実施者> --reason <理由> \
+    --package-dir <パッケージdir> \
+    --verify-public-key-env AI_RESIDENT_UPDATE_VERIFY_PUBLIC_KEY
+
+# 2c. 手動判断継続（設置ファイル無変更、記録だけ残る）
+python3 -m tools.manual_recovery execute --install-dir /opt/ai-resident \
+    --choice continue_manual --confirm continue_manual \
+    --actor <実施者> --reason <理由>
+```
+
+意図（選択・実施者・理由・診断digest）と結果（health・確定
+phase）は設置先直下 `.update-recovery-log.jsonl` へ記録される。
+記録を書けない場合は実行前に拒否される。health不成立では
+確定せず `manual_required` のまま残るため、原因を直してから
+再診断する。回復成立後は通常どおり
+`sudo systemctl start ai-resident-edge` で再開する。設置先
+ファイルの手作業置換で manual_required を解消しないこと
+（ジャーナル・VERSION・実ファイルの食い違いが増える）。
+
+## スナップショット保持管理
+
+保持期間の既定は **30日**（`AI_RESIDENT_SNAPSHOT_RETENTION_DAYS`
+で変更可）。次回更新で置き換えられる確定済み世代は
+`.update-backup.archive/` へ退避され、保持期間を過ぎた旧世代
+だけが整理対象になる。現行回復に必要なスナップショット
+（未確定ジャーナルが指す現行材料）と確定済み最新世代は、期間
+を過ぎても削除が拒否される。
+
+```bash
+# 一覧（読み取り専用。削除可否と拒否理由つき）
+python3 -m tools.manual_recovery snapshots --install-dir /opt/ai-resident
+# 整理（明示確認＋実施者・理由必須、削除前後を回復ログへ記録）
+python3 -m tools.manual_recovery cleanup --install-dir /opt/ai-resident \
+    --confirm cleanup_expired --actor <実施者> --reason <理由>
+```
+
 ## 障害時（ロールバック相当）
 
 次のいずれかでは、まず配送を止めることが先である。

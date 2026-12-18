@@ -50,13 +50,17 @@ PENDING_PHASES = frozenset({PHASE_APPLYING, PHASE_MANUAL_REQUIRED})
 SETTLED_PHASES = frozenset({
     "confirmed_new", "rolled_back_old", "confirmed_new_recovered",
     "confirmed_old_recovered", "recovered_old_from_backup",
+    # manual_required からの明示選択回復（edge.manual_recovery）。
+    "manual_recovered_old", "manual_recovered_new",
 })
 _ALL_PHASES = PENDING_PHASES | SETTLED_PHASES
 
 # 更新パッケージが置き換えてはならない予約パス。ジャーナル自体や
 # スナップショットをパッケージで上書きできると途中死回復が壊れる。
-RESERVED_PATHS = frozenset({JOURNAL_FILENAME})
-RESERVED_PREFIXES = (BACKUP_DIRNAME + "/",)
+RECOVERY_LOG_FILENAME = ".update-recovery-log.jsonl"
+ARCHIVE_DIRNAME = BACKUP_DIRNAME + ".archive"
+RESERVED_PATHS = frozenset({JOURNAL_FILENAME, RECOVERY_LOG_FILENAME})
+RESERVED_PREFIXES = (BACKUP_DIRNAME + "/", ARCHIVE_DIRNAME + "/")
 
 
 class JournalError(ValueError):
@@ -285,6 +289,77 @@ def verify_snapshot(backup_dir: str | Path, journal: dict) -> str:
     return ""
 
 
+def archive_dir_for(backup_dir: str | Path) -> Path:
+    """置き換え済み（superseded）スナップショット世代の置き場。
+
+    現行スナップショット（backup_dir そのもの）は次回更新で新しい
+    旧一式へ差し替わる。その前に確定済み世代をここへ退避し、
+    保持期間管理（edge.manual_recovery）の対象にする。現行回復に
+    必要な材料と、整理してよい旧世代を場所で分けるためである。
+    """
+    backup = Path(backup_dir).expanduser()
+    return backup.parent / (backup.name + ".archive")
+
+
+def archive_settled_snapshot(backup_dir: str | Path,
+                             journal: dict) -> str:
+    """確定済みスナップショットを世代archiveへ退避する。
+
+    戻り値は退避先パス（退避不要なら空文字）。未確定ジャーナルの
+    スナップショットは現行回復材料であり、ここでは決して動かさ
+    ない。退避はコピー＋読み戻しhash照合の後に元を消す順序で、
+    途中死してもどちらか一方に材料が残る。
+    """
+    if journal.get("phase") not in SETTLED_PHASES:
+        return ""
+    backup = Path(backup_dir).expanduser()
+    if backup.is_symlink() or not backup.is_dir():
+        return ""
+    if verify_snapshot(backup, journal):
+        return ""
+    stamp = int(float(journal.get("settled_at")
+                      or journal.get("updated_at") or time.time()))
+    name = (f"{stamp}-{journal.get('from_version', '')}"
+            f"-to-{journal.get('to_version', '')}")
+    archive_root = archive_dir_for(backup)
+    dest = archive_root / name
+    suffix = 1
+    while dest.exists():
+        suffix += 1
+        dest = archive_root / f"{name}-{suffix}"
+    archive_root.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(dir=str(archive_root),
+                                 prefix=".archive-tmp-"))
+    try:
+        shutil.copytree(backup, tmp, dirs_exist_ok=True)
+        meta = {
+            "schema": SCHEMA,
+            "phase": journal["phase"],
+            "from_version": journal.get("from_version", ""),
+            "to_version": journal.get("to_version", ""),
+            "tenant_id": journal.get("tenant_id", ""),
+            "manifest_signature": journal.get(
+                "manifest_signature", ""),
+            "settled_at": journal.get("settled_at"),
+            "archived_at": time.time(),
+            "files": journal.get("files", {}),
+        }
+        _atomic_write(tmp / "generation.json",
+                      (json.dumps(meta, ensure_ascii=False, indent=2,
+                                  sort_keys=True) + "\n")
+                      .encode("utf-8"))
+        if verify_snapshot(tmp, journal):
+            raise JournalError("snapshot_archive_verify_failed")
+        os.replace(tmp, dest)
+        _fsync_dir(archive_root)
+    finally:
+        if tmp.exists():
+            shutil.rmtree(tmp, ignore_errors=True)
+    shutil.rmtree(backup)
+    _fsync_dir(backup.parent)
+    return str(dest)
+
+
 def begin_update(install_dir: str, *, journal_file: str = "",
                  backup_dir: str = "", from_version: str,
                  to_version: str, tenant_id: str,
@@ -316,6 +391,10 @@ def begin_update(install_dir: str, *, journal_file: str = "",
         "old_sha256": _file_sha256(install / VERSION_MARKER),
         "new_sha256": _sha256((str(to_version) + "\n").encode("utf-8")),
     }
+    if existing is not None:
+        # 前回確定済み世代は上書きで消さずarchiveへ退避する。
+        # 保持期間を過ぎた旧世代だけが整理対象になる。
+        archive_settled_snapshot(backup_path, existing)
     _write_snapshot(install, backup_path, entries)
     journal = {
         "schema": SCHEMA,
@@ -402,10 +481,12 @@ def restore_snapshot(install_dir: str, journal: dict,
 
 
 __all__ = [
-    "BACKUP_DIRNAME", "ENV_BACKUP_DIR", "ENV_JOURNAL_FILE",
-    "JOURNAL_FILENAME", "JournalError", "PENDING_PHASES",
-    "PHASE_APPLYING", "PHASE_MANUAL_REQUIRED", "SCHEMA",
-    "begin_update", "classify_install", "journal_paths",
+    "ARCHIVE_DIRNAME", "BACKUP_DIRNAME", "ENV_BACKUP_DIR",
+    "ENV_JOURNAL_FILE", "JOURNAL_FILENAME", "JournalError",
+    "PENDING_PHASES", "PHASE_APPLYING", "PHASE_MANUAL_REQUIRED",
+    "RECOVERY_LOG_FILENAME", "SCHEMA", "SETTLED_PHASES",
+    "archive_dir_for", "archive_settled_snapshot", "begin_update",
+    "classify_install", "journal_paths",
     "pending_journal", "read_journal", "reserved_package_paths",
     "restore_snapshot", "settle_journal", "verify_snapshot",
     "write_journal",

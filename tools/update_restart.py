@@ -117,13 +117,14 @@ class ServiceProcess:
 
     def __init__(self, argv: list[str], *, cwd: str = "",
                  environ: Mapping[str, str] | None = None,
-                 log=None) -> None:
+                 log=None, stdout=None) -> None:
         if not argv:
             raise ValueError("argv must not be empty")
         self.argv = [str(a) for a in argv]
         self.cwd = cwd or None
         self._environ = dict(environ) if environ is not None else None
         self._log = log or _stdout_log
+        self._stdout = stdout
         self._proc: subprocess.Popen | None = None
         self.started_at = 0.0
         self.last_exit_code: int | None = None
@@ -157,7 +158,7 @@ class ServiceProcess:
         self.started_at = time.time()
         self._proc = subprocess.Popen(
             self.argv, cwd=self.cwd, env=child_environ(self._environ),
-            stdin=subprocess.DEVNULL)
+            stdin=subprocess.DEVNULL, stdout=self._stdout)
         self._log({"event": "update_restart.child_start",
                    "pid": self._proc.pid, "at": self.started_at})
         return self._proc.pid
@@ -359,7 +360,8 @@ def recover_pending_update(
                 "journal_phase": journal["phase"],
                 "version": journal["to_version"]
                 if journal["phase"] in (
-                    "confirmed_new", "confirmed_new_recovered")
+                    "confirmed_new", "confirmed_new_recovered",
+                    "manual_recovered_new")
                 else journal["from_version"],
                 "journal_file": str(journal_path)}
     # ジャーナル記載のbackup_dirは記録時点の置き場。引数・環境変数
@@ -548,7 +550,10 @@ def main(argv: list[str] | None = None) -> int:
         _stdout_log({"ok": False,
                      "error": "update_journal_manual_required",
                      "reason": recovery.get("reason", ""),
-                     "journal_file": recovery.get("journal_file", "")})
+                     "journal_file": recovery.get("journal_file", ""),
+                     "next_step": "python3 -m tools.manual_recovery "
+                                  "diagnose --install-dir "
+                                  + args.install_dir})
         return 1
     if not service.running:
         service.start()

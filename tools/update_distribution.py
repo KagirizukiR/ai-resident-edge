@@ -332,7 +332,8 @@ class DistributionUpdater:
         if (journal is not None
                 and journal["phase"] in (
                     "rolled_back_old", "recovered_old_from_backup",
-                    "confirmed_old_recovered")
+                    "confirmed_old_recovered",
+                    "manual_recovered_old")
                 and journal["to_version"] == version
                 and journal.get("manifest_signature")
                 == attempt_key[1]):
