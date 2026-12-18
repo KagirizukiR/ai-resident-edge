@@ -29,14 +29,17 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import os
 import socket
+import sqlite3
 import ssl
 import threading
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Callable, Mapping
 
 from .discord_adapter import (DiscordSendRequest, DiscordSendResult,
@@ -110,6 +113,15 @@ class DiscordLiveConfig:
     # transport()/role_request() は実clientへ触れず記録だけを返し、
     # connect_voice() は拒否する。入口側のsink注入と二重に閉じる。
     shadow_mode: bool = False
+    # 影武者sink永続化（レーンC第253波）。db_path は既存edge.dbを
+    # 指し、ShadowSinkTransport が shadow_sink_records テーブルへ
+    # 時刻付きで記録して再起動時に復元する（records_total単調）。
+    # snapshot_path へは影武者日次入口の契約
+    # {schema:shadow-sink-snapshot/1, records_total, captured_at}
+    # を原子的に書出す。空なら従来どおり揮発（単体・合成用）。
+    # 破損・巻き戻し検知時は黙ってリセットせず起動を拒否する。
+    shadow_sink_db_path: str = ""
+    shadow_sink_snapshot_path: str = ""
     # Application（Botユーザー）IDのピン留め。設定時はセッション
     # 確認で /users/@me の id 一致を必須にし、別Botのトークンを
     # 掴んだまま影武者観測を始めない。
@@ -831,27 +843,328 @@ def consent_reply_text(result: dict | None) -> str:
     return "操作を受け付けました。"
 
 
+SHADOW_SINK_SNAPSHOT_SCHEMA = "shadow-sink-snapshot/1"
+
+
+class ShadowSinkPersistenceError(RuntimeError):
+    """sink永続化の破損・巻き戻し。fail-closedで起動を止める。
+
+    reason_code は列挙的な理由だけを持ち、本文・秘密を含めない。
+    黙って0へリセット・切り捨て・上書きはしない（総数が減ると
+    影武者日次入口が拒否する契約を、Edge側でも先に閉じる）。
+    """
+
+    def __init__(self, reason_code: str, detail: str = "") -> None:
+        self.reason_code = reason_code
+        super().__init__(
+            f"shadow sink persistence refused: {reason_code}"
+            + (f" ({detail})" if detail else ""))
+
+
+def _shadow_sink_records_from_rows(rows) -> list[dict]:
+    """DB行を検証してrecordsへ写す。不正はfail-closedで拒否する。"""
+    records: list[dict] = []
+    for expected, row in enumerate(rows, start=1):
+        seq, channel_id, text_chars, text_sha256, recorded_at = row
+        if seq != expected or not isinstance(channel_id, str) \
+                or not channel_id \
+                or not isinstance(text_chars, int) \
+                or isinstance(text_chars, bool) or text_chars < 0 \
+                or not isinstance(text_sha256, str) \
+                or len(text_sha256) != 64 \
+                or any(c not in "0123456789abcdef"
+                       for c in text_sha256) \
+                or not isinstance(recorded_at, (int, float)) \
+                or isinstance(recorded_at, bool) \
+                or not math.isfinite(float(recorded_at)) \
+                or float(recorded_at) <= 0:
+            raise ShadowSinkPersistenceError(
+                "shadow_sink_record_invalid", f"seq={seq!r}")
+        records.append({
+            "seq": int(seq),
+            "channel_id": channel_id,
+            "text_chars": int(text_chars),
+            "text_sha256": text_sha256,
+            "recorded_at": float(recorded_at),
+        })
+    return records
+
+
+def _shadow_sink_snapshot_total(snapshot_path: str) -> int | None:
+    """既存snapshotのrecords_total。無ければNone、破損は拒否。"""
+    path = Path(snapshot_path).expanduser()
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ShadowSinkPersistenceError(
+            "shadow_sink_snapshot_corrupt", type(exc).__name__) from exc
+    if not isinstance(data, dict) \
+            or data.get("schema") != SHADOW_SINK_SNAPSHOT_SCHEMA \
+            or not isinstance(data.get("records_total"), int) \
+            or isinstance(data.get("records_total"), bool) \
+            or data["records_total"] < 0 \
+            or not isinstance(data.get("captured_at"), (int, float)) \
+            or isinstance(data.get("captured_at"), bool) \
+            or not math.isfinite(float(data["captured_at"])):
+        raise ShadowSinkPersistenceError("shadow_sink_snapshot_invalid")
+    return int(data["records_total"])
+
+
+def validate_shadow_sink_persistence(db_path: str,
+                                     snapshot_path: str) -> dict:
+    """起動前チェック用の読取り専用検証（書込みは一切しない）。
+
+    DB/テーブル/snapshotがまだ無いのは初回起動前としてok。
+    破損・不正行・snapshotよりDB総数が小さい巻き戻しは
+    ShadowSinkPersistenceErrorで拒否する。
+    """
+    total = 0
+    db = Path(db_path).expanduser() if db_path else None
+    if db is not None and db.exists():
+        try:
+            conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            try:
+                integrity = conn.execute(
+                    "PRAGMA integrity_check").fetchone()
+                if not integrity or integrity[0] != "ok":
+                    raise ShadowSinkPersistenceError(
+                        "shadow_sink_db_corrupt",
+                        str(integrity[0]) if integrity else "unknown")
+                table = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table'"
+                    " AND name='shadow_sink_records'").fetchone()
+                if table:
+                    rows = conn.execute(
+                        "SELECT seq, channel_id, text_chars,"
+                        " text_sha256, recorded_at"
+                        " FROM shadow_sink_records ORDER BY seq"
+                    ).fetchall()
+                    total = len(_shadow_sink_records_from_rows(rows))
+            finally:
+                conn.close()
+        except ShadowSinkPersistenceError:
+            raise
+        except sqlite3.Error as exc:
+            raise ShadowSinkPersistenceError(
+                "shadow_sink_db_corrupt", type(exc).__name__) from exc
+    snapshot_total = _shadow_sink_snapshot_total(snapshot_path) \
+        if snapshot_path else None
+    if snapshot_total is not None and snapshot_total > total:
+        raise ShadowSinkPersistenceError(
+            "shadow_sink_total_rollback",
+            f"snapshot={snapshot_total} restored={total}")
+    return {"records_total": total,
+            "snapshot_records_total": snapshot_total,
+            "persistent": bool(db_path)}
+
+
+
 class ShadowSinkTransport:
     """影武者用transport。実clientへ触れず記録だけを返す。
 
-    DiscordSendRequest の本文は保持せず、宛先・文字数・sha256だけを
-    メタデータとして数える。send_message / send_message_async の
-    どちらから呼ばれても外部送信能力を持たない。
+    DiscordSendRequest の本文は保持せず、宛先・文字数・sha256・
+    記録時刻だけをメタデータとして数える。send_message /
+    send_message_async のどちらから呼ばれても外部送信能力を持たない。
+
+    永続化（レーンC第253波）: db_path 指定時は既存edge.dbの
+    shadow_sink_records テーブルへ1件ずつcommitし、再起動時に
+    全件を復元して seq（=records_total）を単調に保つ。
+    snapshot_path 指定時は日次入口契約
+    {schema:shadow-sink-snapshot/1, records_total, captured_at}
+    を tmp+replace+fsync で原子的に書出す（起動時・記録時・
+    export_snapshot() 周期呼出し時）。既存snapshotが復元総数より
+    大きい（DB巻き戻し/消失）・snapshot/DBが破損している場合は
+    ShadowSinkPersistenceError で拒否し、ファイルは書き換えない。
+    snapshotが復元総数より小さい場合は「DB commit後・snapshot
+    書出し前の落下」とみなし、起動時に総数へ追いつかせる
+    （単調性は保たれる）。snapshot書出し失敗は記録自体を
+    巻き戻さず snapshot_error として可視化し、次回周期で再試行
+    する（古いsnapshotは日次入口側で不一致として落ちる）。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, db_path: str = "", snapshot_path: str = "",
+                 clock: Callable[[], float] = time.time) -> None:
         self._lock = threading.Lock()
+        self._clock = clock
+        self.db_path = str(db_path or "")
+        self.snapshot_path = str(snapshot_path or "")
         self.records: list[dict] = []
+        self.snapshot_captured_at: float | None = None
+        self.snapshot_error: str = ""
+        self._conn: sqlite3.Connection | None = None
+        try:
+            if self.db_path:
+                self._open_and_restore()
+            if self.snapshot_path:
+                self._validate_existing_snapshot()
+                # 起動時書出し: 送信開始前にbaselineとして読める形にし、
+                # commit済みだがsnapshot未反映の分へ追いつかせる。
+                self.export_snapshot()
+        except BaseException:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+            raise
+
+    # -- 永続化 ---------------------------------------------------
+    def _open_and_restore(self) -> None:
+        path = Path(self.db_path).expanduser()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            conn = sqlite3.connect(str(path), check_same_thread=False)
+        except sqlite3.Error as exc:
+            raise ShadowSinkPersistenceError(
+                "shadow_sink_db_unopenable", type(exc).__name__) from exc
+        self._conn = conn
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=FULL")
+            integrity = conn.execute(
+                "PRAGMA integrity_check").fetchone()
+            if not integrity or integrity[0] != "ok":
+                raise ShadowSinkPersistenceError(
+                    "shadow_sink_db_corrupt",
+                    str(integrity[0]) if integrity else "unknown")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS shadow_sink_records ("
+                " seq INTEGER PRIMARY KEY,"
+                " channel_id TEXT NOT NULL,"
+                " text_chars INTEGER NOT NULL,"
+                " text_sha256 TEXT NOT NULL,"
+                " recorded_at REAL NOT NULL)")
+            conn.commit()
+            rows = conn.execute(
+                "SELECT seq, channel_id, text_chars, text_sha256,"
+                " recorded_at FROM shadow_sink_records ORDER BY seq"
+            ).fetchall()
+        except ShadowSinkPersistenceError:
+            conn.close()
+            self._conn = None
+            raise
+        except sqlite3.Error as exc:
+            conn.close()
+            self._conn = None
+            raise ShadowSinkPersistenceError(
+                "shadow_sink_db_corrupt", type(exc).__name__) from exc
+        try:
+            self.records = _shadow_sink_records_from_rows(rows)
+        except ShadowSinkPersistenceError:
+            conn.close()
+            self._conn = None
+            raise
+
+    def _validate_existing_snapshot(self) -> None:
+        snapshot_total = _shadow_sink_snapshot_total(self.snapshot_path)
+        if snapshot_total is not None \
+                and snapshot_total > len(self.records):
+            # snapshotの方が進んでいる = DB側が巻き戻った/消えた。
+            # 総数を黙って減らさず停止する（期間リセットはしない）。
+            raise ShadowSinkPersistenceError(
+                "shadow_sink_total_rollback",
+                f"snapshot={snapshot_total} "
+                f"restored={len(self.records)}")
+
+    def export_snapshot(self, now: float | None = None) -> dict:
+        """snapshotを原子的に書出す。周期tickからも呼ぶ。
+
+        失敗は snapshot_error に理由コードを残して送出する
+        （呼出し側が可視化する）。成功時は理由を消す。
+        """
+        captured_at = float(self._clock() if now is None else now)
+        payload = {"schema": SHADOW_SINK_SNAPSHOT_SCHEMA,
+                   "records_total": len(self.records),
+                   "captured_at": captured_at}
+        if not self.snapshot_path:
+            return payload
+        path = Path(self.snapshot_path).expanduser()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(
+                path.suffix
+                + f".{os.getpid()}.{threading.get_ident()}.tmp")
+            with tmp.open("w", encoding="utf-8") as fh:
+                fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+            dir_fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError as exc:
+            self.snapshot_error = (
+                f"shadow_sink_snapshot_write_failed:"
+                f"{type(exc).__name__}")
+            raise ShadowSinkPersistenceError(
+                "shadow_sink_snapshot_write_failed",
+                type(exc).__name__) from exc
+        self.snapshot_captured_at = captured_at
+        self.snapshot_error = ""
+        return payload
+
+    def status(self) -> dict:
+        """件数・時刻・失敗理由だけ。本文・宛先は含めない。"""
+        return {
+            "persistent": self._conn is not None,
+            "records_total": len(self.records),
+            "last_recorded_at": (self.records[-1]["recorded_at"]
+                                 if self.records else None),
+            "snapshot_captured_at": self.snapshot_captured_at,
+            "snapshot_error": self.snapshot_error,
+        }
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
 
     def send_message(self, request: DiscordSendRequest) -> DiscordSendResult:
         with self._lock:
-            self.records.append({
+            if self.db_path and self._conn is None:
+                # close後に揮発記録へ倒れない（永続化なし成功禁止）。
+                raise DiscordTransportError(
+                    "shadow sink is closed",
+                    retryable=False, reason_code="shadow_sink_closed")
+            seq = len(self.records) + 1
+            record = {
+                "seq": seq,
                 "channel_id": str(request.channel_id),
                 "text_chars": len(request.content),
                 "text_sha256": hashlib.sha256(
                     request.content.encode("utf-8")).hexdigest(),
-            })
-            seq = len(self.records)
+                "recorded_at": float(self._clock()),
+            }
+            if self._conn is not None:
+                try:
+                    self._conn.execute(
+                        "INSERT INTO shadow_sink_records"
+                        " (seq, channel_id, text_chars, text_sha256,"
+                        "  recorded_at) VALUES (?, ?, ?, ?, ?)",
+                        (seq, record["channel_id"],
+                         record["text_chars"], record["text_sha256"],
+                         record["recorded_at"]))
+                    self._conn.commit()
+                except sqlite3.Error as exc:
+                    # 記録できていないのに成功を返さない。
+                    # egress側でdead letter化され可視化される。
+                    raise DiscordTransportError(
+                        "shadow sink record could not be persisted",
+                        retryable=False,
+                        reason_code="shadow_sink_persist_failed",
+                    ) from exc
+            self.records.append(record)
+            if self.snapshot_path:
+                try:
+                    self.export_snapshot()
+                except ShadowSinkPersistenceError:
+                    # 記録はcommit済み。ここで失敗を返すと再送で
+                    # 二重記録になるため、snapshot_error可視化と
+                    # 周期export_snapshot再試行に委ねる。
+                    pass
         return DiscordSendResult(
             message_id=f"shadow-{seq}",
             channel_id=str(request.channel_id))
@@ -888,11 +1201,23 @@ class DiscordLiveAdapter:
             # 影武者: 実transport自体を渡さない。呼び出し側が誤って
             # 注入しても投稿経路が存在しない形にする。
             if self._shadow_sink is None:
-                self._shadow_sink = ShadowSinkTransport()
+                # 永続化先が設定されていれば起動時（初回transport
+                # 取得時）に復元し、破損・巻き戻しはここで拒否する。
+                self._shadow_sink = ShadowSinkTransport(
+                    db_path=self.config.shadow_sink_db_path,
+                    snapshot_path=self.config.shadow_sink_snapshot_path)
             return self._shadow_sink
         return DiscordLiveTransport(
             client_getter=lambda: self._client,
             loop_getter=lambda: getattr(self._client, "loop", None))
+
+    def shadow_sink_status(self) -> dict:
+        """影武者sinkの状態（件数・時刻・失敗理由のみ）。"""
+        if not self.config.shadow_mode:
+            return {"enabled": False}
+        sink = self.transport()
+        return {"enabled": True, **sink.status(),
+                "role_requests": self.shadow_role_requests}
 
     def self_author_id(self) -> str:
         user = getattr(self._client, "user", None)
