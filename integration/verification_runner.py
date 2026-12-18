@@ -99,6 +99,12 @@ class VerificationConfig:
     voice_channel_id: str = ""
     consent_role_id: str = ""
     adult_role_id: str = ""
+    # Application（Botユーザー）IDのピン留めと同意案内チャンネル。
+    # run_service経路は既に渡していたが検証runner経路で欠落しており、
+    # セッション確認の別Bot検知と同意案内面の分離が効かなかった
+    # （レーンC第271波で受け渡しを統一）。
+    application_id: str = ""
+    consent_guide_channel_id: str = ""
     verify_public_key: str = ""
     tenant_token_env: str = "AI_RESIDENT_TENANT_TOKEN"
     discord_token_env: str = "AI_RESIDENT_DISCORD_TOKEN"
@@ -149,6 +155,10 @@ class VerificationConfig:
             voice_channel_id=voice_id,
             consent_role_id=str(edge.get("consent_role_id") or ""),
             adult_role_id=str(discord.get("adult_role_id") or ""),
+            application_id=str(discord.get("application_id") or ""),
+            consent_guide_channel_id=str(
+                (edge.get("consent_guide") or {}).get("channel_id")
+                or ""),
             verify_public_key=public_key.strip(),
             tenant_token_env=_env_name(edge.get("tenant_token"),
                                        "AI_RESIDENT_TENANT_TOKEN"),
@@ -189,6 +199,8 @@ class VerificationConfig:
             voice_channel_id=self.voice_channel_id,
             consent_role_id=self.consent_role_id,
             adult_role_id=self.adult_role_id,
+            consent_guide_channel_id=self.consent_guide_channel_id,
+            application_id=self.application_id,
             token_env=self.discord_token_env)
 
 

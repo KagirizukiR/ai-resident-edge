@@ -22,13 +22,17 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import re
 import time
+import uuid
 from typing import Callable, Mapping
 
+from edge.discord_adapter import DiscordSendRequest
 from edge.discord_live import (HAS_DISCORD, HAS_VOICE_RECV, INTENT_SPEC,
-                               DiscordLiveAdapter, check_bot_session)
+                               ConsentVoiceBuffer, DiscordLiveAdapter,
+                               check_bot_session)
 
 from .verification_runner import VerificationConfig
 
@@ -225,4 +229,258 @@ async def online_preflight(
                 pass
 
 
-__all__ = ["PRIVILEGED_INTENTS", "offline_preflight", "online_preflight"]
+# 実接続1周（live_round）の固定プローブ文。生成文・利用者入力を
+# 一切混ぜない。署名付き指示だけを通す単一egressはAI生成文の
+# 配送境界であり、本プローブは運用者が明示確認（CLIの
+# --confirm-live-probe）した検証専用の固定文を、egressへ注入される
+# のと同じ DiscordLiveTransport 境界から1件だけ送る。宛先は設定済み
+# textチャンネルに限定し、メンションはtransport既定で全抑制。
+PROBE_TEXT = "接続確認（自動プローブ）: このメッセージは実接続1周の"
+"送受信確認用です。返信は不要です。"
+PROBE_NONCE_PREFIX = "live-round-"
+
+
+def _drop_all_voice_buffer(vconfig: VerificationConfig) -> ConsentVoiceBuffer:
+    """VC接続確認専用の受信境界。全話者を同意外として破棄する。
+
+    接続可否の実測だけが目的であり、誰の音声もバッファ・記録へ
+    入れない（同意判定は常駐経路のConsentStoreが正本）。
+    """
+    return ConsentVoiceBuffer(
+        channel_id=vconfig.voice_channel_id,
+        consent_role_id=vconfig.consent_role_id,
+        consent_checker=lambda *_args: False,
+        member_info=lambda _user_id: (frozenset(), False),
+        on_segment=lambda _segment: None)
+
+
+async def live_round(
+        config: dict, environ: Mapping[str, str] | None = None,
+        *, confirm_live_probe: bool = False,
+        send_probe: bool = True, join_voice: bool = True,
+        text_channel_id: str = "",
+        timeout_seconds: float = 30.0,
+        receive_timeout_seconds: float = 30.0,
+        session_checker: Callable = check_bot_session,
+        adapter_factory: Callable | None = None,
+        has_discord: bool = HAS_DISCORD,
+        has_voice_recv: bool = HAS_VOICE_RECV) -> dict:
+    """トークン格納直後の実接続1周を1回のGateway接続で通す入口。
+
+    段: offline preflight → セッション確認（application_idピン留め）
+    → Gateway接続 → 権限preflight＋同意ロール実在確認 → text送信
+    （固定プローブ1件）→ 自投稿のGateway受信（echo）確認 → VC接続
+    （全破棄sink）→ 切断。失敗した段で止め、後段は実行しない。
+
+    send_probe=False の場合は送信せず、運用者が対象チャンネルへ
+    投稿した非Botメッセージの受信を待つ（本文・投稿者は結果へ
+    出さず、長さとsha256だけを残す）。
+    adapter_factory はテスト注入用で、(VerificationConfig, on_event)
+    -> start/close/preflight/health/transport/connect_voice を持つ
+    オブジェクトを返す。トークン実値は結果へ含めない。
+    終了コード: 0=全段合格、2=設定/トークン/確認不足（無接続）、
+    3=セッション/Gateway/送受信/VC不合格。
+    """
+    env = os.environ if environ is None else environ
+    offline = offline_preflight(config, env, has_discord=has_discord,
+                                has_voice_recv=has_voice_recv)
+    stages: dict[str, dict] = {}
+    result = {"offline": offline, "stages": stages, "ok": False,
+              "exit_code": 2}
+    if not confirm_live_probe:
+        stages["confirm"] = {
+            "ok": False,
+            "reason": "confirm_live_probe_required: 固定プローブ送信と"
+                      "VC接続を伴うため明示確認が要る（無接続で終了）"}
+        return result
+    if not offline["ready_for_live"]:
+        stages["offline_preflight"] = {"ok": False,
+                                       "reason": "not_ready_for_live"}
+        return result
+    stages["offline_preflight"] = {"ok": True}
+    vconfig = VerificationConfig.from_config_dict(config, env)
+    probe_channel = str(text_channel_id or "").strip() \
+        or (vconfig.text_channel_ids[0]
+            if vconfig.text_channel_ids else "")
+    if probe_channel not in vconfig.text_channel_ids:
+        stages["probe_channel"] = {
+            "ok": False,
+            "reason": "probe_channel_not_in_configured_text_channels"}
+        return result
+    session = session_checker(vconfig.discord_live_config(), env)
+    stages["session"] = {"ok": session.exit_code == 0,
+                         **session.payload}
+    if session.exit_code != 0:
+        result["exit_code"] = 3
+        return result
+
+    received: list[dict] = []
+    wake = asyncio.Event()
+
+    def on_event(event: dict) -> None:
+        received.append(event)
+        wake.set()
+
+    if adapter_factory is None:
+        def adapter_factory(cfg, event_sink):  # noqa: F811
+            return DiscordLiveAdapter(
+                config=cfg.discord_live_config(),
+                on_event=event_sink,
+                voice_buffer=_drop_all_voice_buffer(cfg))
+    adapter = adapter_factory(vconfig, on_event)
+    task = asyncio.ensure_future(adapter.start(env))
+    try:
+        deadline = time.monotonic() + float(timeout_seconds)
+        connected = False
+        while time.monotonic() < deadline:
+            if task.done():
+                break
+            if adapter.health.status(time.time()).get("connected"):
+                connected = True
+                break
+            await asyncio.sleep(0.05)
+        stages["gateway"] = {"ok": connected}
+        if not connected:
+            result["exit_code"] = 3
+            return result
+        preflight = adapter.preflight()
+        checks = dict(preflight.get("checks") or {})
+        stages["preflight"] = {"ok": bool(preflight.get("ok")),
+                               "checks": checks,
+                               "missing_by_channel":
+                                   preflight.get("missing_by_channel")
+                                   or {},
+                               "voice_missing":
+                                   preflight.get("voice_missing") or []}
+        # 同意ロール確認はpreflightの部分判定として独立に残す
+        # （実在＋Manage Roles。付与/剥奪そのものは行わない）。
+        stages["consent_role"] = {
+            "ok": bool(checks.get("consent_role_exists"))
+            and bool(checks.get("manage_roles", True)),
+            "consent_role_id": vconfig.consent_role_id,
+            "exists": bool(checks.get("consent_role_exists")),
+            "manage_roles": checks.get("manage_roles")}
+        if not stages["preflight"]["ok"] \
+                or not stages["consent_role"]["ok"]:
+            result["exit_code"] = 3
+            return result
+
+        sent_message_id = ""
+        if send_probe:
+            nonce = (PROBE_NONCE_PREFIX + uuid.uuid4().hex)[:25]
+            try:
+                sent = await adapter.transport().send_message_async(
+                    DiscordSendRequest(
+                        channel_id=probe_channel, content=PROBE_TEXT,
+                        nonce=nonce,
+                        timeout_seconds=float(timeout_seconds)))
+            except Exception as exc:  # 種別だけ残す（本文・秘密なし）
+                stages["text_send"] = {"ok": False,
+                                       "error": type(exc).__name__}
+                result["exit_code"] = 3
+                return result
+            sent_message_id = str(getattr(sent, "message_id", "") or "")
+            stages["text_send"] = {
+                "ok": bool(sent_message_id),
+                "channel_id": probe_channel,
+                "message_id": sent_message_id or None,
+                "nonce": nonce}
+            if not sent_message_id:
+                result["exit_code"] = 3
+                return result
+        else:
+            stages["text_send"] = {"ok": True, "skipped": True}
+
+        echo = await _wait_received(
+            received, wake, channel_id=probe_channel,
+            message_id=sent_message_id,
+            timeout_seconds=float(receive_timeout_seconds))
+        if echo is None:
+            stages["text_receive"] = {
+                "ok": False,
+                "reason": "echo_timeout" if send_probe
+                else "operator_message_timeout",
+                "channel_id": probe_channel}
+            result["exit_code"] = 3
+            return result
+        text = str(echo.get("text") or "")
+        stages["text_receive"] = {
+            "ok": True, "channel_id": probe_channel,
+            "message_id": str(echo.get("event_id") or "") or None,
+            "is_bot": bool(echo.get("is_bot")),
+            "text_length": len(text),
+            "text_sha256": hashlib.sha256(
+                text.encode("utf-8")).hexdigest()}
+
+        if join_voice:
+            try:
+                voice_client = await adapter.connect_voice()
+            except Exception as exc:
+                stages["voice_connect"] = {
+                    "ok": False, "error": type(exc).__name__,
+                    "channel_id": vconfig.voice_channel_id}
+                result["exit_code"] = 3
+                return result
+            is_connected = getattr(voice_client, "is_connected", None)
+            voice_ok = bool(is_connected()) if callable(is_connected) \
+                else voice_client is not None
+            buffer = getattr(adapter, "voice_buffer", None)
+            stats = buffer.stats() if buffer is not None else {}
+            stages["voice_connect"] = {
+                "ok": voice_ok,
+                "channel_id": vconfig.voice_channel_id,
+                "consent_sink": "drop_all",
+                "dropped_packets": stats.get("dropped_packets")}
+            if not voice_ok:
+                result["exit_code"] = 3
+                return result
+        else:
+            stages["voice_connect"] = {"ok": True, "skipped": True}
+        result["ok"] = True
+        result["exit_code"] = 0
+        return result
+    finally:
+        close = getattr(adapter, "close", None)
+        if close is not None:
+            try:
+                await close()
+            except Exception:
+                pass
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+
+async def _wait_received(received: list[dict], wake: asyncio.Event,
+                         *, channel_id: str, message_id: str,
+                         timeout_seconds: float) -> dict | None:
+    """対象チャンネルの受信イベントを待つ。
+
+    message_id指定時は自投稿echoの一致だけを合格とし、未指定時は
+    非Bot投稿だけを合格とする（他チャンネル・Bot投稿で誤合格しない）。
+    """
+    deadline = time.monotonic() + max(0.0, timeout_seconds)
+    while True:
+        for event in received:
+            if str(event.get("channel_id") or "") != channel_id:
+                continue
+            if message_id:
+                if str(event.get("event_id") or "") == message_id:
+                    return event
+            elif not event.get("is_bot"):
+                return event
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        wake.clear()
+        try:
+            await asyncio.wait_for(wake.wait(), timeout=remaining)
+        except asyncio.TimeoutError:
+            return None
+
+
+__all__ = ["PRIVILEGED_INTENTS", "PROBE_TEXT", "live_round",
+           "offline_preflight", "online_preflight"]

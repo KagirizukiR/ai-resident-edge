@@ -3,8 +3,12 @@ import asyncio
 import time
 import unittest
 
+from edge.discord_adapter import DiscordSendResult
 from edge.discord_live import BotSessionHealth, GatewayHealth
-from integration.live_preflight import offline_preflight, online_preflight
+from integration.live_preflight import (PROBE_TEXT, live_round,
+                                        offline_preflight,
+                                        online_preflight)
+from integration.verification_runner import VerificationConfig
 
 GUILD = "1583234424588206122"
 TEXT = "1583235196298465300"
@@ -28,6 +32,7 @@ def config(**overrides):
                      {"channel_id": VOICE, "kind": "voice"}],
         "core_connection": {"host": "127.0.0.1", "port": 8443},
         "discord": {"guild_id": GUILD,
+                    "application_id": "1583139543392194843",
                     "discord_token": "env:AI_RESIDENT_DISCORD_TOKEN"},
         "egress": {"mode": "discord"},
         "rest_polling": {"enabled": False},
@@ -158,6 +163,191 @@ class OnlineTest(unittest.TestCase):
             has_discord=True, has_voice_recv=True))
         self.assertEqual(result["exit_code"], 2)
         self.assertEqual(called, [])
+
+
+class FakeVoiceClient:
+    def is_connected(self):
+        return True
+
+
+class FakeRoundTransport:
+    def __init__(self, adapter):
+        self._adapter = adapter
+
+    async def send_message_async(self, request):
+        self._adapter.sent.append(request)
+        if self._adapter.echo:
+            # Gatewayが自投稿をMESSAGE_CREATEで返す相当。
+            self._adapter.on_event({
+                "event_id": "900000000000000001",
+                "channel_id": request.channel_id,
+                "author_id": "1583139543392194843",
+                "text": request.content, "is_bot": True})
+        return DiscordSendResult(
+            message_id="900000000000000001",
+            channel_id=request.channel_id)
+
+
+class FakeRoundAdapter(FakeAdapter):
+    def __init__(self, on_event, *, preflight_ok=True, echo=True,
+                 voice_ok=True):
+        super().__init__(preflight_ok=preflight_ok)
+        self.on_event = on_event
+        self.echo = echo
+        self.voice_ok = voice_ok
+        self.voice_joined = False
+        self.voice_buffer = None
+
+    def preflight(self):
+        return {"ok": self._preflight_ok,
+                "checks": {"consent_role_exists": self._preflight_ok,
+                           "manage_roles": self._preflight_ok,
+                           "send_messages": self._preflight_ok,
+                           "vc_connect": self._preflight_ok},
+                "missing_by_channel": {}, "voice_missing": []}
+
+    def transport(self):
+        return FakeRoundTransport(self)
+
+    async def connect_voice(self):
+        self.voice_joined = True
+        if not self.voice_ok:
+            raise RuntimeError("synthetic voice failure")
+        return FakeVoiceClient()
+
+
+class LiveRoundTest(unittest.TestCase):
+    def _run(self, adapter_holder, env=None, **kwargs):
+        def checker(cfg, environ):
+            # application_idピン留めがlive configへ届いていること。
+            self.assertEqual(cfg.application_id,
+                             "1583139543392194843")
+            self.assertEqual(cfg.consent_guide_channel_id, GUIDE)
+            return BotSessionHealth(
+                {"status": "healthy",
+                 "bot_id": "1583139543392194843"}, 0)
+        kwargs.setdefault("confirm_live_probe", True)
+        kwargs.setdefault("timeout_seconds", 5.0)
+        kwargs.setdefault("receive_timeout_seconds", 1.0)
+        return asyncio.run(live_round(
+            config(), ENV if env is None else env,
+            session_checker=checker,
+            adapter_factory=lambda cfg, sink: adapter_holder(sink),
+            has_discord=True, has_voice_recv=True, **kwargs))
+
+    def test_full_round_preflight_send_echo_role_voice(self):
+        holder = {}
+        def make(sink):
+            holder["adapter"] = FakeRoundAdapter(sink)
+            return holder["adapter"]
+        result = self._run(make)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["exit_code"], 0)
+        stages = result["stages"]
+        for stage in ("offline_preflight", "session", "gateway",
+                      "preflight", "consent_role", "text_send",
+                      "text_receive", "voice_connect"):
+            self.assertTrue(stages[stage]["ok"], (stage, result))
+        adapter = holder["adapter"]
+        self.assertEqual(len(adapter.sent), 1)
+        self.assertEqual(adapter.sent[0].channel_id, TEXT)
+        self.assertEqual(adapter.sent[0].content, PROBE_TEXT)
+        self.assertTrue(adapter.sent[0].nonce.startswith("live-round-"))
+        self.assertTrue(adapter.voice_joined)
+        self.assertTrue(adapter.closed)
+        # トークン実値・プローブ本文は結果へ出さない。
+        self.assertNotIn("test-only-dummy", str(result))
+        self.assertNotIn(PROBE_TEXT, str(result))
+
+    def test_without_confirm_no_network(self):
+        called = []
+        result = asyncio.run(live_round(
+            config(), ENV, confirm_live_probe=False,
+            session_checker=lambda c, e: called.append(1),
+            has_discord=True, has_voice_recv=True))
+        self.assertEqual(result["exit_code"], 2)
+        self.assertEqual(called, [])
+
+    def test_token_absent_exit2_no_session(self):
+        env = {k: v for k, v in ENV.items()
+               if k != "AI_RESIDENT_DISCORD_TOKEN"}
+        called = []
+        result = asyncio.run(live_round(
+            config(), env, confirm_live_probe=True,
+            session_checker=lambda c, e: called.append(1),
+            has_discord=True, has_voice_recv=True))
+        self.assertEqual(result["exit_code"], 2)
+        self.assertEqual(called, [])
+
+    def test_preflight_ng_stops_before_send_and_voice(self):
+        holder = {}
+        def make(sink):
+            holder["adapter"] = FakeRoundAdapter(
+                sink, preflight_ok=False)
+            return holder["adapter"]
+        result = self._run(make)
+        self.assertEqual(result["exit_code"], 3)
+        self.assertFalse(result["stages"]["consent_role"]["ok"])
+        self.assertEqual(holder["adapter"].sent, [])
+        self.assertFalse(holder["adapter"].voice_joined)
+        self.assertTrue(holder["adapter"].closed)
+
+    def test_echo_timeout_stops_before_voice(self):
+        holder = {}
+        def make(sink):
+            holder["adapter"] = FakeRoundAdapter(sink, echo=False)
+            return holder["adapter"]
+        result = self._run(make, receive_timeout_seconds=0.2)
+        self.assertEqual(result["exit_code"], 3)
+        self.assertEqual(result["stages"]["text_receive"]["reason"],
+                         "echo_timeout")
+        self.assertFalse(holder["adapter"].voice_joined)
+
+    def test_voice_failure_exit3_after_text_ok(self):
+        holder = {}
+        def make(sink):
+            holder["adapter"] = FakeRoundAdapter(sink, voice_ok=False)
+            return holder["adapter"]
+        result = self._run(make)
+        self.assertEqual(result["exit_code"], 3)
+        self.assertTrue(result["stages"]["text_receive"]["ok"])
+        self.assertFalse(result["stages"]["voice_connect"]["ok"])
+
+    def test_probe_channel_outside_config_rejected(self):
+        result = self._run(lambda sink: FakeRoundAdapter(sink),
+                           text_channel_id=GUIDE)
+        self.assertEqual(result["exit_code"], 2)
+        self.assertFalse(result["stages"]["probe_channel"]["ok"])
+
+    def test_skip_send_waits_operator_message_metadata_only(self):
+        holder = {}
+        def make(sink):
+            adapter = FakeRoundAdapter(sink)
+            holder["adapter"] = adapter
+            orig_start = adapter.start
+            async def start(environ=None):
+                task = asyncio.ensure_future(orig_start(environ))
+                await asyncio.sleep(0.05)
+                sink({"event_id": "900000000000000002",
+                      "channel_id": TEXT, "author_id": "111",
+                      "text": "operator secret words",
+                      "is_bot": False})
+                await task
+            adapter.start = start
+            return adapter
+        result = self._run(make, send_probe=False, join_voice=False)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(holder["adapter"].sent, [])
+        self.assertNotIn("operator secret words", str(result))
+        self.assertEqual(
+            result["stages"]["text_receive"]["text_length"],
+            len("operator secret words"))
+
+    def test_verification_config_passes_application_and_guide(self):
+        vconfig = VerificationConfig.from_config_dict(config(), ENV)
+        live = vconfig.discord_live_config()
+        self.assertEqual(live.application_id, "1583139543392194843")
+        self.assertEqual(live.consent_guide_channel_id, GUIDE)
 
 
 if __name__ == "__main__":

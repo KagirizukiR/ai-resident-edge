@@ -10,6 +10,10 @@
   python3 tools/run_verification.py status --config edge.toml
   python3 tools/run_verification.py preflight --config edge.toml
   python3 tools/run_verification.py preflight --config edge.toml --online
+  python3 tools/run_verification.py live-round --config edge.toml \\
+      --confirm-live-probe
+      # トークン格納直後の実接続1周: preflight→同意ロール確認→
+      # text固定プローブ送受信→VC接続確認を1接続で通して切断する
   python3 tools/run_verification.py consent grant --config edge.toml \\
       --user-id <DiscordユーザーID>
   python3 tools/run_verification.py consent revoke --config edge.toml \\
@@ -39,7 +43,7 @@ from edge.consent import ConsentStore
 from edge.memory import MEMORY_KIND_VOICE_TRANSCRIPT, MemoryStore
 from edge.retention import RetentionSweeper
 from edge.voice import VOICE_CONSENT_SCOPE
-from integration.live_preflight import (offline_preflight,
+from integration.live_preflight import (live_round, offline_preflight,
                                         online_preflight)
 from integration.verification_runner import (TRANSCRIPTS_FILENAME,
                                              TranscriptSink,
@@ -140,6 +144,27 @@ def main(argv: list[str] | None = None) -> int:
         help="トークン格納後に実接続して同意ロール・権限を実測する")
     preflight_parser.add_argument("--timeout-seconds", type=float,
                                   default=30.0)
+    round_parser = sub.add_parser(
+        "live-round",
+        help="実接続1周を1コマンドで通す（preflight→同意ロール確認→"
+             "text固定プローブ送受信→VC接続確認→切断）。"
+             "--confirm-live-probe必須")
+    round_parser.add_argument("--config", required=True)
+    round_parser.add_argument(
+        "--confirm-live-probe", action="store_true",
+        help="固定プローブ1件の送信とVC接続を明示確認する")
+    round_parser.add_argument(
+        "--skip-send", action="store_true",
+        help="送信せず運用者の投稿受信を待つ")
+    round_parser.add_argument(
+        "--skip-voice", action="store_true", help="VC接続確認を省く")
+    round_parser.add_argument(
+        "--text-channel-id", default="",
+        help="プローブ宛先（設定済みtextチャンネルのみ。既定は先頭）")
+    round_parser.add_argument("--timeout-seconds", type=float,
+                              default=30.0)
+    round_parser.add_argument("--receive-timeout-seconds", type=float,
+                              default=30.0)
     consent_parser = sub.add_parser(
         "consent", help="VC同意の付与/撤回/照会（同意記録の正本へ書く）")
     consent_parser.add_argument("action",
@@ -166,6 +191,17 @@ def main(argv: list[str] | None = None) -> int:
                 return 0 if result["ready_for_live"] else 2
             result = asyncio.run(online_preflight(
                 config, timeout_seconds=args.timeout_seconds))
+            print(json.dumps(result, ensure_ascii=False))
+            return int(result["exit_code"])
+        if args.command == "live-round":
+            result = asyncio.run(live_round(
+                load_config(args.config),
+                confirm_live_probe=args.confirm_live_probe,
+                send_probe=not args.skip_send,
+                join_voice=not args.skip_voice,
+                text_channel_id=args.text_channel_id,
+                timeout_seconds=args.timeout_seconds,
+                receive_timeout_seconds=args.receive_timeout_seconds))
             print(json.dumps(result, ensure_ascii=False))
             return int(result["exit_code"])
         runner = _load_runner(args.config)
