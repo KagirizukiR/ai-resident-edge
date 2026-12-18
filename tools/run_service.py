@@ -124,8 +124,14 @@ egressのsenderをGateway transportからREST送信
 共有ゲートが所有する。mock／shadowでは投稿しない構造保証を
 崩さないためsenderはモックsinkのままであり、REST送信は注入
 しない。Gateway経路への戻しは ``edge.rest_polling.enabled =
-false`` の設定切替のみである。判断10が承認されるまで実Discord
-へ接続して運用してはならない。
+false`` の設定切替のみである。429でdead letter化した指示の
+自動再送（第290波）も既定無効であり、
+``edge.rest_polling.auto_resend_rate_limited_dead_letter =
+true`` かつREST送信有効の時だけ、共有ゲートのRetry-After解除
+後かつ指示TTL内の分をPendingWorker周期でdead letter整理経路
+（冪等キー維持・再送上限3回・最小間隔60秒・自動再送監査）へ
+戻す。TTL切れは自動再送せず運用者の破棄整理に残す。判断10が
+承認されるまで実Discordへ接続して運用してはならない。
 
 Core側の入口は tools.run_core_service に分離してあり、Edge配布物
 には入らない。
@@ -578,6 +584,14 @@ def _rest_polling_settings(config: dict, egress: dict,
     if not isinstance(drop_stale, bool):
         raise ConfigError(
             "edge.rest_polling.drop_stale_over_limit must be a boolean")
+    # 429 dead letter自動再送（第290波）。既定無効で、明示true
+    # だけが有効化要求になる（実効はREST送信有効時だけ）。
+    auto_resend = polling_cfg.get(
+        "auto_resend_rate_limited_dead_letter", False)
+    if not isinstance(auto_resend, bool):
+        raise ConfigError(
+            "edge.rest_polling."
+            "auto_resend_rate_limited_dead_letter must be a boolean")
     raw_channels = polling_cfg.get("channels")
     if raw_channels is None:
         channels = list(text_channels)
@@ -632,6 +646,7 @@ def _rest_polling_settings(config: dict, egress: dict,
         "error_backoff_jitter_ratio": _number(
             "error_backoff_jitter_ratio", 0.25),
         "drop_stale_over_limit": drop_stale,
+        "auto_resend_rate_limited_dead_letter": auto_resend,
         "provisional": PROVISIONAL,
         "provisional_decision": PROVISIONAL_DECISION,
     }
@@ -682,9 +697,17 @@ def _rest_egress_decision(rest_polling: dict, egress: dict) -> dict:
         reason = rest_polling["disabled_reason"]
     else:
         reason = f"egress_mode_{egress['mode']}"
+    auto_requested = bool(rest_polling.get(
+        "auto_resend_rate_limited_dead_letter", False))
     return {"enabled": enabled, "disabled_reason": reason,
             "transport": "rest" if enabled else
-            "gateway" if egress["mode"] == "discord" else "mock_sink"}
+            "gateway" if egress["mode"] == "discord" else "mock_sink",
+            # 429 dead letter自動再送の実効値。要求があっても
+            # REST送信が無効（mock/shadow/Gateway）なら効かない。
+            "auto_resend_rate_limited_dead_letter":
+                bool(enabled and auto_requested),
+            "auto_resend_rate_limited_dead_letter_requested":
+                auto_requested}
 
 
 def check_service(role: str, config: dict,
@@ -949,6 +972,9 @@ class EdgeService:
             self.rest_polling_settings, self.egress_settings)
         self.rest_egress_enabled = bool(
             self.rest_egress_decision["enabled"])
+        self.auto_resend_rate_limited_dead_letter = bool(
+            self.rest_egress_decision[
+                "auto_resend_rate_limited_dead_letter"])
         self._rest_transport = None
         self._rest_gate: RestSessionGate | None = None
         self.rest_egress: RestEgressTransport | None = None
@@ -1267,7 +1293,13 @@ class EdgeService:
             adapter=self.adapter, egress=self.egress,
             ack_outbox=self.ack_outbox, ack_transport=self.core_client,
             on_pending_result=self._on_pending_result,
-            escalation_reporter=self.escalation_reporter)
+            escalation_reporter=self.escalation_reporter,
+            # 429 dead letter自動再送（既定無効）。実効時のみ注入し、
+            # 無効時は従来どおり運用者整理だけが再送経路になる。
+            dead_letter_auto_resend=(
+                self._auto_resend_rate_limited_dead_letter
+                if self.auto_resend_rate_limited_dead_letter
+                else None))
         self.heartbeat_sender = HeartbeatSender(
             self.tenant_id, sender=self.core_client.send_heartbeat,
             interval_seconds=self._heartbeat_interval,
@@ -1369,7 +1401,9 @@ class EdgeService:
     def _rest_egress_metrics(self) -> dict:
         """REST送信egressのスカラーだけをheartbeatへ載せる。"""
         if self.rest_egress is None:
-            return {"rest_egress_enabled": False}
+            return {"rest_egress_enabled": False,
+                    "rest_egress_auto_resend_rate_limited_dead_letter":
+                        False}
         status = self.rest_egress.status()
         return {
             "rest_egress_enabled": True,
@@ -1380,6 +1414,10 @@ class EdgeService:
             "rest_egress_auth_failed": status["auth_failed"],
             "rest_egress_permission_missing_channels": len(
                 status["permission_missing_channels"]),
+            "rest_egress_auto_resend_rate_limited_dead_letter":
+                self.auto_resend_rate_limited_dead_letter,
+            "rest_egress_auto_resend_total":
+                self.dead_letter_ops.auto_resend_status()["total"],
         }
 
     def status(self) -> dict:
@@ -2142,6 +2180,35 @@ class EdgeService:
                 return
         self._route_event(event)
 
+    def _auto_resend_rate_limited_dead_letter(
+            self, now: float) -> dict:
+        """429 dead letter自動再送1回分（PendingWorker周期から）。
+
+        実効設定が真の時だけPendingWorkerへ注入される。共有
+        ゲートの解除時刻・認証失敗状態をそのまま整理経路へ渡し、
+        TTL・上限・間隔・監査の強制は整理経路が所有する。実送信
+        は同じ周期の retry_pending が行う。
+        """
+        if self._rest_gate is None:
+            return {"ok": False, "succeeded": 0,
+                    "gate": "rest_egress_disabled"}
+        result = self.dead_letter_ops.auto_resend_rate_limited(
+            now,
+            rate_limited_until=self._rest_gate.rate_limited_until,
+            auth_failed=self._rest_gate.auth_failed)
+        if result.get("succeeded"):
+            self._log({
+                "event": "edge.dead_letter.auto_resend",
+                "action": "auto_resend",
+                "reason_code": "rate_limit_cleared",
+                "succeeded": result["succeeded"],
+                "refused": len(result.get("refused") or []),
+                "expired_skipped": result.get("expired_skipped", 0),
+                "provisional": PROVISIONAL,
+                "provisional_decision": PROVISIONAL_DECISION,
+                "at": float(now)})
+        return result
+
     def _rest_polling_tick(self, now: float) -> dict:
         """polling1周期。異常の状態遷移をescalation報告へ接続する。
 
@@ -2244,6 +2311,15 @@ class EdgeService:
                 "error_backoff_jitter_ratio"],
             "gateway_ingest_suppressed_total":
                 self._gateway_ingest_suppressed,
+            # 429 dead letter自動再送（第290波、既定無効）。要求と
+            # 実効（REST送信有効時だけ）を分けて出し、自動再送の
+            # 累計は監査集計から引く（本文・対象キーは含めない）。
+            "auto_resend_rate_limited_dead_letter":
+                self.auto_resend_rate_limited_dead_letter,
+            "auto_resend_rate_limited_dead_letter_requested":
+                self.rest_egress_decision[
+                    "auto_resend_rate_limited_dead_letter_requested"],
+            "auto_resend": self.dead_letter_ops.auto_resend_status(),
         }
         if self.rest_poller is not None:
             status.update(self.rest_poller.status(now))

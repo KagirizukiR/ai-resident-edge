@@ -77,6 +77,11 @@ enabled = false
 # error_backoff_max_seconds = 600
 # error_backoff_jitter_ratio = 0.25
 # drop_stale_over_limit = true
+# 429でdead letter化した指示の自動再送（既定無効）。trueかつ
+# REST送信有効の時だけ、Retry-After解除後かつ指示TTL内の分を
+# 冪等キー維持・再送上限3回・最小間隔60秒で自動再送する。
+# TTL切れは自動再送せず運用者の破棄整理に残る。
+# auto_resend_rate_limited_dead_letter = false
 
 # 検証runnerの証拠置き場（台帳・metrics・通知outbox・KILL_SWITCH）。
 # 省略時は db_path と同じディレクトリの verification/ を使う。

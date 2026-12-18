@@ -25,7 +25,18 @@ Core長期停止では事象報告ack自体がdead letter化し得た（残件2�
 - 一覧は種別・件数・最古時刻・理由コード（と対象キー・試行
   回数等のメタデータ）だけ。本文・宛先は表示しない。
 - 再送・破棄は運用者の明示操作のみ。運用者名と理由コード
-  （列挙）が必須で、自由文の理由は受け付けない。
+  （列挙）が必須で、自由文の理由は受け付けない。例外は429
+  （reason_code=rate_limited）で滞留したegress指示の自動再送
+  （第290波、暫定実装・判断10未承認、既定無効で常駐入口の設定
+  edge.rest_polling.auto_resend_rate_limited_dead_letter=true
+  の時だけ常駐側が呼ぶ）であり、共有ゲートのRetry-After解除後
+  かつ指示TTL（expires_at）内の分だけを、同じ冪等キー・再送
+  上限3回・最小間隔60秒の既存契約内でpendingへ戻す。TTL切れは
+  自動再送も自動破棄もせず、運用者の破棄整理（stale_expired）
+  へ残す。自動再送は監査へ action=auto_resend・
+  operator=auto:rate-limit・理由コード rate_limit_cleared で
+  記録し、運用者操作と区別する（この理由コードは運用者CLI
+  からは使えない）。
 - 再送には回数上限と最小間隔がある（所有モジュールが強制）。
 - 破棄は本文・metadataを消去し、冪等キー／request_idの墓標
   だけ残して再投稿・復活を防ぐ。
@@ -56,10 +67,12 @@ import threading
 
 from shared.storage import connect, migrate
 
-__all__ = ["AUDIT_CHAIN_ANCHOR_PREFIX", "DEAD_LETTER_KINDS",
-           "DISCARD_REASON_CODES", "MAX_REQUEUES",
-           "MIN_REQUEUE_INTERVAL_SECONDS", "RESEND_REASON_CODES",
-           "DeadLetterOps", "DeadLetterStore", "audit_row_hash"]
+__all__ = ["AUDIT_CHAIN_ANCHOR_PREFIX", "AUTO_RESEND_ACTION",
+           "AUTO_RESEND_OPERATOR", "AUTO_RESEND_REASON_CODE",
+           "DEAD_LETTER_KINDS", "DISCARD_REASON_CODES",
+           "MAX_REQUEUES", "MIN_REQUEUE_INTERVAL_SECONDS",
+           "RESEND_REASON_CODES", "DeadLetterOps",
+           "DeadLetterStore", "audit_row_hash"]
 
 DEAD_LETTER_KINDS = ("egress", "ack", "pending")
 
@@ -70,6 +83,13 @@ RESEND_REASON_CODES = (
 DISCARD_REASON_CODES = (
     "stale_expired", "superseded", "no_longer_needed",
     "duplicate_confirmed")
+
+# 429 dead letter自動再送（第290波、暫定実装・判断10未承認）の
+# 監査印。運用者名・理由コードの列挙には入れず、自動経路だけが
+# 使う（運用者が自動再送を名乗って監査を汚せない）。
+AUTO_RESEND_ACTION = "auto_resend"
+AUTO_RESEND_OPERATOR = "auto:rate-limit"
+AUTO_RESEND_REASON_CODE = "rate_limit_cleared"
 
 # 再送上限・最小間隔。運用者操作でも配送先・Coreを無制限に
 # 叩かないための機械的上限であり、CLI引数では緩められない。
@@ -341,6 +361,16 @@ class DeadLetterStore:
             "audit_count", "chained_count", "legacy_count",
             "head_hash", "verify_code")}
 
+    def auto_resend_summary(self) -> dict:
+        """自動再送の監査集計（status露出用。再起動後も監査が正本）。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(target_count), 0),"
+                " COALESCE(MAX(at), 0) FROM dead_letter_audit"
+                " WHERE action = ?", (AUTO_RESEND_ACTION,)).fetchone()
+        return {"batches": int(row[0]), "total": int(row[1]),
+                "last_at": float(row[2] or 0.0)}
+
     def audit_log(self, limit: int = 100) -> list[dict]:
         with self._lock:
             rows = self._audit_rows_locked()
@@ -516,6 +546,71 @@ class DeadLetterOps:
                 key, now, max_requeues=MAX_REQUEUES,
                 min_interval_seconds=MIN_REQUEUE_INTERVAL_SECONDS)
         return owner.discard_dead_letter(key, now)
+
+    def auto_resend_rate_limited(
+            self, now: float, *, rate_limited_until: float,
+            auth_failed: bool = False) -> dict:
+        """429で滞留したegress指示をTTL内だけ自動で再送へ戻す。
+
+        第290波（暫定実装・判断10未承認）。呼び出し可否（設定の
+        既定無効・REST送信有効時だけ）は常駐入口が決め、ここは
+        機械条件だけを強制する: 共有ゲート解除済み
+        （now >= rate_limited_until）かつ認証失敗でないこと、
+        reason_code=rate_limited のegress滞留だけが対象である
+        こと、指示TTL（expires_at）内であること。再送自体は既存
+        requeue_dead_letter（冪等キー維持・上限3回・最小間隔
+        60秒・期限切れ拒否）を通し、実送信はPendingWorkerの
+        retry_pending が同じ周期で行う。TTL切れは自動再送も
+        自動破棄もせず運用者の破棄整理へ残す（expired_skipped
+        として数えるだけ）。上限到達・間隔不足の拒否は数えて
+        返すが監査へは書かない（周期ごとに監査連鎖を膨らませ
+        ない）。実際に再送へ戻した分だけを action=auto_resend
+        の監査行（hash連鎖・Core要約報告つき）へ残す。
+        """
+        result = {"ok": True, "action": AUTO_RESEND_ACTION,
+                  "kind": "egress", "succeeded": 0, "refused": [],
+                  "expired_skipped": 0, "gate": "open"}
+        if auth_failed:
+            result.update(ok=False, gate="auth_failed")
+            return result
+        if float(now) < float(rate_limited_until):
+            result.update(ok=False, gate="rate_limited")
+            return result
+        succeeded: list[str] = []
+        for item in self._items("egress", now):
+            if item["reason_code"] != "rate_limited":
+                continue
+            if item["expired"]:
+                result["expired_skipped"] += 1
+                continue
+            outcome = self._egress.requeue_dead_letter(
+                item["key"], now, max_requeues=MAX_REQUEUES,
+                min_interval_seconds=MIN_REQUEUE_INTERVAL_SECONDS)
+            if outcome["ok"]:
+                succeeded.append(item["key"])
+            else:
+                result["refused"].append(
+                    {"key": item["key"], "code": outcome["code"]})
+        result["succeeded"] = len(succeeded)
+        if succeeded:
+            self._store.record_audit(
+                at=now, operator=AUTO_RESEND_OPERATOR,
+                action=AUTO_RESEND_ACTION, kind="egress",
+                target_count=len(succeeded),
+                reason_code=AUTO_RESEND_REASON_CODE,
+                result_code="ok" if not result["refused"]
+                else "partial")
+            result["audit"] = self._report_audit_summary(now)
+            backlog = self.backlog_count(now)
+            result["backlog_after"] = backlog
+            if self._reporter is not None:
+                self._reporter.observe(
+                    "dead_letter_backlog", backlog > 0,
+                    "dead_letter_backlog", now)
+        return result
+
+    def auto_resend_status(self) -> dict:
+        return self._store.auto_resend_summary()
 
     def audit_log(self, limit: int = 100) -> list[dict]:
         return self._store.audit_log(limit)

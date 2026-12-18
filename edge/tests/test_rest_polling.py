@@ -14,6 +14,7 @@ import socket
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -1299,6 +1300,145 @@ class TestRestEgressRateLimit(RestEgressTestCase):
         self.assertEqual(summary["status"], "ok")
 
 
+class TestRateLimitedDeadLetterAutoResend(RestEgressTestCase):
+    """429 dead letterのTTL内自動再送（第290波、既定無効の設定で
+    有効化した時だけ常駐側が呼ぶ整理経路の機械条件を実走する）。
+    127.0.0.1モックRESTのみ。実Discord接続・実トークンなし。"""
+
+    def make_ops(self):
+        outbox = AckOutbox(self.db_path, max_attempts=1)
+        store = DeadLetterStore(self.db_path)
+        self.addCleanup(store.close)
+        self.addCleanup(outbox.close)
+        return DeadLetterOps(self.egress, outbox, store)
+
+    def auto_cycle(self, ops, now):
+        """常駐のPendingWorker周期と同じ順序（自動判定→再送）。"""
+        self.clock[0] = now
+        result = ops.auto_resend_rate_limited(
+            now, rate_limited_until=self.gate.rate_limited_until,
+            auth_failed=self.gate.auth_failed)
+        return result, self.egress.retry_pending(now)
+
+    def test_auto_resend_after_retry_after_within_ttl(self):
+        ops = self.make_ops()
+        # 429以外（5xx）のdead letterは自動再送の対象にしない。
+        self.state.forced_post[C1] = [(500, {"code": 0}, {})] * 3
+        ack = self.deliver(signed_instruction(key="auto-srv"), T0)
+        self.assertEqual(ack.detail, "http_500")
+        # 指示TTL既定120秒・Retry-After60秒で429 dead letter化。
+        self.state.forced_post[C1] = [
+            (429, {"retry_after": 60.0}, {})]
+        ack = self.deliver(
+            signed_instruction(key="auto-rl-1", expires_at=T0 + 120),
+            T0)
+        self.assertEqual(ack.status, "dead_letter")
+        self.assertEqual(ack.detail, "rate_limited")
+        posts_before = self.state.post_count(C1)
+        # ゲート解除前は自動再送もリクエストもしない。
+        result, results = self.auto_cycle(ops, T0 + 30)
+        self.assertEqual(result["gate"], "rate_limited")
+        self.assertEqual(result["succeeded"], 0)
+        self.assertEqual(results, [])
+        self.assertEqual(self.state.post_count(C1), posts_before)
+        # 認証失敗中も自動再送しない（理由をunauthorizedへ
+        # 書き換えて再送回数を消費させない）。
+        blocked = ops.auto_resend_rate_limited(
+            T0 + 61, rate_limited_until=self.gate.rate_limited_until,
+            auth_failed=True)
+        self.assertEqual(blocked["gate"], "auth_failed")
+        self.assertEqual(blocked["succeeded"], 0)
+        # 解除後かつTTL内: 同じ冪等キーで自動再送され配送成立。
+        result, results = self.auto_cycle(ops, T0 + 61)
+        self.assertEqual(result["succeeded"], 1, result)
+        self.assertEqual([a.status for a in results], ["delivered"])
+        self.assertEqual(results[0].idempotency_key, "auto-rl-1")
+        self.assertEqual(self.state.post_count(C1), posts_before + 1)
+        self.assertEqual(self.state.posts[-1][1]["nonce"], "auto-rl-1")
+        # 5xx分は滞留のまま（運用者整理のみ）。
+        self.assertEqual(
+            [i.idempotency_key for i in self.egress.dead_letters()],
+            ["auto-srv"])
+        # 監査へ自動再送である旨と理由コードが残り、連鎖も正しい。
+        audit = ops.audit_log()
+        self.assertEqual(len(audit), 1)
+        self.assertEqual(audit[0]["action"], "auto_resend")
+        self.assertEqual(audit[0]["operator"], "auto:rate-limit")
+        self.assertEqual(audit[0]["reason_code"],
+                         "rate_limit_cleared")
+        self.assertEqual(audit[0]["target_count"], 1)
+        self.assertTrue(ops.verify_audit(T0 + 61)["ok"])
+        self.assertEqual(ops.auto_resend_status()["total"], 1)
+        # 運用者は自動再送の理由コードを名乗れない。
+        with self.assertRaises(ValueError):
+            ops.resend("egress", "auto-srv", operator="op-a",
+                       reason_code="rate_limit_cleared", now=T0 + 62)
+
+    def test_ttl_expired_never_auto_resends_discard_cleanup(self):
+        ops = self.make_ops()
+        # Retry-After180秒 > 指示TTL120秒: 解除時点で期限切れ。
+        self.state.forced_post[C1] = [
+            (429, {"retry_after": 180.0}, {})]
+        ack = self.deliver(
+            signed_instruction(key="auto-exp", expires_at=T0 + 120),
+            T0)
+        self.assertEqual(ack.detail, "rate_limited")
+        result, results = self.auto_cycle(ops, T0 + 181)
+        self.assertEqual(result["succeeded"], 0)
+        self.assertEqual(result["expired_skipped"], 1)
+        self.assertEqual(results, [])
+        self.assertEqual(self.state.post_count(C1), 1)
+        # 自動破棄もせず、運用者の破棄整理へ残る。
+        self.assertEqual(len(self.egress.dead_letters()), 1)
+        self.assertEqual(ops.audit_log(), [])
+        discarded = ops.discard(
+            "egress", "auto-exp", operator="op-a",
+            reason_code="stale_expired", now=T0 + 182)
+        self.assertTrue(discarded["ok"], discarded)
+        self.assertEqual(self.egress.dead_letters(), [])
+
+    def test_auto_resend_limit_and_min_interval_stop(self):
+        ops = self.make_ops()
+        # 上限判定のためTTLは長く取る（既定TTLでは間隔60秒の
+        # 制約で上限前に期限が来る）。毎回429で再び滞留する。
+        self.state.forced_post[C1] = [
+            (429, {"retry_after": 10.0}, {})] * 4
+        ack = self.deliver(signed_instruction(key="auto-lim"), T0)
+        self.assertEqual(ack.detail, "rate_limited")
+        # 1回目: 解除後（T0+11）に自動再送→再び429。
+        result, results = self.auto_cycle(ops, T0 + 11)
+        self.assertEqual(result["succeeded"], 1)
+        self.assertEqual([a.detail for a in results],
+                         ["rate_limited"])
+        # 最小間隔60秒未満はゲート解除後でも自動再送しない。
+        result, results = self.auto_cycle(ops, T0 + 30)
+        self.assertEqual(result["succeeded"], 0)
+        self.assertEqual(result["refused"][0]["code"],
+                         "requeue_too_soon")
+        self.assertEqual(results, [])
+        # 2・3回目は間隔を空けて自動再送され、毎回429で戻る。
+        for at in (T0 + 71, T0 + 131):
+            result, results = self.auto_cycle(ops, at)
+            self.assertEqual(result["succeeded"], 1, (at, result))
+            self.assertEqual([a.detail for a in results],
+                             ["rate_limited"])
+        # 上限3回到達後は自動再送を止め、リクエストもしない。
+        posts_before = self.state.post_count(C1)
+        result, results = self.auto_cycle(ops, T0 + 191)
+        self.assertEqual(result["succeeded"], 0)
+        self.assertEqual(result["refused"][0]["code"],
+                         "requeue_limit")
+        self.assertEqual(results, [])
+        self.assertEqual(self.state.post_count(C1), posts_before)
+        self.assertEqual(len(self.egress.dead_letters()), 1)
+        # 監査は実際に再送した3回分だけ（拒否周期で膨らまない）。
+        self.assertEqual(
+            [row["action"] for row in ops.audit_log()],
+            ["auto_resend"] * 3)
+        self.assertEqual(ops.auto_resend_status()["total"], 3)
+        self.assertTrue(ops.verify_audit(T0 + 191)["ok"])
+
+
 class TestRestEgressAuthAndPermission(RestEgressTestCase):
     def test_401_stops_all_without_retry(self):
         self.state.forced_post[C1] = [(401, {"code": 0}, {})]
@@ -1574,6 +1714,143 @@ class TestRestEgressRunServiceWiring(unittest.TestCase):
             with self.assertRaises(Exception) as caught:
                 check_service("edge", config, environ=ENV)
             self.assertIn("mention_everyone", str(caught.exception))
+
+    def _auto_resend_service(self, tmp, transport, *, auto):
+        config = make_service_config(
+            tmp, egress={"mode": "discord"},
+            rest_polling={
+                "enabled": True, "channels": [C1],
+                "interval_seconds": 30,
+                "auto_resend_rate_limited_dead_letter": auto})
+        check = check_service("edge", config, environ=ENV)
+        with mock.patch("tools.run_service.HAS_DISCORD", True):
+            service = build_edge_service(
+                config, environ=ENV, log=lambda payload: None,
+                rest_transport=transport)
+        # REST送信transportの時計を合成時刻へ揃える（実時刻の
+        # ゲート解除待ちでテストを眠らせない）。
+        clock = [time.time()]
+        if service.rest_egress is not None:
+            service.rest_egress._now_fn = lambda: clock[0]
+        return check, service, clock
+
+    def test_auto_resend_default_disabled_operator_only(self):
+        # 既定無効: 解除後・TTL内でもPendingWorker周期は自動
+        # 再送せず、従来どおり運用者整理だけが再送経路になる。
+        with tempfile.TemporaryDirectory() as tmp:
+            transport = FakeRestTransport()
+            transport.forced_posts = [
+                RestResponse(429, {"retry_after": 30.0})]
+            check, service, clock = self._auto_resend_service(
+                tmp, transport, auto=False)
+            try:
+                self.assertFalse(check[
+                    "rest_egress_auto_resend_rate_limited_dead_letter"])
+                self.assertFalse(check[
+                    "rest_egress_auto_resend_rate_limited_"
+                    "dead_letter_requested"])
+                polling = service.status()["rest_polling"]
+                self.assertFalse(polling[
+                    "auto_resend_rate_limited_dead_letter"])
+                now = clock[0]
+                ack = service.egress.deliver(
+                    signed_instruction(key="auto-off-1",
+                                       expires_at=now + 3600), now)
+                self.assertEqual(ack.detail, "rate_limited")
+                clock[0] = now + 31
+                summary = service.pending_worker.run_once(now + 31)
+                self.assertIsNone(
+                    summary["dead_letter_auto_resend"])
+                self.assertEqual(len(transport.posts), 1)
+                self.assertEqual(
+                    len(service.egress.dead_letters()), 1)
+                # 運用者整理では従来どおり再送できる。
+                result = service.dead_letter_ops.resend(
+                    "egress", "auto-off-1", operator="op-a",
+                    reason_code="gateway_recovered", now=now + 31)
+                self.assertTrue(result["ok"], result)
+                summary = service.pending_worker.run_once(now + 31)
+                self.assertEqual(summary["egress_statuses"],
+                                 ["delivered"])
+                self.assertEqual(len(transport.posts), 2)
+                self.assertEqual(
+                    service.dead_letter_ops.auto_resend_status()
+                    ["total"], 0)
+            finally:
+                service.stop()
+
+    def test_auto_resend_enabled_wiring_pending_cycle(self):
+        # 有効化時: ゲート解除前の周期は送らず、解除後かつTTL内
+        # の周期で自動再送され、check/status/監査へ露出する。
+        with tempfile.TemporaryDirectory() as tmp:
+            transport = FakeRestTransport()
+            transport.forced_posts = [
+                RestResponse(429, {"retry_after": 30.0})]
+            check, service, clock = self._auto_resend_service(
+                tmp, transport, auto=True)
+            try:
+                self.assertTrue(check[
+                    "rest_egress_auto_resend_rate_limited_dead_letter"])
+                self.assertTrue(check[
+                    "rest_egress_auto_resend_rate_limited_"
+                    "dead_letter_requested"])
+                self.assertTrue(check["rest_polling_provisional"])
+                now = clock[0]
+                ack = service.egress.deliver(
+                    signed_instruction(key="auto-on-1",
+                                       expires_at=now + 120), now)
+                self.assertEqual(ack.status, "dead_letter")
+                self.assertEqual(ack.detail, "rate_limited")
+                clock[0] = now + 10
+                summary = service.pending_worker.run_once(now + 10)
+                self.assertEqual(
+                    summary["dead_letter_auto_resend"]["gate"],
+                    "rate_limited")
+                self.assertEqual(len(transport.posts), 1)
+                clock[0] = now + 31
+                summary = service.pending_worker.run_once(now + 31)
+                self.assertEqual(
+                    summary["dead_letter_auto_resend"]["succeeded"],
+                    1)
+                self.assertEqual(summary["egress_statuses"],
+                                 ["delivered"])
+                self.assertEqual(len(transport.posts), 2)
+                self.assertEqual(service.egress.dead_letters(), [])
+                polling = service.status()["rest_polling"]
+                self.assertTrue(polling[
+                    "auto_resend_rate_limited_dead_letter"])
+                self.assertEqual(polling["auto_resend"]["total"], 1)
+                audit = service.dead_letter_ops.audit_log()
+                self.assertEqual(audit[-1]["action"], "auto_resend")
+                self.assertEqual(audit[-1]["reason_code"],
+                                 "rate_limit_cleared")
+            finally:
+                service.stop()
+
+    def test_auto_resend_requested_but_mock_mode_ineffective(self):
+        # 要求があってもREST送信無効（mock）では実効にならない。
+        with tempfile.TemporaryDirectory() as tmp:
+            config = make_service_config(
+                tmp, rest_polling={
+                    "enabled": True, "channels": [C1],
+                    "auto_resend_rate_limited_dead_letter": True})
+            check = check_service("edge", config, environ=ENV)
+            self.assertTrue(check[
+                "rest_egress_auto_resend_rate_limited_"
+                "dead_letter_requested"])
+            self.assertFalse(check[
+                "rest_egress_auto_resend_rate_limited_dead_letter"])
+
+    def test_auto_resend_rejects_non_boolean(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = make_service_config(
+                tmp, rest_polling={
+                    "enabled": True, "channels": [C1],
+                    "auto_resend_rate_limited_dead_letter": "yes"})
+            with self.assertRaises(Exception) as caught:
+                check_service("edge", config, environ=ENV)
+            self.assertIn("auto_resend_rate_limited_dead_letter",
+                          str(caught.exception))
 
     def test_default_disabled_keeps_gateway_transport(self):
         with tempfile.TemporaryDirectory() as tmp:

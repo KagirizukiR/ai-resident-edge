@@ -45,7 +45,11 @@ transportの向こう側を呼ぶだけである（egress_scanの単一境界を
 polling従来どおりメモリだけに持ち、再開はトークン差し替え後の
 再起動だけである。送信失敗の最終処分は既存egress意味論どおり
 dead letterであり、再送はdead letter整理経路（再送操作→
-retry_pending）を通す。
+retry_pending）を通す。429分だけは、既定無効の設定
+edge.rest_polling.auto_resend_rate_limited_dead_letter=true
+の時に限り、ゲート解除後かつ指示TTL内の分を整理経路が自動で
+再送へ戻す（第290波。冪等キー・上限3回・最小間隔60秒・
+自動再送監査は整理経路の既存契約、TTL切れは破棄整理へ残す）。
 
 検知遅れ上限の既定600秒は現行の影武者判定上限
 （core側 ops.shadow.MAX_DETECTION_DELAY_SECONDS）と同値であり、
@@ -1183,7 +1187,9 @@ class RestEgressTransport:
     - 429: 共有ゲートで即全停止し、Retry-After経過まで取り込み・
       送信ともリクエスト自体を行わない。指示はdead letterとなり、
       再開後の再送はdead letter整理経路を通す（即時再試行で
-      rate limitを叩き続けないため retryable=False）。
+      rate limitを叩き続けないため retryable=False。自動再送は
+      既定無効の設定を有効化した時だけ、解除後かつTTL内の分を
+      整理経路が戻す。第290波）。
     - 401: 認証失敗として共有ゲートで全停止し、再開はトークン
       差し替え後の再起動だけ。指示はdead letter（unauthorized）。
     - 403/404: そのチャンネルだけ権限不足／不明として可視化し、

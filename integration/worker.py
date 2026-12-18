@@ -10,7 +10,12 @@ HTTPクライアントは client.http_client が持つ。サーバ側へ直接�
   ackはメタデータのみで本文を持たない。再起動後も未返却分が残る。
 - PendingWorker.run_once(now): adapter pending再試行、egress
   pending再送、ack flushを1回ずつ回す。常駐ループは持たず、
-  呼び出し側（タイマー・観測）が回す。
+  呼び出し側（タイマー・観測）が回す。429 dead letter自動再送
+  （第290波、暫定実装・判断10未承認、既定無効）が注入された
+  時だけ、egress再送の直前にその判定を1回呼び、再送へ戻した
+  分を同じ周期のretry_pendingで送る。注入可否・ゲート状態の
+  判定は常駐入口とdead letter整理経路が持ち、ここは順序だけ
+  を所有する。
 - EdgeEscalationReporter: Edge側でしか観測できない事象
   （Gateway切断・候補抽出停止・heartbeat送信劣化・権限不足・
   Core到達不可・dead letter滞留・固定事実予算超過）の状態遷移
@@ -466,7 +471,8 @@ class PendingWorker:
                  ack_transport: AckTransport,
                  on_pending_result=None,
                  escalation_reporter: EdgeEscalationReporter | None
-                 = None) -> None:
+                 = None,
+                 dead_letter_auto_resend=None) -> None:
         self._adapter = adapter
         self._egress = egress
         self._ack_outbox = ack_outbox
@@ -479,6 +485,9 @@ class PendingWorker:
         # 結果から core_unavailable / dead_letter_backlog の
         # 状態遷移を観測する。未注入なら従来どおり報告しない。
         self._escalation_reporter = escalation_reporter
+        # 429 dead letter自動再送（第290波、任意注入）。未注入
+        # （既定無効・REST送信無効）では従来どおり運用者整理のみ。
+        self._dead_letter_auto_resend = dead_letter_auto_resend
         # 起動後最初の滞留観測で1回だけ照合報告する（第274波）。
         self._backlog_reconciled = False
 
@@ -490,6 +499,16 @@ class PendingWorker:
                     self._on_pending_result(result, now)
                 except Exception:
                     pass  # 記録失敗で再送手順を止めない
+        auto_resend = None
+        if self._dead_letter_auto_resend is not None:
+            # adapter再試行で新たに429を踏んだ分も含め、ゲート
+            # 状態が最新の時点で判定する。失敗しても再送手順は
+            # 止めず、結果欄へ理由コードだけを残す。
+            try:
+                auto_resend = self._dead_letter_auto_resend(now)
+            except Exception as exc:
+                auto_resend = {"ok": False, "succeeded": 0,
+                               "code": type(exc).__name__}
         egress_results = self._egress.retry_pending(now)
         # egress再送で配送成立した分はadapterの活動計上へ照合する
         # （配送直後落下・再送成立のどちらも1回だけ数える）。
@@ -510,6 +529,7 @@ class PendingWorker:
             "ack_retried": flush.retried,
             "ack_dead_lettered": flush.dead_lettered,
             "activity_reconciled": activity_reconciled,
+            "dead_letter_auto_resend": auto_resend,
         }
 
 
