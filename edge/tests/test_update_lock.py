@@ -110,7 +110,7 @@ class TestJudge(LockCase):
             self.assertEqual(verdict["diff"]["changed"], ["a-pkg"])
             self.assertFalse(verdict["offline_ready"])
 
-    def test_changed_with_consistent_bundle_ready_but_refused(self):
+    def test_changed_with_consistent_bundle_reinstall_required(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = self._install(Path(tmp) / "install",
                                  [("a-pkg", "1.0", "a" * 64)])
@@ -121,10 +121,12 @@ class TestJudge(LockCase):
                 {"requirements-lock.txt": lock_text(
                     [("a-pkg", "1.1", digest)])},
                 offline_deps_dir=str(bundle), environ={})
-            self.assertEqual(verdict["action"], "refused")
+            self.assertEqual(verdict["action"], "reinstall_required")
             self.assertEqual(
                 verdict["reason"],
-                "lock_changed_requires_offline_venv_reinstall")
+                "lock_changed_offline_venv_reinstall")
+            self.assertTrue(
+                verdict["wheelhouse_dir"].endswith("wheelhouse"))
             self.assertTrue(verdict["offline_ready"])
             self.assertTrue(verdict["venv_reinstall_required"])
 

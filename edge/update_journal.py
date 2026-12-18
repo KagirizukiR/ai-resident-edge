@@ -63,7 +63,11 @@ NOTIFICATION_FILENAME = ".update-notification-pending.jsonl"
 ARCHIVE_DIRNAME = BACKUP_DIRNAME + ".archive"
 RESERVED_PATHS = frozenset({JOURNAL_FILENAME, RECOVERY_LOG_FILENAME,
                             NOTIFICATION_FILENAME})
-RESERVED_PREFIXES = (BACKUP_DIRNAME + "/", ARCHIVE_DIRNAME + "/")
+# venv再導入（edge.update_venv、第323波）の作業dirも予約する。
+# パッケージで .venv 一式を上書きできると再導入・復旧が壊れる。
+RESERVED_PREFIXES = (BACKUP_DIRNAME + "/", ARCHIVE_DIRNAME + "/",
+                     ".venv/", ".venv.update-staging/",
+                     ".venv.update-prev/")
 
 
 class JournalError(ValueError):
@@ -189,6 +193,20 @@ def read_journal(journal_file: str | Path) -> dict | None:
             raise JournalError(f"journal_new_hash_invalid:{name}")
     if VERSION_MARKER not in files:
         raise JournalError("journal_version_marker_missing")
+    venv = payload.get("venv")
+    if venv is not None:
+        # venv再導入記録（第323波）。詳細な整合は
+        # edge.update_venv.plan_from_journal が判定する。ここでは
+        # 形だけを検証し、壊れた記録で回復を誤らせない。
+        if not isinstance(venv, dict) or not venv.get("required"):
+            raise JournalError("journal_venv_record_invalid")
+        if venv.get("state") not in (
+                "prepared", "staged", "swapped", "rollback_started",
+                "confirmed_new", "rolled_back_old"):
+            raise JournalError("journal_venv_state_unknown")
+        for key in ("venv_dir", "staging_dir", "prev_dir"):
+            if not str(venv.get(key, "")).strip():
+                raise JournalError(f"journal_venv_path_missing:{key}")
     return payload
 
 
@@ -367,7 +385,8 @@ def begin_update(install_dir: str, *, journal_file: str = "",
                  backup_dir: str = "", from_version: str,
                  to_version: str, tenant_id: str,
                  manifest: dict, files: Mapping[str, bytes],
-                 environ: Mapping[str, str] | None = None) -> dict:
+                 environ: Mapping[str, str] | None = None,
+                 venv_record: dict | None = None) -> dict:
     """適用前にスナップショットとapplyingジャーナルを永続化する。
 
     未確定ジャーナルが残っている場合は上書きせずJournalError
@@ -410,6 +429,11 @@ def begin_update(install_dir: str, *, journal_file: str = "",
         "files": entries,
         "started_at": time.time(),
     }
+    if venv_record is not None:
+        # lock変更版のvenv再導入（第323波）。状態遷移は
+        # write_journal で更新し、途中kill回復が旧/新venvの
+        # どちらへ確定すべきかをこの記録と実markerで判定する。
+        journal["venv"] = dict(venv_record)
     reason = verify_snapshot(backup_path, journal)
     if reason:
         raise JournalError(reason)
@@ -479,19 +503,26 @@ def cleanup_stale_update_temps(install_dir: str,
     removed = 0
     if not install.is_dir():
         return 0
-    for path in sorted(install.rglob("*")):
-        if path.is_symlink() or not path.is_file():
-            continue
-        rel = str(path.relative_to(install))
-        if rel in declared or rel.startswith(
-                (BACKUP_DIRNAME + "/", ARCHIVE_DIRNAME + "/")):
-            continue
-        if path.name.endswith(STALE_TEMP_SUFFIXES):
-            try:
-                path.unlink()
-                removed += 1
-            except OSError:
-                pass
+    # venv一式（数百MB・数万ファイル）へは降りない。掃除対象は
+    # 設置ファイル側の一時ファイルだけである。
+    skip_dirs = {BACKUP_DIRNAME, ARCHIVE_DIRNAME, ".venv",
+                 ".venv.update-staging", ".venv.update-prev"}
+    for dirpath, dirnames, filenames in os.walk(install):
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs
+                       and not Path(dirpath, d).is_symlink()]
+        for filename in filenames:
+            path = Path(dirpath, filename)
+            if path.is_symlink():
+                continue
+            rel = str(path.relative_to(install))
+            if rel in declared:
+                continue
+            if path.name.endswith(STALE_TEMP_SUFFIXES):
+                try:
+                    path.unlink()
+                    removed += 1
+                except OSError:
+                    pass
     return removed
 
 

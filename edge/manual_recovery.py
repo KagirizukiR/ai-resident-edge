@@ -39,6 +39,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable, Mapping
+from dataclasses import replace as _dataclass_replace
 from pathlib import Path
 
 import edge.manual_notify as manual_notify
@@ -49,6 +50,13 @@ from .update_journal import (PENDING_PHASES, RECOVERY_LOG_FILENAME,
                              journal_paths, read_journal,
                              restore_snapshot, settle_journal,
                              verify_snapshot)
+from .update_lock import (LOCK_FILENAME, LockError,
+                          check_offline_bundle, judge_lock_change,
+                          parse_lock)
+from .update_venv import (VenvError, build_staging,
+                          cleanup_after_confirm_new, ensure_new,
+                          ensure_old, plan_from_journal,
+                          timeout_from_env, venv_state)
 
 # スナップショット保持期間の既定値（日）。確定済み最新世代は
 # 期間内はもちろん、置き換えられるまで削除対象にしない。整理
@@ -149,7 +157,8 @@ def _resolve_backup(install_dir: str, journal: dict | None,
 
 def diagnose(install_dir: str, *, journal_file: str = "",
              backup_dir: str = "",
-             environ: Mapping[str, str] | None = None) -> dict:
+             environ: Mapping[str, str] | None = None,
+             offline_deps_dir: str = "") -> dict:
     """manual_required 状態を読み取り専用で診断する。
 
     設置ファイル・ジャーナル・スナップショットへは一切書かない。
@@ -216,6 +225,23 @@ def diagnose(install_dir: str, *, journal_file: str = "",
                       "old_sha256": entry["old_sha256"],
                       "new_sha256": entry["new_sha256"]})
     snapshot_reason = verify_snapshot(backup_path, journal)
+    # venv再導入記録（第323波）。診断は読み取り専用のまま、
+    # venvの実位置と選択肢ごとの阻害理由を可視化する。
+    venv_info = None
+    venv_blocker = ""
+    try:
+        venv_plan_diag = plan_from_journal(journal)
+    except VenvError as exc:
+        venv_plan_diag = None
+        venv_blocker = exc.reason
+    if venv_plan_diag is not None:
+        state_now = venv_state(venv_plan_diag)
+        venv_info = {
+            "state": (journal.get("venv") or {}).get("state", ""),
+            "current": state_now["current"],
+            "staging": state_now["staging"],
+            "prev": state_now["prev"],
+            "venv_dir": str(venv_plan_diag.venv_dir)}
     pending = journal["phase"] in PENDING_PHASES
     if not pending:
         state = "settled"
@@ -240,6 +266,19 @@ def diagnose(install_dir: str, *, journal_file: str = "",
         reason = reason or snapshot_reason
     restore_blocker = ""
     reapply_blocker = ""
+    if venv_blocker:
+        restore_blocker = reapply_blocker = venv_blocker
+    elif venv_info is not None and pending:
+        # 旧版復旧は旧venvが失われている場合だけ不可。新版再適用は
+        # 新venvが現行/stagingに無い場合、オフライン束の指定が
+        # 無ければ再構築できないため不可とする。
+        if venv_info["current"] == "new" \
+                and venv_info["prev"] == "absent":
+            restore_blocker = "venv_old_missing"
+        if venv_info["current"] != "new" \
+                and venv_info["staging"] != "new" \
+                and not str(offline_deps_dir or "").strip():
+            reapply_blocker = "reapply_venv_bundle_required"
     if not pending:
         restore_blocker = reapply_blocker = "journal_settled"
     elif snapshot_reason:
@@ -262,6 +301,7 @@ def diagnose(install_dir: str, *, journal_file: str = "",
         "snapshot": {"ok": not snapshot_reason,
                      "reason": snapshot_reason,
                      "backup_dir": str(backup_path)},
+        "venv": venv_info,
         "options": _options(restore_blocker=restore_blocker,
                             reapply_blocker=reapply_blocker),
     }
@@ -306,7 +346,9 @@ def execute_choice(install_dir: str, *, choice: str, confirm: str,
                    verify_public_key: str = "",
                    now: float | None = None,
                    journal_file: str = "", backup_dir: str = "",
-                   environ: Mapping[str, str] | None = None) -> dict:
+                   environ: Mapping[str, str] | None = None,
+                   offline_deps_dir: str = "",
+                   venv_timeout_seconds: float | None = None) -> dict:
     """明示選択＋確認記録のもとでだけ回復を実行する。
 
     前提条件（いずれか欠ければ設置ファイル無変更で拒否）:
@@ -329,7 +371,8 @@ def execute_choice(install_dir: str, *, choice: str, confirm: str,
     if not str(reason).strip():
         raise ManualRecoveryError("reason_required")
     diagnosis = diagnose(install_dir, journal_file=journal_file,
-                         backup_dir=backup_dir, environ=environ)
+                         backup_dir=backup_dir, environ=environ,
+                         offline_deps_dir=offline_deps_dir)
     if diagnosis["state"] in ("no_journal", "settled"):
         raise ManualRecoveryError(
             f"journal_not_pending:{diagnosis['state']}")
@@ -409,8 +452,19 @@ def execute_choice(install_dir: str, *, choice: str, confirm: str,
                         "healthy": False,
                         "journal_phase": journal["phase"],
                         "files_touched": False})
+    try:
+        venv_plan = plan_from_journal(journal)
+    except VenvError as exc:
+        raise ManualRecoveryError(exc.reason) from exc
     if choice == CHOICE_RESTORE_OLD:
         restore_snapshot(install_dir, journal, backup_path)
+        if venv_plan is not None:
+            try:
+                ensure_old(venv_plan)
+            except VenvError as exc:
+                raise ManualRecoveryError(exc.reason) from exc
+            journal["venv"] = venv_plan.journal_record(
+                "rolled_back_old")
         healthy = _probe()
         if healthy:
             settle_journal(journal_path, journal,
@@ -425,8 +479,53 @@ def execute_choice(install_dir: str, *, choice: str, confirm: str,
                         "version": journal["from_version"],
                         "healthy": healthy, "journal_phase": phase,
                         "files_touched": True})
-    # reapply_new: 検証済み同一パッケージを原子置換しVERSIONは最後。
+    # reapply_new: lock変更版は新venvを現行へ確定してから
+    # ファイルを置換する（第323波）。新venvが現行/stagingに
+    # 無ければオフライン束から再構築する。束整合が取れない
+    # 場合は設置ファイル無変更で拒否する。
     assert manifest is not None and files is not None
+    if venv_plan is not None:
+        try:
+            ensure_new(venv_plan)
+        except VenvError as exc:
+            if exc.reason != "venv_new_not_staged":
+                raise ManualRecoveryError(exc.reason) from exc
+            judgment = judge_lock_change(
+                install_dir, {str(k): bytes(v)
+                              for k, v in files.items()},
+                offline_deps_dir=offline_deps_dir, environ=environ)
+            # 現行lockが既に新lockの場合（ファイル置換済み）は
+            # judgeがunchangedになるため、束整合だけを直接見る。
+            wheelhouse = judgment.get("wheelhouse_dir", "")
+            if not wheelhouse and offline_deps_dir:
+                try:
+                    wheelhouse = check_offline_bundle(
+                        parse_lock(bytes(files[LOCK_FILENAME])),
+                        offline_deps_dir)
+                except LockError as bundle_exc:
+                    raise ManualRecoveryError(
+                        bundle_exc.reason) from bundle_exc
+            if not wheelhouse:
+                raise ManualRecoveryError(
+                    "reapply_venv_bundle_required")
+            venv_plan = _dataclass_replace(
+                venv_plan, wheelhouse_dir=wheelhouse)
+            try:
+                build_staging(
+                    venv_plan, bytes(files[LOCK_FILENAME]),
+                    timeout_seconds=(
+                        venv_timeout_seconds
+                        if venv_timeout_seconds is not None
+                        else timeout_from_env(environ)))
+                ensure_new(venv_plan)
+            except VenvError as build_exc:
+                try:
+                    ensure_old(venv_plan)
+                except VenvError:
+                    pass
+                raise ManualRecoveryError(
+                    build_exc.reason) from build_exc
+        journal["venv"] = venv_plan.journal_record("swapped")
     for name in sorted(files):
         _atomic_write(install / _safe_relpath(name),
                       bytes(files[name]))
@@ -434,8 +533,16 @@ def execute_choice(install_dir: str, *, choice: str, confirm: str,
                   (journal["to_version"] + "\n").encode("utf-8"))
     healthy = _probe()
     if healthy:
+        if venv_plan is not None:
+            journal["venv"] = venv_plan.journal_record(
+                "confirmed_new")
         settle_journal(journal_path, journal, "manual_recovered_new",
                        outcome="manual_reapply_new_health_ok")
+        if venv_plan is not None:
+            try:
+                cleanup_after_confirm_new(venv_plan)
+            except VenvError:
+                pass  # 確定済み掃除は監督入口の次回起動でも行う
         return _finish({"action": "reapply_new",
                         "version": journal["to_version"],
                         "healthy": True,
@@ -443,6 +550,12 @@ def execute_choice(install_dir: str, *, choice: str, confirm: str,
                         "files_touched": True})
     # health失敗: スナップショットから旧版へ戻し旧版healthを確認。
     restore_snapshot(install_dir, journal, backup_path)
+    if venv_plan is not None:
+        try:
+            ensure_old(venv_plan)
+        except VenvError as exc:
+            raise ManualRecoveryError(exc.reason) from exc
+        journal["venv"] = venv_plan.journal_record("rolled_back_old")
     old_healthy = _probe()
     if old_healthy:
         settle_journal(journal_path, journal, "manual_recovered_old",

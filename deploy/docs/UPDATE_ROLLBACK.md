@@ -83,16 +83,27 @@ systemd unit は監督入口経由で起動する。EnvironmentFile
    ジャーナルは残らず、更新前バックアップ（下節）が復旧材料
    になる。
 
-4. **lock変更版の判定（fail-closed）**: 更新パッケージの
+4. **lock変更版の判定とvenv再導入**: 更新パッケージの
    `requirements-lock.txt` が現行lockと実質的に変わる版は、
    子プロセス停止・ジャーナル開始の前に判定される。オフライン
    依存束（`AI_RESIDENT_UPDATE_OFFLINE_DEPS_DIR`、wheelhouseを
-   含む展開先）と新lock全件（名前・版・sha256）が整合するか
-   までを判定し、束が無い・wheel欠落・hash不一致・lock解析
-   不能・パッケージにlockが無い場合は更新を拒否する。整合して
-   いても、venv再導入を実行する経路が製品に無い間は
-   `lock_changed_requires_offline_venv_reinstall` で拒否され、
-   稼働中の旧版がそのまま継続する。lock同一の版は通常更新できる。
+   含む展開先）と新lock全件（名前・版・sha256）が整合しない
+   場合（束が無い・wheel欠落・hash不一致・lock解析不能・
+   パッケージにlockが無い）は更新を拒否し、稼働中の旧版が
+   そのまま継続する。整合した場合は、子停止後に
+   `.venv.update-staging` へ新venvをオフライン束から構築
+   （`pip install --no-index --require-hashes`、ネットワーク
+   取得なし）し、旧venvを `.venv.update-prev` へ退避して
+   swap してから設置ファイルを置換し、health確認を通れば
+   新版で確定して旧venvを掃除する。構築失敗・health不成立
+   では旧venv＋旧版へ戻して旧版子を再起動する。構築中も
+   子は停止しているため、lock変更版の更新では依存導入の
+   所要時間だけ停止時間が延びる（上限は
+   `AI_RESIDENT_UPDATE_VENV_TIMEOUT_SECONDS`、既定1800秒）。
+   構築・swap・置換・ロールバックの途中で監督が死んでも、
+   ジャーナルのvenv状態記録と実markerから次回起動時に
+   旧venv/新venvのどちらか一方へ確定する。lock同一の版は
+   venvへ触れず通常更新できる。
 
 次は成立しないため行わないこと:
 
@@ -114,10 +125,11 @@ systemd unit は監督入口経由で起動する。EnvironmentFile
    記録する。新版は現在版より大きい版番号でなければならない。
 2. Edge DBの暗号化世代バックアップを取得する（下の
    バックアップ節）。平文ファイルコピーで済ませない。
-3. lock（`requirements-lock.txt`）が変わる版では、依存の
-   再導入（オフライン束の差し替え）要否を更新前に判定する。
-   署名付き更新は設置先ファイルの置換であり、venv内の依存は
-   自動では入れ替わらない。
+3. lock（`requirements-lock.txt`）が変わる版では、新lockと
+   整合するオフライン依存束を `AI_RESIDENT_UPDATE_OFFLINE_DEPS_DIR`
+   へ展開しておく。束が無い・整合しない版は適用されず旧版が
+   継続する。整合した版は更新時にvenv再導入まで自動で進む
+   （上記4）。設置先空き容量は新旧venv2つ分（約1GB）を確保する。
 
 ## 更新の確認
 

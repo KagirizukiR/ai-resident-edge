@@ -70,12 +70,14 @@ import edge.manual_notify as manual_notify
 from edge.update import UpdateManager
 from edge.update_apply import apply_package, load_package
 from edge.update_lock import ENV_OFFLINE_DEPS_DIR, judge_lock_change
+from edge.update_venv import (VenvError, cleanup_after_confirm_new,
+                              ensure_new, ensure_old, plan_from_journal)
 from edge.update_journal import (JournalError, classify_install,
                                  cleanup_stale_update_temps,
                                  journal_paths, pending_journal,
                                  read_journal, reserved_package_paths,
                                  restore_snapshot, settle_journal,
-                                 verify_snapshot)
+                                 verify_snapshot, write_journal)
 
 LogFn = object  # Callable[[dict], None]（型注釈の簡略化）
 
@@ -239,7 +241,8 @@ def apply_update_and_restart(
         health_timeout_seconds: float = DEFAULT_HEALTH_TIMEOUT_SECONDS,
         stop_timeout_seconds: float = 10.0,
         journal_file: str = "", backup_dir: str = "",
-        offline_deps_dir: str = "") -> dict:
+        offline_deps_dir: str = "", venv_dir: str = "",
+        venv_timeout_seconds: float | None = None) -> dict:
     """更新適用と実プロセス再起動を一連で実行する。
 
     戻り値 action: applied（新版子プロセス稼働中）/
@@ -279,8 +282,10 @@ def apply_update_and_restart(
                 "tenant_id": tenant_id,
                 "version": manager.current_version,
                 "child_pid": service.pid, "child_touched": False}
-    # lock変更判定も子停止前に行う（第322波）。判定不能・lock変更は
-    # 稼働中サービスを止めずにfail-closedで拒否する。
+    # lock変更判定も子停止前に行う（第322波）。判定不能は稼働中
+    # サービスを止めずにfail-closedで拒否する。束整合済みの
+    # lock変更版（reinstall_required）は子停止後に
+    # edge.update_venv の再導入経路を通して適用する（第323波）。
     lock_judgment = judge_lock_change(
         install_dir, files, offline_deps_dir=offline_deps_dir)
     if lock_judgment["action"] == "refused":
@@ -311,7 +316,9 @@ def apply_update_and_restart(
             health_check=_health_check,
             journal_file=str(journal_path),
             backup_dir=str(backup_path),
-            offline_deps_dir=offline_deps_dir)
+            offline_deps_dir=offline_deps_dir,
+            venv_dir=venv_dir,
+            venv_timeout_seconds=venv_timeout_seconds)
     except Exception:
         # apply_packageは例外時もファイルを復旧済み。旧版で再起動
         # してから例外を伝える（サービスを止めたままにしない）。
@@ -406,6 +413,29 @@ def recover_pending_update(
         return {"action": "noop_no_journal",
                 "journal_file": str(journal_path)}
     if journal["phase"] not in ("applying", "manual_required"):
+        # 確定済みでもvenv掃除（prev削除等）の途中で死んだ場合は
+        # ここで掃除だけを完了させる（第323波）。掃除不能な状態は
+        # 子を起動せずmanual_requiredとして可視化する。
+        try:
+            settled_plan = plan_from_journal(journal)
+            if settled_plan is not None:
+                if journal["phase"] in (
+                        "confirmed_new", "confirmed_new_recovered",
+                        "manual_recovered_new"):
+                    cleanup_after_confirm_new(settled_plan)
+                else:
+                    ensure_old(settled_plan)
+        except VenvError as exc:
+            result = {"action": "manual_required",
+                      "reason": exc.reason,
+                      "journal_file": str(journal_path),
+                      "journal_phase": journal["phase"],
+                      "child_started": False, "files_touched": False,
+                      "notification": _notify_manual(
+                          exc.reason, journal)}
+            log({"event": "update_restart.journal_recovery",
+                 **result})
+            return result
         return {"action": "noop_journal_settled",
                 "journal_phase": journal["phase"],
                 "version": journal["to_version"]
@@ -438,6 +468,36 @@ def recover_pending_update(
                       classified["state"])}
         log({"event": "update_restart.journal_recovery", **result})
         return result
+    # venv再導入記録（第323波）。記録が壊れている場合は設置物・
+    # venvへ触れずmanual_requiredにする。
+    try:
+        venv_plan = plan_from_journal(journal)
+    except VenvError as exc:
+        settle_journal(journal_path, journal, "manual_required",
+                       outcome=exc.reason)
+        result = {**base, "action": "manual_required",
+                  "reason": exc.reason,
+                  "version": classified["version"],
+                  "child_started": False, "files_touched": False,
+                  "notification": _notify_manual(
+                      exc.reason, journal, classified["state"])}
+        log({"event": "update_restart.journal_recovery", **result})
+        return result
+    venv_record_state = str(
+        (journal.get("venv") or {}).get("state", ""))
+
+    def _venv_manual(exc: VenvError) -> dict:
+        settle_journal(journal_path, journal, "manual_required",
+                       outcome=exc.reason)
+        result = {**base, "action": "manual_required",
+                  "reason": exc.reason,
+                  "version": classified["version"],
+                  "child_started": False, "files_touched": False,
+                  "notification": _notify_manual(
+                      exc.reason, journal, classified["state"])}
+        log({"event": "update_restart.journal_recovery", **result})
+        return result
+
     snapshot_reason = verify_snapshot(backup_path, journal)
     if snapshot_reason and classified["state"] != "old_complete":
         # 旧版へ戻す材料が壊れている状態で新版を起動・混在を
@@ -459,10 +519,22 @@ def recover_pending_update(
         return service.wait_healthy(
             heartbeat_file, timeout_seconds=health_timeout_seconds)
 
-    if classified["state"] == "new_complete":
+    if classified["state"] == "new_complete" \
+            and venv_record_state != "rollback_started":
+        # swap途中死でも新venvを現行へ確定してからhealthを見る。
+        # rollback_started記録済みなら旧方向へ確定する（下の
+        # 復旧経路）。health判定を回復で反転させないためである。
+        if venv_plan is not None:
+            try:
+                ensure_new(venv_plan)
+            except VenvError as exc:
+                return _venv_manual(exc)
         healthy = _start_and_probe()
         if healthy:
             cleanup_stale_update_temps(install_dir, journal)
+            if venv_plan is not None:
+                journal["venv"] = venv_plan.journal_record(
+                    "confirmed_new")
             settle_journal(journal_path, journal,
                            "confirmed_new_recovered",
                            outcome="health_ok")
@@ -471,11 +543,30 @@ def recover_pending_update(
                       "healthy": True, "child_started": True,
                       "child_pid": service.pid,
                       "files_touched": False}
+            if venv_plan is not None:
+                result["venv_reinstalled"] = True
+                try:
+                    cleanup_after_confirm_new(venv_plan)
+                except VenvError as exc:
+                    result["venv_cleanup_error"] = exc.reason
             log({"event": "update_restart.journal_recovery",
                  **result})
             return result
         service.stop(timeout_seconds=stop_timeout_seconds)
+        if venv_plan is not None:
+            journal["venv"] = venv_plan.journal_record(
+                "rollback_started")
+            write_journal(journal_path, journal)
     if classified["state"] == "old_complete":
+        # staging構築・swap途中死では旧venvへ確定し直してから
+        # 旧版子を起動する（staging残骸もここで掃除する）。
+        if venv_plan is not None:
+            try:
+                ensure_old(venv_plan)
+            except VenvError as exc:
+                return _venv_manual(exc)
+            journal["venv"] = venv_plan.journal_record(
+                "rolled_back_old")
         cleanup_stale_update_temps(install_dir, journal)
         healthy = _start_and_probe()
         settle_journal(journal_path, journal,
@@ -488,9 +579,16 @@ def recover_pending_update(
                   "child_pid": service.pid, "files_touched": False}
         log({"event": "update_restart.journal_recovery", **result})
         return result
-    # partial（置換途中死）または新版health不成立: 検証済み
-    # スナップショットから旧版へ戻して確定する。
+    # partial（置換途中死）・新版health不成立・rollback途中死:
+    # 検証済みスナップショットから旧版へ戻し、venvも旧venvへ
+    # 確定してから旧版子を起動する。
     restore_snapshot(install_dir, journal, backup_path)
+    if venv_plan is not None:
+        try:
+            ensure_old(venv_plan)
+        except VenvError as exc:
+            return _venv_manual(exc)
+        journal["venv"] = venv_plan.journal_record("rolled_back_old")
     healthy = _start_and_probe()
     settle_journal(journal_path, journal,
                    "recovered_old_from_backup",
@@ -518,9 +616,23 @@ def supervisor_exit_code(child_exit_code: int | None) -> int:
     return int(child_exit_code)
 
 
-def edge_service_argv(config: str, heartbeat_file: str = "") -> list[str]:
-    """常駐入口（tools.run_service）への固定argv。"""
-    argv = [sys.executable, "-m", "tools.run_service",
+def edge_service_argv(config: str, heartbeat_file: str = "",
+                      install_dir: str = "") -> list[str]:
+    """常駐入口（tools.run_service）への固定argv。
+
+    設置先venv（``<install>/.venv/bin/python``）があれば子は
+    そのpythonで起動する。lock変更版のvenv swap後は同じパスが
+    新venvを指すため、監督プロセスを再起動しなくても新版子は
+    新依存で起動し、ロールバック後は旧依存へ戻る（第323波）。
+    venvが無い開発環境では監督自身のpythonを使う。
+    """
+    python = sys.executable
+    if install_dir:
+        candidate = (Path(install_dir).expanduser()
+                     / ".venv" / "bin" / "python")
+        if candidate.exists():
+            python = str(candidate)
+    argv = [python, "-m", "tools.run_service",
             "--role", "edge", "--config", config]
     if heartbeat_file:
         argv += ["--heartbeat-file", heartbeat_file]
@@ -578,6 +690,14 @@ def main(argv: list[str] | None = None) -> int:
         help="lock変更判定に使うオフライン依存束の展開先"
              "（wheelhouseを含むdir）。省略時は環境変数"
              " AI_RESIDENT_UPDATE_OFFLINE_DEPS_DIR")
+    parser.add_argument(
+        "--venv-dir", default="",
+        help="lock変更版のvenv再導入対象。省略時は環境変数"
+             " AI_RESIDENT_UPDATE_VENV_DIR、無ければ設置先直下 .venv")
+    parser.add_argument(
+        "--venv-timeout-seconds", type=float, default=None,
+        help="venv再導入（staging構築）の上限秒。省略時は環境変数"
+             " AI_RESIDENT_UPDATE_VENV_TIMEOUT_SECONDS、無ければ1800")
     parser.add_argument("--stop-timeout-seconds", type=float, default=10.0)
     parser.add_argument("--once", action="store_true",
                         help="更新フロー後に子プロセスを止めて結果を出す")
@@ -589,7 +709,8 @@ def main(argv: list[str] | None = None) -> int:
         manual_notify.notification_path(
             args.install_dir, args.update_journal_file))
     service = ServiceProcess(
-        edge_service_argv(args.config, args.heartbeat_file),
+        edge_service_argv(args.config, args.heartbeat_file,
+                          args.install_dir),
         cwd=args.install_dir)
     result: dict = {"action": "supervise_only"}
     # 停止シグナルは子起動・更新確認より前に受ける。登録が遅いと
@@ -655,7 +776,9 @@ def main(argv: list[str] | None = None) -> int:
                 journal_file=args.update_journal_file,
                 backup_dir=args.update_backup_dir,
                 offline_deps_dir=args.offline_deps_dir or os.environ.get(
-                    ENV_OFFLINE_DEPS_DIR, ""))
+                    ENV_OFFLINE_DEPS_DIR, ""),
+                venv_dir=args.venv_dir,
+                venv_timeout_seconds=args.venv_timeout_seconds)
             _stdout_log({"event": "update_restart.result", **result})
         # 配布経路: 設定があれば起動時に1回確認する。拒否・
         # パッケージ無しでは子プロセスへ触らず監督を続ける

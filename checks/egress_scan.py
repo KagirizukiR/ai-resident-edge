@@ -53,6 +53,16 @@ ALLOWLIST: dict[str, tuple[frozenset[str], str]] = {
         "127.0.0.1モックRESTサーバとテスト用transportだけ。"
         "socketはDNS失敗等の通信失敗例外を合成するためだけに使い、"
         "実Discordへの接続・実トークン使用はしない"),
+    "edge/tests/test_update_venv.py": (
+        frozenset({"subprocess"}),
+        "venv再導入テストで合成venvのpythonを固定argv実行し"
+        "導入済み合成pkgの版を確認するだけ。ネットワークは使わない"),
+    "edge/update_venv.py": (frozenset({"subprocess"}),
+                          "lock変更版のvenv再導入実行経路。staging venv"
+                          "構築（python -m venv）とオフライン束からの"
+                          "pip install --no-index --require-hashes を"
+                          "固定argv（shellなし）で実行するだけであり、"
+                          "ネットワーク取得・送信は持たない（第323波）"),
     "tools/update_restart.py": (frozenset({"subprocess"}),
                           "更新適用後の再起動監督入口。常駐入口を固定argv"
                           "（shellなし）で子プロセス所有し、停止・起動・"

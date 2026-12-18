@@ -98,6 +98,10 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_HEALTH_TIMEOUT_SECONDS)
     p_exec.add_argument("--stop-timeout-seconds", type=float,
                         default=10.0)
+    p_exec.add_argument(
+        "--offline-deps-dir", default="",
+        help="lock変更版の新版再適用でvenv再構築に使う"
+             "オフライン依存束の展開先（wheelhouseを含むdir）")
 
     p_snap = sub.add_parser(
         "snapshots", help="スナップショット保持一覧（読み取り専用）")
@@ -165,7 +169,8 @@ def main(argv: list[str] | None = None) -> int:
                 manual_notify.notification_path(
                     args.install_dir, args.update_journal_file))
             service = ServiceProcess(
-                edge_service_argv(args.config, args.heartbeat_file),
+                edge_service_argv(args.config, args.heartbeat_file,
+                                  args.install_dir),
                 cwd=args.install_dir,
                 log=lambda _payload: None,
                 # 子のログでstdoutの結果JSONを汚さない。
@@ -186,7 +191,8 @@ def main(argv: list[str] | None = None) -> int:
             manifest=manifest, files=files,
             verify_public_key=public_key,
             journal_file=args.update_journal_file,
-            backup_dir=args.update_backup_dir)
+            backup_dir=args.update_backup_dir,
+            offline_deps_dir=args.offline_deps_dir)
         _emit(result)
         return 0 if result["journal_phase"] != "manual_required" \
             and result["action"] != "continue_manual" else 1

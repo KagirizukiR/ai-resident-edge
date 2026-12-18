@@ -2,10 +2,10 @@
 
 署名付き更新パッケージの ``requirements-lock.txt`` が設置先の
 現行lockと実質的に変わる場合、新版コードは現行venvの依存では
-動かない可能性がある。venv再導入（オフライン束からの
-``pip install --no-index --require-hashes``）を実行する経路が
-製品に無い間は、lock変更版を適用せず拒否するのが安全側である。
-本モジュールはその判定だけを所有する（第322波で先行実装）:
+動かない可能性がある。本モジュールはその判定だけを所有し
+（第322波で先行実装、第323波で実行経路を接続）、実行は
+edge.update_venv（staging構築→swap→health→失敗時旧venv復旧）
+が行う:
 
 - lock同一（版・hash・markerの集合が一致。コメント・順序の
   差だけでは変更とみなさない）: ``unchanged`` で通常更新可。
@@ -15,9 +15,9 @@
   wheelが束内に在る場合だけ ``offline_ready=True``。
   束が無い・読めない・wheel欠落・hash不一致・lock自体が
   解析不能・パッケージにlockが無い場合は判定不能として
-  ``refused``（fail-closed）。整合が取れていても、venv再導入の
-  実行経路が無い間は ``lock_changed_requires_offline_venv_reinstall``
-  で拒否し、再導入実行を実装する波でこの拒否を解除する。
+  ``refused``（fail-closed）。整合が取れた場合だけ
+  ``reinstall_required`` となり、呼び出し側が
+  edge.update_venv の再導入経路を通して初めて適用できる。
 
 判定は設置ファイル・子プロセスへ触れる前に行う（呼び出し側は
 edge.update_apply.apply_package と tools.update_restart の
@@ -124,7 +124,7 @@ def _wheelhouse_dir(offline_deps_dir: str) -> Path:
 
 
 def check_offline_bundle(new_lock: dict[str, dict],
-                         offline_deps_dir: str) -> None:
+                         offline_deps_dir: str) -> str:
     """新lock全件がオフライン束のwheelで賄えるか判定する。
 
     賄えない場合は理由コード付き LockError。wheelファイル名は
@@ -165,6 +165,7 @@ def check_offline_bundle(new_lock: dict[str, dict],
                 break
         if not matched:
             raise LockError(f"lock_changed_wheel_hash_mismatch:{name}")
+    return str(wheelhouse)
 
 
 def judge_lock_change(install_dir: str,
@@ -174,10 +175,11 @@ def judge_lock_change(install_dir: str,
     """更新パッケージのlock変更を判定する。副作用は無い。
 
     戻り値 ``action``: ``unchanged``（通常更新可）/
+    ``reinstall_required``（束整合済み。再導入実行が前提）/
     ``refused``（fail-closed。``reason`` が機械判定コード）。
     lock変更時は ``diff`` と ``venv_reinstall_required=True`` を
     載せ、オフライン束と整合した場合だけ ``offline_ready=True``
-    とする（整合しても再導入実行経路が無い間は拒否する）。
+    と wheelhouse の実パスを載せる。
     """
     env = os.environ if environ is None else environ
     bundle = str(offline_deps_dir or env.get(ENV_OFFLINE_DEPS_DIR, "")
@@ -217,13 +219,14 @@ def judge_lock_change(install_dir: str,
                 "offline_ready": False}
     base = {"diff": diff, "venv_reinstall_required": True}
     try:
-        check_offline_bundle(new_lock, bundle)
+        wheelhouse = check_offline_bundle(new_lock, bundle)
     except LockError as exc:
         return {"action": "refused", "reason": exc.reason,
                 "offline_ready": False, **base}
-    return {"action": "refused",
-            "reason": "lock_changed_requires_offline_venv_reinstall",
-            "offline_ready": True, **base}
+    return {"action": "reinstall_required",
+            "reason": "lock_changed_offline_venv_reinstall",
+            "offline_ready": True, "wheelhouse_dir": wheelhouse,
+            **base}
 
 
 __all__ = [
