@@ -46,6 +46,41 @@ def _resource(used, reserved, limit) -> dict:
 
 
 _HEARTBEAT_STATES = {"ok", "degraded", "critical", "unknown"}
+_STOP_STATES = {"stopped", "resumed", "none", "unknown"}
+_REASON_CATEGORIES = {"safety", "security", "service", "maintenance",
+                      "other"}
+_CATEGORY_LABELS = {
+    "safety": "安全確認のため", "security": "セキュリティ確認のため",
+    "service": "サービス側の不具合対応のため",
+    "maintenance": "緊急メンテナンスのため",
+    "other": "運営上の理由により", None: "運営上の理由により"}
+
+
+def build_customer_notice(state: str,
+                          reason_category: str | None = None) -> dict | None:
+    """状態からDiscord内表示に貼れる顧客向け短文を生成する（送信しない）。
+
+    stopped / resumed / unknown の3種だけ。復旧時刻の約束・誇張は
+    含めない。none（停止歴なし）では知らせを出さない。
+    """
+    if state == "none":
+        return None
+    label = _CATEGORY_LABELS.get(reason_category,
+                                 _CATEGORY_LABELS[None])
+    if state == "stopped":
+        text = (f"現在、{label}応答を一時停止しています。"
+                "再開の見通しが立ち次第、あらためてお知らせします。")
+    elif state == "resumed":
+        text = ("一時停止していた応答を再開しました。"
+                "停止中に届いた内容への応答は行われていない場合が"
+                "あります。")
+    elif state == "unknown":
+        text = ("現在、状態を確認できていません。"
+                "応答が遅れたり、行われなかったりする場合があります。"
+                "確認でき次第、あらためてお知らせします。")
+    else:
+        raise ValueError(f"unknown notice state: {state!r}")
+    return {"state": state, "text": text}
 _CONTRACT_STATES = {"active", "suspended", "terminated", "unknown"}
 QUOTA_WARNING_RATIO = 0.8
 
@@ -127,6 +162,17 @@ def build_customer_status_payload(*, tenant_id: str, at: float,
     contract = str(core_state.get("contract_status", "unknown"))
     if contract not in _CONTRACT_STATES:
         contract = "unknown"
+    # 緊急停止の状態・理由カテゴリだけを写す（運用者・理由コードは
+    # Core側でも顧客向けへ出さない。到達不可は unknown）。
+    stop_info = core_state.get("emergency_stop") or {}
+    stop_state = str(stop_info.get("state", "unknown"))
+    if usage is None or stop_state not in _STOP_STATES:
+        stop_state = "unknown" if usage is None else "none"
+    if core_stopped:
+        stop_state = "stopped"
+    reason_category = stop_info.get("reason_category")
+    if reason_category not in _REASON_CATEGORIES:
+        reason_category = None
     heartbeat, heartbeat_reasons = _heartbeat_payload(
         at=float(at), edge=heartbeat_edge,
         core=core_state.get("heartbeat"))
@@ -231,7 +277,16 @@ def build_customer_status_payload(*, tenant_id: str, at: float,
             # Core到達不可・旧Coreでは None（不明）。停止なしと偽らない。
             "core_emergency_stopped": core_stopped,
             "contract_status": contract,
+            "core_emergency_stop_state": stop_state,
+            "reason_category": reason_category
+            if stop_state in ("stopped", "resumed") else None,
+            "since": _num(stop_info.get("since"))
+            if stop_state == "stopped" else None,
+            "cleared_at": _num(stop_info.get("cleared_at"))
+            if stop_state == "resumed" else None,
         },
+        # 顧客向け知らせ短文（機械生成、送信はしない）。
+        "notice": build_customer_notice(stop_state, reason_category),
         "heartbeat": heartbeat,
         "usage": usage_payload,
         "consent": {
