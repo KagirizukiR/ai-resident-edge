@@ -259,12 +259,18 @@ class TransportTests(unittest.TestCase):
             {"parse": ["users"], "replied_user": True})
 
     def test_send_error_mapping(self):
-        for status, retryable in ((429, True), (403, False), (503, True)):
+        # 429はRetry-After待ちのため即時再試行しない（第286波で
+        # REST経路と統一。従来はretryable=Trueだった）。
+        for status, retryable, reason in (
+                (429, False, "rate_limited"),
+                (403, False, "missing_permissions"),
+                (503, True, "http_503")):
             transport = self.make_transport(FakeChannel(status))
             with self.assertRaises(DiscordTransportError) as caught:
                 asyncio.run(transport.send_message_async(
                     DiscordSendRequest(channel_id="222", content="x")))
             self.assertEqual(caught.exception.retryable, retryable)
+            self.assertEqual(caught.exception.reason_code, reason)
 
     def test_sync_send_without_loop_is_retryable_failure(self):
         transport = self.make_transport(FakeChannel())

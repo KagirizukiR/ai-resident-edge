@@ -725,21 +725,37 @@ def make_voice_sink(buffer: ConsentVoiceBuffer,
 
 
 def _map_send_error(exc: Exception) -> DiscordTransportError:
+    """送信失敗をREST経路（rest_polling）と同じ意味論へ分類する。
+
+    429はRetry-After待ちが要るため即時再試行しない
+    （retryable=Falseでegressが1回でdead letterへ確定させ、
+    再送はdead letter整理経路を通す。第286波でREST経路と統一。
+    従来はretryable=Trueでegressが上限まで即時再試行し、
+    rate limitを叩き続けていた）。理由コードは列挙のみで、
+    dead letter台帳へそのまま残る。
+    """
     status = getattr(exc, "status", None)
     retry_after = float(getattr(exc, "retry_after", 0.0) or 0.0)
     if status == 429:
         return DiscordTransportError(
-            "discord rate limited", retryable=True,
-            retry_after_seconds=retry_after)
+            "discord rate limited", retryable=False,
+            retry_after_seconds=retry_after,
+            reason_code="rate_limited")
     if status in (401, 403, 404):
+        reason = {401: "unauthorized",
+                  403: "missing_permissions",
+                  404: "unknown_channel"}[status]
         return DiscordTransportError(
-            f"discord send rejected status={status}", retryable=False)
+            f"discord send rejected status={status}",
+            retryable=False, reason_code=reason)
     if isinstance(status, int) and status >= 500:
         return DiscordTransportError(
             f"discord server error status={status}", retryable=True,
-            retry_after_seconds=retry_after)
+            retry_after_seconds=retry_after,
+            reason_code=f"http_{status}")
     return DiscordTransportError(
-        f"discord send failed: {type(exc).__name__}", retryable=True)
+        f"discord send failed: {type(exc).__name__}", retryable=True,
+        reason_code="transport_error")
 
 
 class DiscordLiveTransport:
@@ -760,8 +776,9 @@ class DiscordLiveTransport:
             self, request: DiscordSendRequest) -> DiscordSendResult:
         client = self._client_getter()
         if client is None:
-            raise DiscordTransportError("discord client not connected",
-                                        retryable=True)
+            raise DiscordTransportError(
+                "discord client not connected", retryable=True,
+                reason_code="discord_disconnected")
         if str(request.channel_id).startswith("dm:"):
             # 本人DM宛て（第三者申告の確認質問等）。dm:<user_id> を
             # ユーザーのDMチャンネルへ解決する。公開チャンネルへは
@@ -819,8 +836,9 @@ class DiscordLiveTransport:
     def send_message(self, request: DiscordSendRequest) -> DiscordSendResult:
         loop = self._loop_getter()
         if loop is None or not loop.is_running():
-            raise DiscordTransportError("discord gateway loop not running",
-                                        retryable=True)
+            raise DiscordTransportError(
+                "discord gateway loop not running", retryable=True,
+                reason_code="discord_disconnected")
         future = asyncio.run_coroutine_threadsafe(
             self.send_message_async(request), loop)
         try:
@@ -828,7 +846,8 @@ class DiscordLiveTransport:
         except TimeoutError as exc:
             future.cancel()
             raise DiscordTransportError(
-                "discord send timed out", retryable=True) from exc
+                "discord send timed out", retryable=True,
+                reason_code="send_timeout") from exc
 
 
 def consent_reply_text(result: dict | None) -> str:
@@ -1375,8 +1394,9 @@ class DiscordLiveAdapter:
                     "mock": True}
         client = self._client
         if client is None:
-            raise DiscordTransportError("discord client not connected",
-                                        retryable=True)
+            raise DiscordTransportError(
+                "discord client not connected", retryable=True,
+                reason_code="discord_disconnected")
         if not self.config.guild_id:
             raise DiscordTransportError("guild_id is not configured",
                                         retryable=False)
