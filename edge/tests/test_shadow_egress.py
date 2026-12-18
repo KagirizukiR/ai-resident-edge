@@ -8,6 +8,7 @@ Gateway受信・生成・判断記録は回るが、Discordへの投稿・DM・
 """
 import asyncio
 import io
+import sqlite3
 import hashlib
 import json
 import tempfile
@@ -17,7 +18,9 @@ from pathlib import Path
 
 from edge.discord_adapter import DiscordSendRequest
 from edge.discord_live import (DiscordLiveAdapter, DiscordLiveConfig,
-                               ShadowSinkTransport, check_bot_session)
+                               ShadowSinkPersistenceError,
+                               ShadowSinkTransport, check_bot_session,
+                               validate_shadow_sink_persistence)
 from shared.signing import derive_public_key, encode_key, sign_payload
 from shared.wire import Action, WireInstruction
 from tools.run_service import build_edge_service, check_service
@@ -97,6 +100,11 @@ class TestShadowSettings(unittest.TestCase):
             self.assertFalse(status["voice_enabled"])
             self.assertEqual(status["voice_disabled_reason"],
                              "egress_mode_shadow")
+            self.assertTrue(status["shadow_sink_enabled"])
+            self.assertTrue(status["shadow_sink_persistent"])
+            self.assertTrue(status["shadow_sink_snapshot_path"].endswith(
+                "shadow-sink-snapshot.json"))
+            self.assertEqual(status["shadow_sink_records_total"], 0)
             self.assertNotIn("test-discord-token-value",
                              json.dumps(status))
 
@@ -169,8 +177,9 @@ class TestShadowRound(unittest.TestCase):
                 self.assertIsNotNone(service._live_adapter)
                 self.assertTrue(
                     service._live_adapter.config.shadow_mode)
-                # 入口は実transportでなくsinkを注入している。
-                self.assertIsNotNone(service._mock_sink)
+                # 入口は実transportでなく永続化sinkを注入している。
+                self.assertIsNone(service._mock_sink)
+                self.assertIsNotNone(service._shadow_sink)
                 self.assertIsNotNone(service._mock_role_egress)
                 event = {
                     "event_id": "e-shadow-1", "guild_id": GUILD,
@@ -182,13 +191,19 @@ class TestShadowRound(unittest.TestCase):
                 service._on_result(event, NOW, result)
                 self.assertEqual(result.status, "delivered")
                 self.assertEqual(len(core.calls), 1)
-                sink = [json.loads(line) for line in Path(
-                    service.mock_sink_path).read_text(
-                        encoding="utf-8").splitlines() if line.strip()]
+                sink = service._shadow_sink.records
                 self.assertEqual(len(sink), 1)
                 self.assertEqual(sink[0]["channel_id"], CHANNEL)
+                self.assertGreater(sink[0]["recorded_at"], 0)
                 self.assertNotIn("影武者の生成本文です",
                                  json.dumps(sink, ensure_ascii=False))
+                snapshot = json.loads(Path(
+                    service.shadow_sink_snapshot_path).read_text(
+                        encoding="utf-8"))
+                self.assertEqual(snapshot["schema"],
+                                 "shadow-sink-snapshot/1")
+                self.assertEqual(snapshot["records_total"], 1)
+                self.assertGreater(snapshot["captured_at"], 0)
                 ledger = [json.loads(line) for line in Path(
                     service.decision_ledger_path).read_text(
                         encoding="utf-8").splitlines() if line.strip()]
@@ -198,8 +213,159 @@ class TestShadowRound(unittest.TestCase):
                 self.assertTrue(status["egress_shadow"])
                 self.assertEqual(status["discord_guild_id"], GUILD)
                 self.assertEqual(status["mock_sent"], 1)
+                self.assertTrue(status["shadow_sink"]["persistent"])
+                self.assertEqual(
+                    status["shadow_sink"]["records_total"], 1)
+                self.assertEqual(
+                    status["shadow_sink"]["snapshot_error"], "")
             finally:
                 service.stop()
+
+
+class TestShadowSinkPersistence(unittest.TestCase):
+    """sink永続化（レーンC第253波）: 再起動単調・破損fail-closed。"""
+
+    def _paths(self, tmp):
+        return f"{tmp}/edge.db", f"{tmp}/shadow-sink-snapshot.json"
+
+    def _send(self, sink, text="生成本文"):
+        return sink.send_message(DiscordSendRequest(
+            channel_id=CHANNEL, content=text))
+
+    def test_restart_restores_records_and_total_is_monotonic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db, snap = self._paths(tmp)
+            ticks = iter([NOW, NOW + 1, NOW + 2, NOW + 3, NOW + 4])
+            sink = ShadowSinkTransport(
+                db_path=db, snapshot_path=snap,
+                clock=lambda: next(ticks))
+            # 起動時snapshot（baseline）が送信前に読める。
+            self.assertEqual(json.loads(Path(snap).read_text(
+                encoding="utf-8"))["records_total"], 0)
+            self.assertEqual(self._send(sink).message_id, "shadow-1")
+            self.assertEqual(self._send(sink).message_id, "shadow-2")
+            sink.close()
+            # close後は揮発記録へ倒れず拒否する。
+            with self.assertRaises(Exception):
+                self._send(sink)
+            # プロセス再生成相当: 新transportが復元し総数は減らない。
+            sink2 = ShadowSinkTransport(
+                db_path=db, snapshot_path=snap, clock=lambda: NOW + 10)
+            try:
+                self.assertEqual(len(sink2.records), 2)
+                self.assertEqual(sink2.records[0]["recorded_at"], NOW + 1)
+                self.assertEqual(self._send(sink2).message_id, "shadow-3")
+                snapshot = json.loads(Path(snap).read_text(
+                    encoding="utf-8"))
+                self.assertEqual(snapshot["records_total"], 3)
+                self.assertEqual(snapshot["captured_at"], NOW + 10)
+                self.assertEqual(sink2.status()["records_total"], 3)
+            finally:
+                sink2.close()
+
+    def test_snapshot_behind_db_catches_up_on_restart(self):
+        # DB commit後・snapshot書出し前に落ちた形。単調に追いつく。
+        with tempfile.TemporaryDirectory() as tmp:
+            db, snap = self._paths(tmp)
+            sink = ShadowSinkTransport(db_path=db, snapshot_path=snap)
+            self._send(sink)
+            sink.close()
+            Path(snap).write_text(json.dumps({
+                "schema": "shadow-sink-snapshot/1", "records_total": 0,
+                "captured_at": NOW}), encoding="utf-8")
+            sink2 = ShadowSinkTransport(db_path=db, snapshot_path=snap)
+            try:
+                self.assertEqual(json.loads(Path(snap).read_text(
+                    encoding="utf-8"))["records_total"], 1)
+            finally:
+                sink2.close()
+
+    def test_corrupt_snapshot_is_refused_and_not_overwritten(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db, snap = self._paths(tmp)
+            sink = ShadowSinkTransport(db_path=db, snapshot_path=snap)
+            self._send(sink)
+            sink.close()
+            Path(snap).write_text("{broken", encoding="utf-8")
+            with self.assertRaises(ShadowSinkPersistenceError) as ctx:
+                ShadowSinkTransport(db_path=db, snapshot_path=snap)
+            self.assertEqual(ctx.exception.reason_code,
+                             "shadow_sink_snapshot_corrupt")
+            self.assertEqual(Path(snap).read_text(encoding="utf-8"),
+                             "{broken")
+            with self.assertRaises(ShadowSinkPersistenceError):
+                validate_shadow_sink_persistence(db, snap)
+            with self.assertRaises(Exception):
+                check_service("edge", make_config(tmp), environ=ENV)
+
+    def test_snapshot_ahead_of_db_rollback_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db, snap = self._paths(tmp)
+            sink = ShadowSinkTransport(db_path=db, snapshot_path=snap)
+            self._send(sink)
+            sink.close()
+            Path(snap).write_text(json.dumps({
+                "schema": "shadow-sink-snapshot/1", "records_total": 5,
+                "captured_at": NOW}), encoding="utf-8")
+            with self.assertRaises(ShadowSinkPersistenceError) as ctx:
+                ShadowSinkTransport(db_path=db, snapshot_path=snap)
+            self.assertEqual(ctx.exception.reason_code,
+                             "shadow_sink_total_rollback")
+
+    def test_invalid_db_row_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db, snap = self._paths(tmp)
+            sink = ShadowSinkTransport(db_path=db, snapshot_path=snap)
+            self._send(sink)
+            sink.close()
+            conn = sqlite3.connect(db)
+            conn.execute("UPDATE shadow_sink_records"
+                         " SET text_sha256='not-a-hash'")
+            conn.commit()
+            conn.close()
+            with self.assertRaises(ShadowSinkPersistenceError) as ctx:
+                ShadowSinkTransport(db_path=db, snapshot_path=snap)
+            self.assertEqual(ctx.exception.reason_code,
+                             "shadow_sink_record_invalid")
+
+    def test_service_restart_keeps_sink_total(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            core = FakeCore()
+            service = build_edge_service(
+                make_config(tmp), environ=ENV, log=lambda e: None,
+                core_client=core)
+            event = {
+                "event_id": "e-shadow-1", "guild_id": GUILD,
+                "channel_id": CHANNEL, "author_id": "u1",
+                "text": "こんにちは", "created_at": NOW,
+                "is_bot": False, "mentions_self": True,
+            }
+            result = service.adapter.process_event(event, NOW)
+            service._on_result(event, NOW, result)
+            self.assertEqual(result.status, "delivered")
+            service.stop()
+            # Edge再起動（サービス作り直し）でも総数は減らない。
+            service2 = build_edge_service(
+                make_config(tmp), environ=ENV, log=lambda e: None,
+                core_client=FakeCore())
+            try:
+                status = service2.status()
+                self.assertEqual(
+                    status["shadow_sink"]["records_total"], 1)
+                self.assertEqual(status["mock_sent"], 1)
+                snapshot = json.loads(Path(
+                    service2.shadow_sink_snapshot_path).read_text(
+                        encoding="utf-8"))
+                self.assertEqual(snapshot["records_total"], 1)
+                # heartbeat周期でもsnapshotが再書出しされる。
+                service2._heartbeat_tick(NOW + 60)
+                snapshot = json.loads(Path(
+                    service2.shadow_sink_snapshot_path).read_text(
+                        encoding="utf-8"))
+                self.assertEqual(snapshot["captured_at"], NOW + 60)
+                self.assertEqual(snapshot["records_total"], 1)
+            finally:
+                service2.stop()
 
 
 if __name__ == "__main__":
