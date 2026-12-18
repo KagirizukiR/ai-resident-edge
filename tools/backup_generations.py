@@ -41,8 +41,12 @@
 暗号実装について: 実行時依存を増やさないため（全部無料・配布物
 最小化）、RFC 8439 の ChaCha20-Poly1305 を標準ライブラリだけで
 実装する。テストベクタ（RFC 8439 §2.3.2 / §2.5.2）で検証する。
-純Pythonのため大きなDBでは暗号化が律速になりうる。その場合は
-鍵・形式を保ったまま実装だけ差し替えること。
+ChaCha20のバルク生成は、128ブロック分の状態ワードを32ビット
+レーンとして大きな整数へ詰め、レーン間へ桁上がり・回転が漏れない
+マスク付き演算で一括処理する（SWAR方式）。キーストリームは
+スカラー実装とバイト単位で同一であり、鍵・形式・タグは不変。
+小さい入力とカウンタ上限近傍では従来のスカラー実装へ落とす。
+Poly1305は従来どおり16バイトブロック単位の増分MACである。
 """
 from __future__ import annotations
 
@@ -68,6 +72,30 @@ DEFAULT_MAX_GENERATIONS = 7
 # 収まりDBサイズに比例しない。64の倍数にしてChaCha20ブロック境界と
 # 揃える（末尾チャンクだけが短くなりうる）。
 STREAM_CHUNK_BYTES = 256 * 1024
+# ChaCha20バルク生成の並列幅（ブロック数）。128ブロック分の状態
+# ワードを32ビットレーンとして1つの大きな整数へ詰めて一括処理
+# する。保持するのは4096ビット整数数十個＋8KiBのキーストリーム
+# だけで、メモリピークはDBサイズに比例しない。これ未満の残量は
+# スカラー生成する（小さい入力で一括生成の固定費を払わない）。
+_SWAR_BLOCKS = 128
+_SWAR_BATCH_BYTES = _SWAR_BLOCKS * 64
+_SWAR_MIN_BYTES = 512
+# レーン複製単位: word * _SWAR_REP_UNIT でwordを全レーンへ複製する。
+_SWAR_REP_UNIT = ((1 << (32 * _SWAR_BLOCKS)) - 1) // 0xFFFFFFFF
+# レーン内加算用マスク（下位31ビット／最上位ビットを全レーンへ複製）。
+_SWAR_LO_MASK = 0x7FFFFFFF * _SWAR_REP_UNIT
+_SWAR_HI_MASK = 0x80000000 * _SWAR_REP_UNIT
+# レーン内回転用マスク: (回転量, 左シフト側マスク, 右シフト側マスク)。
+# シフトで隣レーンへ漏れたビットを落とし、レーン内回転と等価にする。
+_SWAR_ROT_MASKS = {
+    bits: (((0xFFFFFFFF << bits) & 0xFFFFFFFF) * _SWAR_REP_UNIT,
+           ((1 << bits) - 1) * _SWAR_REP_UNIT)
+    for bits in (16, 12, 8, 7)
+}
+# カウンタレーンの初期並び（レーンiに値i）。複製した開始カウンタと
+# レーン内加算して counter..counter+127 の並びを作る。
+_SWAR_COUNTER_PATTERN = sum(
+    lane << (32 * lane) for lane in range(_SWAR_BLOCKS))
 _LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _GEN_RE = re.compile(r"^gen-(\d{6})-(\d{8}T\d{6})$")
 
@@ -114,7 +142,16 @@ class _ChaCha20Stream:
 
     チャンク境界が64バイトブロック境界と一致しなくても、余った
     キーストリームを持ち越して従来の一括XORと同一結果を返す。
-    保持するのは最大1チャンク＋63バイトだけである。
+    保持するのは最大1チャンク＋1バッチ分だけである。
+
+    バルク生成はSWAR方式: 128ブロック分の状態ワード16個を、
+    各ワード位置ごとに32ビットレーン128個を詰めた大きな整数で
+    持ち、quarter roundを全ブロック分まとめて演算する。レーン内
+    加算は最上位ビットへの桁上がりを分離して隣レーンへの漏れを
+    防ぎ、回転はマスクで隣レーンへ漏れたビットを落とすため、
+    結果はスカラー実装（_chacha20_blockを128回）と同一である。
+    残量が小さい場合と、カウンタが32ビット上限を跨ぐ場合は
+    スカラー生成へ落とし、従来の境界挙動をそのまま保つ。
     """
 
     def __init__(self, key: bytes, nonce: bytes,
@@ -123,6 +160,98 @@ class _ChaCha20Stream:
         self._nonce = nonce
         self._counter = initial_counter
         self._leftover = b""
+        # SWAR用の複製済み初期状態（カウンタ位置は0）。バルク生成が
+        # 初めて必要になった時だけ組み立てる。
+        self._swar_init: list[int] | None = None
+
+    def _swar_batch(self) -> bytes:
+        """次の128ブロック分（8KiB）のキーストリームを一括生成する。
+
+        呼び出し側で counter + 128 <= 2**32 を保証すること
+        （レーン内のカウンタが32ビットへ収まる条件）。
+        """
+        if self._swar_init is None:
+            words = list(struct.unpack("<4I", b"expand 32-byte k")) \
+                + list(struct.unpack("<8I", self._key)) + [0] \
+                + list(struct.unpack("<3I", self._nonce))
+            self._swar_init = [word * _SWAR_REP_UNIT for word in words]
+        lo, hi = _SWAR_LO_MASK, _SWAR_HI_MASK
+        (lm16, rm16), (lm12, rm12), (lm8, rm8), (lm7, rm7) = (
+            _SWAR_ROT_MASKS[16], _SWAR_ROT_MASKS[12],
+            _SWAR_ROT_MASKS[8], _SWAR_ROT_MASKS[7])
+        x = list(self._swar_init)
+        # カウンタレーン: 複製した開始値と 0..127 の並びをレーン内
+        # 加算する（上限保証により桁上がりはレーンを跨がない）。
+        start = self._counter * _SWAR_REP_UNIT
+        pattern = _SWAR_COUNTER_PATTERN
+        x[12] = ((start & lo) + (pattern & lo)) \
+            ^ ((start ^ pattern) & hi)
+        initial = list(x)
+
+        def quarter_round(a: int, b: int, c: int, d: int) -> None:
+            # レーン内加算: 下位31ビット同士の和と最上位ビットの
+            # XORを合成する。桁上がりは最上位ビットで止まり、
+            # 隣レーンへ漏れない。
+            value = ((x[a] & lo) + (x[b] & lo)) ^ ((x[a] ^ x[b]) & hi)
+            x[a] = value
+            value = x[d] ^ value
+            x[d] = ((value << 16) & lm16) | ((value >> 16) & rm16)
+            value = ((x[c] & lo) + (x[d] & lo)) ^ ((x[c] ^ x[d]) & hi)
+            x[c] = value
+            value = x[b] ^ value
+            x[b] = ((value << 12) & lm12) | ((value >> 20) & rm12)
+            value = ((x[a] & lo) + (x[b] & lo)) ^ ((x[a] ^ x[b]) & hi)
+            x[a] = value
+            value = x[d] ^ value
+            x[d] = ((value << 8) & lm8) | ((value >> 24) & rm8)
+            value = ((x[c] & lo) + (x[d] & lo)) ^ ((x[c] ^ x[d]) & hi)
+            x[c] = value
+            value = x[b] ^ value
+            x[b] = ((value << 7) & lm7) | ((value >> 25) & rm7)
+
+        for _ in range(10):
+            quarter_round(0, 4, 8, 12)
+            quarter_round(1, 5, 9, 13)
+            quarter_round(2, 6, 10, 14)
+            quarter_round(3, 7, 11, 15)
+            quarter_round(0, 5, 10, 15)
+            quarter_round(1, 6, 11, 12)
+            quarter_round(2, 7, 8, 13)
+            quarter_round(3, 4, 9, 14)
+        # 初期状態とのレーン内加算で各ブロックの出力ワードを得る。
+        words = [((x[i] & lo) + (initial[i] & lo))
+                 ^ ((x[i] ^ initial[i]) & hi) for i in range(16)]
+        self._counter += _SWAR_BLOCKS
+        # 転置: words[j]は「全ブロックの第jワード」並びなので、
+        # ブロック優先のバイト列へ並べ替える。拡張スライス代入は
+        # C側で処理される。
+        out = bytearray(_SWAR_BATCH_BYTES)
+        for j in range(16):
+            packed = words[j].to_bytes(4 * _SWAR_BLOCKS, "little")
+            base = 4 * j
+            out[base::64] = packed[0::4]
+            out[base + 1::64] = packed[1::4]
+            out[base + 2::64] = packed[2::4]
+            out[base + 3::64] = packed[3::4]
+        return bytes(out)
+
+    def _generate(self, need: int) -> bytes:
+        """needバイト以上のキーストリームを生成する（余りは持ち越し）。"""
+        parts = []
+        remaining = need
+        while remaining >= _SWAR_MIN_BYTES \
+                and 0 <= self._counter \
+                and self._counter + _SWAR_BLOCKS <= 1 << 32:
+            parts.append(self._swar_batch())
+            remaining -= _SWAR_BATCH_BYTES
+        if remaining > 0:
+            blocks = (remaining + 63) // 64
+            parts.append(b"".join(
+                _chacha20_block(self._key, self._counter + i,
+                                self._nonce)
+                for i in range(blocks)))
+            self._counter += blocks
+        return b"".join(parts)
 
     def xor(self, data: bytes) -> bytes:
         if not data:
@@ -132,12 +261,7 @@ class _ChaCha20Stream:
             self._leftover = self._leftover[len(data):]
         else:
             need = len(data) - len(self._leftover)
-            blocks = (need + 63) // 64
-            generated = b"".join(
-                _chacha20_block(self._key, self._counter + i,
-                                self._nonce)
-                for i in range(blocks))
-            self._counter += blocks
+            generated = self._generate(need)
             keystream = self._leftover + generated[:need]
             self._leftover = generated[need:]
         # バイト単位ループではなく大きな整数のXORで処理する。
