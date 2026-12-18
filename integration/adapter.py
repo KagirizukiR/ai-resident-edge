@@ -36,6 +36,7 @@ from edge.egress import Egress
 from edge.guard import Guard
 from edge.memory import (MEMORY_KIND_TEXT, MEMORY_KIND_VOICE_TRANSCRIPT,
                          MemoryStore)
+from edge.shadow_quality import DecisionSignals
 from shared.wire import (Action, GatewayError, GenerationKind,
                          PinnedFactsBudgetExceededError,
                          SHADOW_REASON_CODES, Signals)
@@ -188,6 +189,7 @@ class IntegrationAdapter:
         activity_store: ActivityStateStore | None = None,
         activity_log: ActivityLog | None = None,
         decision_report_sink=None,
+        quality_sink=None,
         escalation_reporter=None,
         dead_letter_store=None,
     ) -> None:
@@ -215,6 +217,16 @@ class IntegrationAdapter:
         # 件数で可視化する（budget_alert_sinkと同じ既存契約）。
         self._decision_report_sink = decision_report_sink
         self.shadow_decision_report_failures = 0
+        # 影武者品質verdictの機械分類器入口（第254波、任意）。
+        # 最終判断ごとに信号（本文は分類入力のみ・保存しない）を
+        # edge.shadow_quality.VerdictSinkWriter へ渡す。未注入時は
+        # verdictを生成しない。失敗で判断・配送は止めず件数で
+        # 可視化し、欠落は日次集計側の不一致として落ちる。
+        self._quality_sink = quality_sink
+        self.shadow_quality_failures = 0
+        # 判断確定時に文脈階層の有無を渡すための件数写し
+        # （event_id -> (immediate件数, today件数)。本文は持たない）。
+        self._quality_context_counts: dict[str, tuple[int, int]] = {}
         # Edge側事象escalation報告（第273波、任意）。
         # core_unavailable の発生と固定事実予算超過を状態遷移で
         # 報告する。解消の判定は PendingWorker（pending空＋ack
@@ -486,6 +498,7 @@ class IntegrationAdapter:
         result = replace(
             result,
             detected_at=float(detected_at if detected_at > 0 else now))
+        self._record_quality(result, kind=kind, now=now)
         if self._decision_report_sink is None:
             return result
         if result.status in ("ignored", "core_unavailable"):
@@ -506,6 +519,42 @@ class IntegrationAdapter:
         except Exception:
             self.shadow_decision_report_failures += 1
         return result
+
+    def _record_quality(self, result: Result, *, kind: str,
+                        now: float) -> None:
+        """最終判断の品質verdictを機械分類器入口へ渡す（注入時のみ）。
+
+        母集団は判断報告と同じ最終判断全件。生成文は分類入力として
+        一時的に渡すだけで、sinkへは保存されない。失敗で判断・
+        配送は止めず、件数で可視化する。
+        """
+        if self._quality_sink is None:
+            return
+        if result.status in ("ignored", "core_unavailable"):
+            return
+        if not result.event_id:
+            self.shadow_quality_failures += 1
+            return
+        immediate, today = self._quality_context_counts.pop(
+            result.event_id, (0, 0))
+        instruction = result.edge_instruction
+        try:
+            outcome = self._quality_sink.record(DecisionSignals(
+                verdict_id=result.event_id,
+                status=result.status,
+                reason=normalize_reason(result.reason),
+                candidate_kind=result.candidate_kind or kind,
+                guard_passed=bool(result.guard_passed),
+                text=instruction.text if instruction is not None else "",
+                context_immediate_items=immediate,
+                context_today_items=today,
+                event_at=float(result.event_at
+                               if result.event_at > 0 else now),
+                decided_at=float(now)))
+            if not outcome.get("ok"):
+                self.shadow_quality_failures += 1
+        except Exception:
+            self.shadow_quality_failures += 1
 
     @staticmethod
     def _report_kind(candidate_kind: str,
@@ -630,6 +679,12 @@ class IntegrationAdapter:
                   if candidate.kind == "voice_transcript"
                   else MEMORY_KIND_TEXT))
         context = self._memory.context_for(candidate, now)
+        if self._quality_sink is not None:
+            self._quality_context_counts[candidate.event_id] = (
+                sum(1 for item in context.items
+                    if item.tier == "immediate"),
+                sum(1 for item in context.items
+                    if item.tier == "today"))
         return Prepared(candidate=candidate, context=context,
                         consent_ok=consent_ok,
                         hours_since_activity=hours_since_activity,

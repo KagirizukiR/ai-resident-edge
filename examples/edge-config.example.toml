@@ -113,6 +113,8 @@ mode = "discord"
 # mention_users = false         # ユーザーメンション <@id>
 # mention_replied_user = false  # 返信先本人への通知
 # mock_sink_path = "data/mock-egress.jsonl"    # 省略時はDB隣
+# shadow_quality_enabled = true   # 影武者品質verdict機械分類器（shadow時のみ実効、既定有効）
+# shadow_quality_sink_path = "data/shadow-quality-verdicts.jsonl"  # 省略時はDB隣
 # mock_inbox_path = "data/mock-inbox.jsonl"    # 省略時はDB隣
 
 

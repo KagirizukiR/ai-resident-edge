@@ -33,7 +33,10 @@ egress送信先は設定 ``edge.egress.mode`` で切り替える:
 - ``shadow``（影武者）: Gateway受信は実接続で行い候補抽出・生成・
   判断記録まで通常どおり回すが、送信先はモックsinkだけであり
   Discordへ投稿・DM・ロール付与/剥奪・同意確認返信・VC接続を
-  一切行わない。入口が実transportを注入しないことに加え、
+  一切行わない。最終判断ごとの品質verdictは機械分類器
+  （edge.shadow_quality、既定有効）が生成しappend-only sink
+  （既定はDB隣の shadow-quality-verdicts.jsonl）へ残す。
+  入口が実transportを注入しないことに加え、
   DiscordLiveAdapter自体も shadow_mode で書き込み経路を持たない
   （二重の構造担保）。Botトークン未設定・guild_id未設定では
   黙ってモックへ倒さず起動を拒否する（観測していない影武者を
@@ -177,6 +180,7 @@ from edge.guard import Guard
 from edge.memory import MEMORY_KIND_VOICE_TRANSCRIPT, MemoryStore
 from edge.observe import HeartbeatSender
 from edge.resource_metrics import ResourceSampler
+from edge.shadow_quality import VerdictSinkWriter
 from edge.pinned_delivery import ConfirmationDeliveryLane
 from edge.pinned_registration import PinnedFactRegistry
 from edge.transcribe_local import (FasterWhisperBackend, LocalTranscriber,
@@ -319,6 +323,16 @@ def _egress_settings(config: dict,
         if not isinstance(value, bool):
             raise ConfigError(f"edge.egress.{key} must be a boolean")
         mention_policy[key] = value
+    shadow_quality_enabled = egress_cfg.get(
+        "shadow_quality_enabled", True)
+    if not isinstance(shadow_quality_enabled, bool):
+        raise ConfigError(
+            "edge.egress.shadow_quality_enabled must be a boolean")
+    shadow_quality_sink_path = egress_cfg.get(
+        "shadow_quality_sink_path", "")
+    if not isinstance(shadow_quality_sink_path, str):
+        raise ConfigError(
+            "edge.egress.shadow_quality_sink_path must be a string")
     guild_id = str(discord_cfg.get("guild_id", "") or "")
     application_id = str(discord_cfg.get("application_id", "") or "")
     if requested == "shadow":
@@ -349,6 +363,8 @@ def _egress_settings(config: dict,
         ).payload()["parse"],
         "mock_sink_path": str(egress_cfg.get("mock_sink_path", "") or ""),
         "mock_inbox_path": str(egress_cfg.get("mock_inbox_path", "") or ""),
+        "shadow_quality_enabled": shadow_quality_enabled,
+        "shadow_quality_sink_path": shadow_quality_sink_path,
     }
 
 
@@ -754,6 +770,13 @@ def check_service(role: str, config: dict,
         "discord_guild_id": egress["guild_id"],
         "discord_application_id": egress["application_id"],
         "egress_shadow": egress["mode"] == "shadow",
+        # 影武者品質verdict機械分類器（shadow時のみ実効）。
+        "shadow_quality_enabled": (
+            egress["mode"] == "shadow"
+            and egress["shadow_quality_enabled"]),
+        "shadow_quality_sink_path": (
+            egress["shadow_quality_sink_path"]
+            if egress["mode"] == "shadow" else ""),
         # メンション通知方針（既定全抑制。両経路共通）。
         "egress_mention_everyone": egress["mention_everyone"],
         "egress_mention_roles": egress["mention_roles"],
@@ -1135,6 +1158,19 @@ class EdgeService:
         # adapter起動時に写しとguard連続数を復元し、破損・欠落は
         # 初期値＋ログ明示へ倒れる。
         self.activity_state = ActivityStateStore(self.db_path)
+        # 影武者品質verdict機械分類器入口（第254波）。shadow時のみ
+        # 実効し、最終判断ごとにverdictをappend-only sinkへ残す。
+        # 無効化は edge.egress.shadow_quality_enabled=false の明示
+        # のみ（その場合日次品質入力は欠落として下流で落ちる）。
+        self.shadow_quality_sink = None
+        self.shadow_quality_sink_path = ""
+        if self.egress_mode == "shadow" and self.egress_settings[
+                "shadow_quality_enabled"]:
+            self.shadow_quality_sink_path = (
+                self.egress_settings["shadow_quality_sink_path"]
+                or str(db_dir / "shadow-quality-verdicts.jsonl"))
+            self.shadow_quality_sink = VerdictSinkWriter(
+                self.shadow_quality_sink_path)
         self.adapter = IntegrationAdapter(
             extractor=self.extractor, memory=self.memory,
             consent=self.consent, guard=self.guard, egress=self.egress,
@@ -1145,6 +1181,7 @@ class EdgeService:
             activity_store=self.activity_state,
             activity_log=self._log,
             decision_report_sink=self.ack_outbox.enqueue_shadow_decision,
+            quality_sink=self.shadow_quality_sink,
             escalation_reporter=self.escalation_reporter,
             dead_letter_store=self.dead_letter_store)
         self.pipeline = EventPipeline(
@@ -1167,6 +1204,7 @@ class EdgeService:
                 ack_sink=self.ack_outbox.enqueue,
                 decision_report_sink=(
                     self.ack_outbox.enqueue_shadow_decision),
+                quality_sink=self.shadow_quality_sink,
                 escalation_reporter=self.escalation_reporter,
                 activity_store=self.activity_state,
                 consent_checker=self._notes_consent_ok,
@@ -1343,6 +1381,15 @@ class EdgeService:
             "kill_switch": self.guard.is_stopped(),
             "egress_mock": self.egress_mode == "mock",
             "egress_shadow": self.egress_mode == "shadow",
+            "shadow_quality_enabled":
+                self.shadow_quality_sink is not None,
+            "shadow_quality_appended": (
+                self.shadow_quality_sink.appended
+                if self.shadow_quality_sink is not None else 0),
+            "shadow_quality_failures": (
+                self.shadow_quality_sink.failures
+                + self.adapter.shadow_quality_failures
+                if self.shadow_quality_sink is not None else 0),
             "voice_enabled": self.voice_enabled,
             "voice_transcribed": self._voice_counts["transcribed"],
             "voice_quarantined": self._voice_counts["quarantined"],
@@ -1464,6 +1511,16 @@ class EdgeService:
                 + (self.periodic_generator
                    .shadow_decision_report_failures
                    if self.periodic_generator is not None else 0)),
+            "shadow_quality": (
+                {**self.shadow_quality_sink.status(),
+                 "failures": (
+                     self.shadow_quality_sink.failures
+                     + self.adapter.shadow_quality_failures
+                     + (self.periodic_generator.shadow_quality_failures
+                        if self.periodic_generator is not None
+                        else 0))}
+                if self.shadow_quality_sink is not None
+                else {"enabled": False}),
             "pinned": {**self._pinned_counts,
                        "queue": len(self._pinned_queue),
                        # 照合報告ackの預け入れ失敗（確定は止めない）。
