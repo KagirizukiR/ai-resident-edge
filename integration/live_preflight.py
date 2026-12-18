@@ -47,6 +47,36 @@ def _is_snowflake(value: object) -> bool:
     return bool(_SNOWFLAKE.match(text)) and int(text) > 0
 
 
+def privileged_intents_required() -> list[str]:
+    """Developer Portalで有効化が要る特権intent（INTENT_SPEC由来）。"""
+    return [name for name in PRIVILEGED_INTENTS if INTENT_SPEC.get(name)]
+
+
+def classify_gateway_error(exc: BaseException | None) -> str:
+    """Gateway接続失敗を運用者が直せる理由コードへ分類する。
+
+    特権intent未有効は discord.py が PrivilegedIntentsRequired
+    （close code 4014）で弾く。型名・codeだけで判定し、例外文
+    （トークン等を含みうる）は結果へ出さない。分類不能は
+    gateway_connect_failed として安全停止のままにする。
+    """
+    if exc is None:
+        return "gateway_connect_failed"
+    if type(exc).__name__ == "PrivilegedIntentsRequired" \
+            or getattr(exc, "code", None) == 4014:
+        return "privileged_intents_not_enabled"
+    if type(exc).__name__ == "LoginFailure":
+        return "discord_login_failed"
+    return "gateway_connect_failed"
+
+
+def _gateway_task_error(task) -> BaseException | None:
+    """完了済みGatewayタスクの例外を取り出す（未完了/取消はNone）。"""
+    if not task.done() or task.cancelled():
+        return None
+    return task.exception()
+
+
 def offline_preflight(config: dict,
                       environ: Mapping[str, str] | None = None,
                       *, has_discord: bool = HAS_DISCORD,
@@ -134,12 +164,30 @@ def offline_preflight(config: dict,
     if response_id and response_id not in text_ids:
         warnings.append("voice_response_channel_not_in_text_channels")
 
+    intents_required = privileged_intents_required()
+    if intents_required:
+        # Portal側の有効化は無接続では確認できない。「確認済み」と
+        # 誤表示せず未確認として明示し、未有効ならGateway接続時に
+        # privileged_intents_not_enabled で安全停止する（送信・VC前）。
+        warnings.append(
+            "privileged_intents_unconfirmed: Developer Portalで "
+            + "/".join(intents_required)
+            + " intentの有効化は無接続では未確認"
+            "（未有効だとGateway接続時に弾かれ安全停止する）")
     structural_ok = all(checks.values())
+    egress_mode = str(egress_cfg.get("mode", "discord")).strip().lower()
     ready_for_live = bool(structural_ok and token_present
-                          and has_discord
-                          and str(egress_cfg.get(
-                              "mode", "discord")).strip().lower()
-                          == "discord")
+                          and has_discord and egress_mode == "discord")
+    # 開始を止めている前提を機械可読な理由コードで列挙する。
+    # warnings（人間向け）と違い、入口・監視がそのまま判定に使える。
+    blockers = [f"check_failed:{name}"
+                for name, ok in checks.items() if not ok]
+    if not token_present:
+        blockers.append("discord_token_missing")
+    if not has_discord:
+        blockers.append("discord_py_missing")
+    if egress_mode != "discord":
+        blockers.append("egress_mode_not_discord")
     return {
         "ok": ready_for_live,
         "structural_ok": structural_ok,
@@ -159,8 +207,11 @@ def offline_preflight(config: dict,
         "discord_token_present": token_present,
         "discord_py_installed": bool(has_discord),
         "voice_recv_installed": bool(has_voice_recv),
-        "privileged_intents_required": [
-            name for name in PRIVILEGED_INTENTS if INTENT_SPEC.get(name)],
+        "blockers": blockers,
+        "privileged_intents_required": intents_required,
+        "privileged_intents_status":
+            "unconfirmed_until_gateway_connect"
+            if intents_required else "not_required",
         "stages": ["gateway_connect", "consent_role_preflight",
                    "text_normalize", "single_egress_send",
                    "vc_nonconsent_drop"],
@@ -212,13 +263,21 @@ async def online_preflight(
                 break
             await asyncio.sleep(0.1)
         preflight = adapter.preflight() if connected else None
+        gateway_error = _gateway_task_error(task) \
+            if not connected else None
         result["online"] = {
             "session": session.payload,
             "gateway_connected": connected,
-            "gateway_task_failed": bool(task.done()
-                                        and task.exception()
-                                        is not None) if task.done()
-            else False,
+            "gateway_task_failed": gateway_error is not None,
+            # intent未有効（4014）等を区別する。例外文は出さない。
+            "gateway_error": classify_gateway_error(gateway_error)
+            if gateway_error is not None else None,
+            "gateway_error_type": type(gateway_error).__name__
+            if gateway_error is not None else None,
+            # Gateway接続成立＝特権intentはPortal側で有効だった。
+            "privileged_intents_status":
+                "confirmed_by_gateway_connect" if connected
+                else "unconfirmed_until_gateway_connect",
             "preflight": preflight,
         }
         result["ok"] = bool(connected and preflight
@@ -350,8 +409,24 @@ async def live_round(
                 connected = True
                 break
             await asyncio.sleep(0.05)
-        stages["gateway"] = {"ok": connected}
-        if not connected:
+        if connected:
+            stages["gateway"] = {
+                "ok": True,
+                "privileged_intents_status":
+                    "confirmed_by_gateway_connect"}
+        else:
+            # intent未有効等は送信・VC前にここで安全停止し、
+            # 運用者が直せる理由コードを残す（例外文は出さない）。
+            gateway_error = _gateway_task_error(task)
+            stages["gateway"] = {
+                "ok": False,
+                "reason": classify_gateway_error(gateway_error),
+                "error_type": type(gateway_error).__name__
+                if gateway_error is not None else None,
+                "privileged_intents_status":
+                    "unconfirmed_until_gateway_connect",
+                "privileged_intents_required":
+                    privileged_intents_required()}
             result["exit_code"] = 3
             return result
         preflight = adapter.preflight()
@@ -500,5 +575,7 @@ async def _wait_received(received: list[dict], wake: asyncio.Event,
             return None
 
 
-__all__ = ["PRIVILEGED_INTENTS", "PROBE_TEXT", "live_round",
-           "offline_preflight", "online_preflight"]
+__all__ = ["PRIVILEGED_INTENTS", "PROBE_TEXT",
+           "classify_gateway_error", "live_round",
+           "offline_preflight", "online_preflight",
+           "privileged_intents_required"]

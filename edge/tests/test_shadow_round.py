@@ -95,6 +95,27 @@ class PreflightTest(unittest.TestCase):
             self.assertTrue(present["ready_for_shadow"], present)
             self.assertNotIn("test-only-key", str(present))
 
+    def test_blockers_and_intent_unconfirmed(self):
+        # レーンC第327波: トークン未格納はblocker、成人ロール未作成は
+        # warning（影武者はVC無効のため開始を妨げない）、intentは未確認表示。
+        with tempfile.TemporaryDirectory() as tmp:
+            result = shadow_offline_preflight(
+                config(tmp), {}, has_discord=True)
+            self.assertFalse(result["ready_for_shadow"])
+            self.assertIn("discord_token_missing", result["blockers"])
+            self.assertFalse(any("adult_role" in b
+                                 for b in result["blockers"]))
+            self.assertTrue(any(w.startswith("adult_role_missing")
+                                for w in result["warnings"]))
+            self.assertEqual(result["privileged_intents_required"],
+                             ["members", "message_content"])
+            self.assertEqual(
+                result["privileged_intents_status"],
+                "unconfirmed_until_gateway_connect")
+            self.assertTrue(any(
+                w.startswith("privileged_intents_unconfirmed")
+                for w in result["warnings"]))
+
     def test_live_preflight_knows_shadow_but_not_ready(self):
         with tempfile.TemporaryDirectory() as tmp:
             result = offline_preflight(
@@ -398,6 +419,38 @@ class LiveStartTest(unittest.TestCase):
             self.assertEqual(result["exit_code"], 2)
             self.assertEqual(
                 result["error"], "confirm_shadow_required")
+
+    def test_intent_rejection_safe_stop_classified(self):
+        # レーンC第327波: 特権intent未有効（4014）は汎用終了でなく
+        # 理由コード付きで安全停止し、投稿はしない。
+        class PrivilegedIntentsRequired(Exception):
+            code = 4014
+
+        with tempfile.TemporaryDirectory() as tmp:
+            def factory(_cfg, on_event):
+                adapter = FakeAdapter(on_event)
+
+                async def start(environ=None):
+                    raise PrivilegedIntentsRequired("synthetic 4014")
+
+                adapter.start = start
+                return adapter
+
+            result = asyncio.run(shadow_round(
+                config(tmp), ENV, confirm_shadow=True,
+                duration_seconds=5.0, session_checker=fake_session,
+                adapter_factory=factory, has_discord=True))
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["exit_code"], 3)
+            self.assertFalse(result["posted"])
+            self.assertEqual(result["gateway_error"],
+                             "privileged_intents_not_enabled")
+            self.assertEqual(
+                result["state"]["stop_reason"],
+                "privileged_intents_not_enabled")
+            rows = read_ledger(result["ledger_path"])
+            self.assertEqual(rows[-1]["stop_reason"],
+                             "privileged_intents_not_enabled")
 
     def test_one_command_start_duration_stop_and_state(self):
         with tempfile.TemporaryDirectory() as tmp:

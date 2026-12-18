@@ -83,6 +83,8 @@ from edge.groq_client import (
 from edge.guard import Guard
 from edge.shadow_quality import DecisionSignals, VerdictSinkWriter
 
+from .live_preflight import (classify_gateway_error,
+                             privileged_intents_required)
 from .verification_runner import JsonlSink, VerificationConfig
 
 DAY = 86400.0
@@ -218,12 +220,32 @@ def shadow_offline_preflight(
         warnings.append(
             "groq_via_injected_callable: envキーは無く、注入callable"
             "（コネクタ/評価枠）経由で生成する。台帳 key_source=injected")
+    intents_required = privileged_intents_required()
+    if intents_required:
+        # live-roundと同じくPortal有効化は無接続では未確認。
+        # 未有効ならGateway接続時に安全停止し理由コードを残す。
+        warnings.append(
+            "privileged_intents_unconfirmed: Developer Portalで "
+            + "/".join(intents_required)
+            + " intentの有効化は無接続では未確認"
+            "（未有効だとGateway接続時に弾かれ安全停止する）")
     structural_ok = all(checks.values())
+    blockers = [f"check_failed:{name}"
+                for name, ok in checks.items() if not ok]
+    if not token_present:
+        blockers.append("discord_token_missing")
+    if not has_discord:
+        blockers.append("discord_py_missing")
     return {
         "ok": bool(structural_ok and token_present and has_discord),
         "structural_ok": structural_ok,
         "ready_for_shadow": bool(structural_ok and token_present
                                  and has_discord),
+        "blockers": blockers,
+        "privileged_intents_required": intents_required,
+        "privileged_intents_status":
+            "unconfirmed_until_gateway_connect"
+            if intents_required else "not_required",
         "checks": checks,
         "config_error": config_error,
         "warnings": warnings,
@@ -884,7 +906,17 @@ async def shadow_round(
         deadline = time.monotonic() + float(duration_seconds)
         while time.monotonic() < deadline:
             if task.done():
-                stop_reason = "gateway_task_ended"
+                # intent未有効（4014）等を汎用終了と区別する。
+                # 例外文は出さず理由コードだけをstate/台帳へ残す。
+                gateway_error = None if task.cancelled() \
+                    else task.exception()
+                stop_reason = classify_gateway_error(gateway_error) \
+                    if gateway_error is not None \
+                    else "gateway_task_ended"
+                result["gateway_error"] = stop_reason
+                result["gateway_error_type"] = \
+                    type(gateway_error).__name__ \
+                    if gateway_error is not None else None
                 break
             if pipeline.kill_switch_path.exists():
                 stop_reason = "kill_switch"

@@ -5,8 +5,9 @@ import unittest
 
 from edge.discord_adapter import DiscordSendResult
 from edge.discord_live import BotSessionHealth, GatewayHealth
-from integration.live_preflight import (PROBE_TEXT, live_round,
-                                        offline_preflight,
+from integration.live_preflight import (PROBE_TEXT,
+                                        classify_gateway_error,
+                                        live_round, offline_preflight,
                                         online_preflight)
 from integration.verification_runner import VerificationConfig
 
@@ -410,6 +411,113 @@ class LiveRoundTest(unittest.TestCase):
         live = vconfig.discord_live_config()
         self.assertEqual(live.application_id, "1583139543392194843")
         self.assertEqual(live.consent_guide_channel_id, GUIDE)
+
+
+class PrivilegedIntentsRequired(Exception):
+    """discord.py の同名例外（close code 4014）の合成相当。"""
+
+    code = 4014
+
+
+class PrerequisiteBlockersTest(unittest.TestCase):
+    """レーンC第327波: 前提不足の機械検出とintent未確認の安全停止。"""
+
+    def test_blockers_token_and_adult_role_and_intent_status(self):
+        cfg = config()
+        del cfg["edge"]["discord"]["adult_role_id"]
+        env = {k: v for k, v in ENV.items()
+               if k != "AI_RESIDENT_DISCORD_TOKEN"}
+        result = offline_preflight(cfg, env, has_discord=True,
+                                   has_voice_recv=True)
+        self.assertFalse(result["ready_for_live"])
+        self.assertIn("discord_token_missing", result["blockers"])
+        self.assertIn("check_failed:adult_role_snowflake",
+                      result["blockers"])
+        self.assertEqual(result["privileged_intents_required"],
+                         ["members", "message_content"])
+        self.assertEqual(
+            result["privileged_intents_status"],
+            "unconfirmed_until_gateway_connect")
+        self.assertTrue(any(
+            w.startswith("privileged_intents_unconfirmed")
+            for w in result["warnings"]))
+
+    def test_ready_has_no_blockers_but_intent_still_unconfirmed(self):
+        result = offline_preflight(config(), ENV, has_discord=True,
+                                   has_voice_recv=True)
+        self.assertTrue(result["ready_for_live"], result)
+        self.assertEqual(result["blockers"], [])
+        # 無接続ではPortal有効化を確認済みにしない。
+        self.assertEqual(
+            result["privileged_intents_status"],
+            "unconfirmed_until_gateway_connect")
+
+    def test_classify_gateway_error(self):
+        self.assertEqual(
+            classify_gateway_error(PrivilegedIntentsRequired()),
+            "privileged_intents_not_enabled")
+        coded = RuntimeError("synthetic")
+        coded.code = 4014
+        self.assertEqual(classify_gateway_error(coded),
+                         "privileged_intents_not_enabled")
+        self.assertEqual(classify_gateway_error(RuntimeError()),
+                         "gateway_connect_failed")
+        self.assertEqual(classify_gateway_error(None),
+                         "gateway_connect_failed")
+
+    def test_live_round_intent_rejection_stops_before_send_voice(self):
+        holder = {}
+
+        def make(sink):
+            adapter = FakeRoundAdapter(sink)
+
+            async def start(environ=None):
+                raise PrivilegedIntentsRequired("synthetic 4014")
+
+            adapter.start = start
+            holder["adapter"] = adapter
+            return adapter
+
+        def checker(cfg, environ):
+            return BotSessionHealth(
+                {"status": "healthy",
+                 "bot_id": "1583139543392194843"}, 0)
+
+        result = asyncio.run(live_round(
+            config(), ENV, confirm_live_probe=True,
+            timeout_seconds=5.0, session_checker=checker,
+            adapter_factory=lambda cfg, sink: make(sink),
+            has_discord=True, has_voice_recv=True))
+        self.assertEqual(result["exit_code"], 3)
+        self.assertEqual(result["stages"]["gateway"]["reason"],
+                         "privileged_intents_not_enabled")
+        self.assertEqual(holder["adapter"].sent, [])
+        self.assertFalse(holder["adapter"].voice_joined)
+        self.assertTrue(holder["adapter"].closed)
+        self.assertNotIn("test-only-dummy", str(result))
+
+    def test_online_preflight_intent_rejection_classified(self):
+        adapter = FakeAdapter()
+
+        async def start(environ=None):
+            raise PrivilegedIntentsRequired("synthetic 4014")
+
+        adapter.start = start
+
+        def checker(cfg, env):
+            return BotSessionHealth(
+                {"status": "healthy",
+                 "bot_id": "1583139543392194843"}, 0)
+
+        result = asyncio.run(online_preflight(
+            config(), ENV, timeout_seconds=5.0,
+            session_checker=checker,
+            adapter_factory=lambda cfg: adapter,
+            has_discord=True, has_voice_recv=True))
+        self.assertEqual(result["exit_code"], 3)
+        self.assertEqual(result["online"]["gateway_error"],
+                         "privileged_intents_not_enabled")
+        self.assertFalse(result["online"]["gateway_connected"])
 
 
 if __name__ == "__main__":
