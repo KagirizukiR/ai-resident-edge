@@ -911,6 +911,28 @@ class VerificationRunner:
                          reason="transcriber_unavailable")
             return
         transcript = self.transcriber.transcribe_request(result.request)
+        # 文字起こし中に同意撤回・同意ロール剥奪・成人ロール剥奪が
+        # あったら、結果を保存せず破棄する（常駐経路と同じ再照会）。
+        member_info = self.member_info or self._member_info
+        roles, adult = member_info(segment.speaker_id)
+        if not self._consent.is_consented(segment.speaker_id,
+                                           VOICE_CONSENT_SCOPE) or \
+                self.config.consent_role_id not in frozenset(roles) or \
+                not adult:
+            reason = (
+                "adult_role_removed_during_transcription"
+                if not adult
+                and self.config.consent_role_id in frozenset(roles)
+                and self._consent.is_consented(
+                    segment.speaker_id, VOICE_CONSENT_SCOPE)
+                else "consent_revoked_during_transcription")
+            with self._lock:
+                self._counts["quarantined"] += 1
+            self._record("voice_quarantined", now,
+                         segment_id=segment.segment_id,
+                         speaker_id=segment.speaker_id,
+                         reason=reason)
+            return
         with self._lock:
             self._counts["transcribed"] += 1
         self._transcripts.append({

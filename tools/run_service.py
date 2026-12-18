@@ -2135,11 +2135,19 @@ class EdgeService:
                 return
             # 処理中に撤回されていたら、精算も投入もせず破棄する。
             # 撤回側が先に予約解放していれば精算でも捕まるが、
-            # 同意記録・同意ロールをここでも再照会する。
-            roles, _adult = self._member_info(segment.speaker_id)
+            # 同意記録・同意ロール・成人ロール（成人確認）をここでも
+            # 再照会する。成人ロールだけ外れた場合も対象外であり、
+            # 文字起こし結果を記憶・ノートへ流さない。
+            roles, adult = self._member_info(segment.speaker_id)
             consent_role = self.voice_settings["consent_role_id"]
             if not self.is_voice_consented(segment.speaker_id) or \
-                    (consent_role and consent_role not in roles):
+                    (consent_role and consent_role not in roles) or \
+                    not adult:
+                reason = (
+                    "adult_role_removed_during_transcription"
+                    if adult is False and consent_role in roles
+                    and self.is_voice_consented(segment.speaker_id)
+                    else "consent_revoked_during_transcription")
                 self._release_transcription_reservation(
                     segment.segment_id, reason="consent_revoked",
                     speaker_id=segment.speaker_id)
@@ -2147,8 +2155,7 @@ class EdgeService:
                 self._log({"event": "edge.voice.quarantined",
                            "segment_id": segment.segment_id,
                            "speaker_id": segment.speaker_id,
-                           "reason":
-                               "consent_revoked_during_transcription",
+                           "reason": reason,
                            "at": now})
                 return
             # 完了時に実発話分数で精算する（差分返却・追加計上）。
