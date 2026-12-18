@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from edge.contracts import Candidate, verify_signature
+from edge.shadow_quality import DecisionSignals
 from edge.contracts import Instruction as EdgeInstruction
 from shared.storage import connect, migrate
 from shared.wire import (GatewayError, GenerationKind,
@@ -85,6 +86,7 @@ class PeriodicGenerator:
                  ack_sink=None,
                  budget_alert_sink=None,
                  decision_report_sink=None,
+                 quality_sink=None,
                  escalation_reporter=None,
                  activity_store=None,
                  consent_checker: Callable[[str, float], bool]
@@ -112,6 +114,12 @@ class PeriodicGenerator:
         # として数えない。預け入れ失敗で生成・配送は止めない。
         self._decision_report_sink = decision_report_sink
         self.shadow_decision_report_failures = 0
+        # 影武者品質verdictの機械分類器入口（第254波、任意）。
+        # adapter側と同じ母集団契約で、定期生成の最終判断も
+        # verdict化する（would_post件数の一致を保つ）。
+        self._quality_sink = quality_sink
+        self.shadow_quality_failures = 0
+        self._quality_pending: dict[str, tuple[str, int, int]] = {}
         # Edge側事象escalation報告（第273波、任意）。定期生成の
         # core_unavailable 発生と固定事実予算超過を報告する。
         self._escalation_reporter = escalation_reporter
@@ -243,6 +251,7 @@ class PeriodicGenerator:
 
     def _report_decision(self, result: PeriodicResult,
                          now: float) -> PeriodicResult:
+        self._record_quality(result, now)
         if self._decision_report_sink is None or not result.request_id:
             return result
         if result.status.startswith("skipped"):
@@ -259,6 +268,33 @@ class PeriodicGenerator:
         except Exception:
             self.shadow_decision_report_failures += 1
         return result
+
+    def _record_quality(self, result: PeriodicResult,
+                        now: float) -> None:
+        """定期生成の最終判断verdictを機械分類器入口へ渡す。"""
+        if self._quality_sink is None or not result.request_id:
+            return
+        if result.status.startswith("skipped") \
+                or result.status == "core_unavailable":
+            self._quality_pending.pop(result.request_id, None)
+            return
+        text, immediate, today = self._quality_pending.pop(
+            result.request_id, ("", 0, 0))
+        try:
+            outcome = self._quality_sink.record(DecisionSignals(
+                verdict_id=result.request_id,
+                status=result.status,
+                reason=normalize_reason(result.reason),
+                candidate_kind=result.kind,
+                guard_passed=result.status != "rejected",
+                text=text,
+                context_immediate_items=immediate,
+                context_today_items=today,
+                event_at=float(now), decided_at=float(now)))
+            if not outcome.get("ok"):
+                self.shadow_quality_failures += 1
+        except Exception:
+            self.shadow_quality_failures += 1
 
     def _observe_escalation(self, kind: str, active: bool,
                             reason_code: str, now: float) -> None:
@@ -308,6 +344,13 @@ class PeriodicGenerator:
                                   channel_id, "no_context")
 
         request_id = self._request_id(kind, channel_id, now)
+        if self._quality_sink is not None:
+            lines = context.splitlines()
+            self._quality_pending[request_id] = (
+                "", sum(1 for line in lines
+                        if line.startswith("[immediate]")),
+                sum(1 for line in lines
+                    if line.startswith("[today]")))
         try:
             instruction = self._core.handle_decide(
                 tenant_id=self._tenant_id, token=self._token,
@@ -343,6 +386,11 @@ class PeriodicGenerator:
         # 生成が成立したため固定事実予算超過は解消として報告する。
         self._observe_escalation(
             "pinned_budget_exceeded", False, "recovered", now)
+        if self._quality_sink is not None \
+                and request_id in self._quality_pending:
+            _, immediate, today = self._quality_pending[request_id]
+            self._quality_pending[request_id] = (
+                instruction.text, immediate, today)
         edge_instruction = EdgeInstruction(
             instruction_id=instruction.instruction_id,
             idempotency_key=instruction.idempotency_key,
