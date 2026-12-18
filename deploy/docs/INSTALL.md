@@ -106,8 +106,18 @@
    # /etc/ai-resident/edge.env へ実値を記入する（雛形自体へは書かない）
    ```
 
-   顧客トークンと検証用公開鍵は提供者から安全な経路で受け取る。
-   公開鍵は指紋を帯域外で照合してから記入する。
+   顧客トークンと検証用公開鍵は、提供者から署名付き受け渡し
+   ファイル（権限600）で受け取り、指紋を帯域外（別経路）で
+   確認してから設置ツールで入れる。手書き転記はしない。
+   設置に成功すると受け渡しファイルは削除される。
+
+   ```bash
+   cd /opt/ai-resident
+   sudo -u ai-resident .venv/bin/python -m tools.install_handoff \
+     /path/to/handoff.json --env-out /etc/ai-resident/edge.env \
+     --expect-fingerprint <帯域外で伝えられた指紋> \
+     --expect-tenant <tenant_id>
+   ```
 
 4. 起動前チェックを通す。秘密の実値は表示されない。
    出力の `signing_public_key_fingerprints` が提供者側の指紋と
