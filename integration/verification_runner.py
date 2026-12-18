@@ -125,6 +125,7 @@ class VerificationConfig:
         discord = edge.get("discord") or {}
         core = edge.get("core_connection") or {}
         verification = edge.get("verification") or {}
+        voice = edge.get("voice") or {}
         text_ids: list[str] = []
         voice_id = str(discord.get("voice_channel_id") or "")
         for channel in edge.get("channels") or []:
@@ -154,7 +155,12 @@ class VerificationConfig:
             text_channel_ids=tuple(text_ids),
             voice_channel_id=voice_id,
             consent_role_id=str(edge.get("consent_role_id") or ""),
-            adult_role_id=str(discord.get("adult_role_id") or ""),
+            # 成人ロールは edge.voice 優先・edge.discord 次点。
+            # run_service._voice_settings と同じ優先順位に揃える
+            # （voice側だけに書いた設定が検証経路で無視され、
+            # 設定済みなのに未設定扱いでfail-closedになる穴を閉じる）。
+            adult_role_id=str(voice.get("adult_role_id") or
+                              discord.get("adult_role_id") or "").strip(),
             application_id=str(discord.get("application_id") or ""),
             consent_guide_channel_id=str(
                 (edge.get("consent_guide") or {}).get("channel_id")
@@ -185,6 +191,7 @@ class VerificationConfig:
         if not self.consent_role_id:
             missing.append("edge.consent_role_id")
         if not self.adult_role_id:
+            # edge.voice.adult_role_id でも可（from_config_dict参照）。
             missing.append("edge.discord.adult_role_id")
         if not self.verify_public_key:
             missing.append("edge.verify_public_key")

@@ -148,6 +148,7 @@ class TestObserveUpdateAdapter(unittest.TestCase):
             "target_channels_registered": lambda: True,
             "vc_connect": lambda: False,
             "consent_role_exists": lambda: True,
+            "adult_role_exists": lambda: True,
             "transcription_quota": lambda: True,
             "sql_writable": lambda: True,
             "core_reachable": lambda: (_ for _ in ()).throw(RuntimeError()),

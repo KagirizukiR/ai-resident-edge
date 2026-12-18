@@ -73,7 +73,8 @@ class FakeLiveAdapter:
             "ok": True,
             "checks": {"bot_token_valid": True, "send_messages": True,
                        "target_channels_registered": True,
-                       "vc_connect": True, "consent_role_exists": True},
+                       "vc_connect": True, "consent_role_exists": True,
+                       "adult_role_exists": True},
             "missing_by_channel": {}, "voice_missing": []}
         self.on_start = None
         self.voice_connects = 0
@@ -206,6 +207,50 @@ class VerificationRunnerTest(unittest.TestCase):
                                state_dir="s").missing_fields()[:2],
             ["edge.discord.guild_id", "edge.channels[text]"])
 
+    def test_config_adult_role_voice_section_precedence(self):
+        base = {"tenant_id": "tenant-a", "edge": {
+            "db_path": "data/edge.db", "consent_role_id": CONSENT_ROLE,
+            "channels": [{"channel_id": TEXT_CHANNEL, "kind": "text"},
+                         {"channel_id": VOICE_CHANNEL, "kind": "voice"}],
+            "core_connection": {"port": 8443},
+            "discord": {"guild_id": "555"},
+            "voice": {"adult_role_id": ADULT_ROLE}}}
+        config = VerificationConfig.from_config_dict(base, environ={})
+        self.assertEqual(config.adult_role_id, ADULT_ROLE)
+        self.assertNotIn("edge.discord.adult_role_id",
+                         config.missing_fields())
+        base["edge"]["discord"]["adult_role_id"] = "999"
+        config = VerificationConfig.from_config_dict(base, environ={})
+        self.assertEqual(config.adult_role_id, ADULT_ROLE)  # voice優先
+
+    def test_adult_consent_composition_fail_closed(self):
+        # 実_member_info（clientのロール読み）＋ConsentStore＋
+        # ConsentVoiceBufferの合成。同意記録があっても成人ロール
+        # 欠落・同意ロール欠落は破棄、全て揃った話者だけ通る。
+        from types import SimpleNamespace
+        roles = {"1001": (CONSENT_ROLE, ADULT_ROLE),
+                 "1002": (CONSENT_ROLE,),
+                 "1003": (ADULT_ROLE,)}
+        guild = SimpleNamespace(get_member=lambda uid: SimpleNamespace(
+            roles=[SimpleNamespace(id=int(r))
+                   for r in roles.get(str(uid), ())]))
+        self.live.client = SimpleNamespace(
+            get_guild=lambda gid: guild)
+        self.runner.member_info = None  # 実_member_infoを使う
+        self.runner.assemble("999")
+        pcm = b"\x01\x00\x01\x00" * 4800
+        for uid in roles:
+            self.runner.grant_consent(uid, now=self.clock[0] - 10.0)
+            self.runner._voice_buffer.write_pcm(
+                uid, pcm, self.clock[0])
+        self.assertEqual(
+            self.runner.flush_voice(self.clock[0] + 5.0), 1)
+        transcripts = self.jsonl("transcripts.jsonl")
+        self.assertEqual([t["speaker_id"] for t in transcripts],
+                         ["1001"])
+        self.assertEqual(
+            self.runner._voice_buffer.stats()["dropped_packets"], 2)
+
     def test_run_returns_2_when_config_missing(self):
         runner = VerificationRunner(VerificationConfig(
             tenant_id="t", db_path=str(Path(self.tmp.name) / "x.db"),
@@ -266,7 +311,8 @@ class VerificationRunnerTest(unittest.TestCase):
                            "send_messages": False,
                            "target_channels_registered": True,
                            "vc_connect": True,
-                           "consent_role_exists": True},
+                           "consent_role_exists": True,
+                           "adult_role_exists": True},
                 "missing_by_channel": {TEXT_CHANNEL: ["send_messages"]},
                 "voice_missing": []}
             result = self.runner.run_preflight()

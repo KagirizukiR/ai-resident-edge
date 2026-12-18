@@ -16,6 +16,7 @@ NOTE = "1583235478528987157"
 GUIDE = "1583235867827241011"
 VOICE = "1583236085956214885"
 ROLE = "1583236527498993815"
+ADULT = "444444444444444444"  # 合成ID（実ロールではない）
 ENV = {"AI_RESIDENT_DISCORD_TOKEN": "test-only-dummy",
        "AI_RESIDENT_TENANT_TOKEN": "test-only-tenant",
        "AI_RESIDENT_VERIFY_PUBLIC_KEY": "ab" * 32}
@@ -33,6 +34,7 @@ def config(**overrides):
         "core_connection": {"host": "127.0.0.1", "port": 8443},
         "discord": {"guild_id": GUILD,
                     "application_id": "1583139543392194843",
+                    "adult_role_id": ADULT,
                     "discord_token": "env:AI_RESIDENT_DISCORD_TOKEN"},
         "egress": {"mode": "discord"},
         "rest_polling": {"enabled": False},
@@ -61,7 +63,8 @@ class FakeAdapter:
 
     def preflight(self):
         return {"ok": self._preflight_ok,
-                "checks": {"consent_role_exists": self._preflight_ok}}
+                "checks": {"consent_role_exists": self._preflight_ok,
+                           "adult_role_exists": self._preflight_ok}}
 
 
 class OfflineTest(unittest.TestCase):
@@ -74,9 +77,10 @@ class OfflineTest(unittest.TestCase):
         self.assertNotIn("test-only-dummy", str(result))
         self.assertEqual(result["privileged_intents_required"],
                          ["members", "message_content"])
-        # adult role未設定は警告（VC同意者経路はfail-closed）。
-        self.assertTrue(any("adult_role_missing" in w
-                            for w in result["warnings"]))
+        self.assertTrue(result["checks"]["adult_role_snowflake"])
+        self.assertTrue(result["adult_role_configured"])
+        self.assertFalse(any("adult_role" in w
+                             for w in result["warnings"]))
 
     def test_token_absent_not_ready_but_structural(self):
         env = {k: v for k, v in ENV.items()
@@ -116,6 +120,47 @@ class OfflineTest(unittest.TestCase):
             has_discord=True, has_voice_recv=True)
         self.assertFalse(result["checks"]["consent_role_snowflake"]
                          and result["structural_ok"])
+
+    def test_adult_role_missing_not_ready_fail_closed(self):
+        cfg = config()
+        del cfg["edge"]["discord"]["adult_role_id"]
+        result = offline_preflight(cfg, ENV, has_discord=True,
+                                   has_voice_recv=True)
+        self.assertFalse(result["checks"]["adult_role_snowflake"])
+        self.assertFalse(result["structural_ok"])
+        self.assertFalse(result["ready_for_live"])
+        self.assertFalse(result["adult_role_configured"])
+        self.assertIn("edge.discord.adult_role_id",
+                      result["missing_config"])
+        self.assertTrue(any("adult_role_missing" in w
+                            for w in result["warnings"]))
+
+    def test_adult_role_invalid_not_ready(self):
+        for bad in ("abc", "000000000000000000", "123"):
+            cfg = config()
+            cfg["edge"]["discord"]["adult_role_id"] = bad
+            result = offline_preflight(cfg, ENV, has_discord=True,
+                                       has_voice_recv=True)
+            self.assertFalse(result["ready_for_live"], bad)
+            self.assertFalse(
+                result["checks"]["adult_role_snowflake"], bad)
+
+    def test_adult_role_in_voice_section_accepted(self):
+        # run_serviceと同じく edge.voice 優先・edge.discord 次点。
+        cfg = config()
+        del cfg["edge"]["discord"]["adult_role_id"]
+        cfg["edge"]["voice"] = {"response_channel_id": TEXT,
+                                "adult_role_id": ADULT}
+        result = offline_preflight(cfg, ENV, has_discord=True,
+                                   has_voice_recv=True)
+        self.assertTrue(result["ready_for_live"], result)
+        self.assertEqual(result["adult_role_id"], ADULT)
+        # voice側が不正ならdiscord側が正しくてもvoice優先で不合格。
+        cfg["edge"]["discord"]["adult_role_id"] = ADULT
+        cfg["edge"]["voice"]["adult_role_id"] = "abc"
+        result = offline_preflight(cfg, ENV, has_discord=True,
+                                   has_voice_recv=True)
+        self.assertFalse(result["ready_for_live"])
 
 
 class OnlineTest(unittest.TestCase):
@@ -190,17 +235,19 @@ class FakeRoundTransport:
 
 class FakeRoundAdapter(FakeAdapter):
     def __init__(self, on_event, *, preflight_ok=True, echo=True,
-                 voice_ok=True):
+                 voice_ok=True, adult_ok=True):
         super().__init__(preflight_ok=preflight_ok)
         self.on_event = on_event
         self.echo = echo
         self.voice_ok = voice_ok
+        self.adult_ok = adult_ok
         self.voice_joined = False
         self.voice_buffer = None
 
     def preflight(self):
         return {"ok": self._preflight_ok,
                 "checks": {"consent_role_exists": self._preflight_ok,
+                           "adult_role_exists": self.adult_ok,
                            "manage_roles": self._preflight_ok,
                            "send_messages": self._preflight_ok,
                            "vc_connect": self._preflight_ok},
@@ -245,8 +292,8 @@ class LiveRoundTest(unittest.TestCase):
         self.assertEqual(result["exit_code"], 0)
         stages = result["stages"]
         for stage in ("offline_preflight", "session", "gateway",
-                      "preflight", "consent_role", "text_send",
-                      "text_receive", "voice_connect"):
+                      "preflight", "consent_role", "adult_role",
+                      "text_send", "text_receive", "voice_connect"):
             self.assertTrue(stages[stage]["ok"], (stage, result))
         adapter = holder["adapter"]
         self.assertEqual(len(adapter.sent), 1)
@@ -288,6 +335,21 @@ class LiveRoundTest(unittest.TestCase):
         result = self._run(make)
         self.assertEqual(result["exit_code"], 3)
         self.assertFalse(result["stages"]["consent_role"]["ok"])
+        self.assertEqual(holder["adapter"].sent, [])
+        self.assertFalse(holder["adapter"].voice_joined)
+        self.assertTrue(holder["adapter"].closed)
+
+    def test_adult_role_nonexistent_stops_before_send_and_voice(self):
+        holder = {}
+        def make(sink):
+            holder["adapter"] = FakeRoundAdapter(
+                sink, adult_ok=False)
+            return holder["adapter"]
+        result = self._run(make)
+        self.assertEqual(result["exit_code"], 3)
+        self.assertFalse(result["stages"]["adult_role"]["ok"])
+        self.assertEqual(result["stages"]["adult_role"]["adult_role_id"],
+                         ADULT)
         self.assertEqual(holder["adapter"].sent, [])
         self.assertFalse(holder["adapter"].voice_joined)
         self.assertTrue(holder["adapter"].closed)

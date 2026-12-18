@@ -92,18 +92,59 @@ class PreflightTests(unittest.TestCase):
             {"222": {"view_channel", "send_messages",
                      "read_message_history"}},
             {"view_channel", "connect"},
-            consent_role_exists=True, token_valid=True)
+            consent_role_exists=True, adult_role_exists=True,
+            token_valid=True)
         self.assertTrue(result["ok"])
+        self.assertTrue(result["checks"]["adult_role_exists"])
 
     def test_evaluate_permissions_missing_visible(self):
         result = evaluate_permissions(
             {"222": {"view_channel"}}, {"view_channel"},
-            consent_role_exists=False, token_valid=False)
+            consent_role_exists=False, adult_role_exists=False,
+            token_valid=False)
         self.assertFalse(result["ok"])
+        self.assertFalse(result["checks"]["adult_role_exists"])
         self.assertEqual(result["missing_by_channel"]["222"],
                          ["send_messages", "read_message_history"])
         self.assertEqual(result["voice_missing"], ["connect"])
         self.assertFalse(result["checks"]["consent_role_exists"])
+
+    def test_adult_role_unset_not_in_checks(self):
+        # 未設定の必須化はoffline/verification層。text専用経路の
+        # evaluate_permissions自体はadult判定を含めない。
+        result = evaluate_permissions(
+            {"222": {"view_channel", "send_messages",
+                     "read_message_history"}},
+            {"view_channel", "connect"},
+            consent_role_exists=True, token_valid=True)
+        self.assertTrue(result["ok"])
+        self.assertNotIn("adult_role_exists", result["checks"])
+
+    def test_adapter_preflight_adult_role_nonexistent(self):
+        guild = SimpleNamespace(
+            me=SimpleNamespace(guild_permissions=SimpleNamespace(
+                manage_roles=True)),
+            get_role=lambda role_id: object()
+            if role_id == 333 else None)
+        channel = SimpleNamespace(
+            guild=guild,
+            permissions_for=lambda me: SimpleNamespace(
+                view_channel=True, send_messages=True,
+                read_message_history=True, connect=True))
+        adapter = DiscordLiveAdapter(
+            config=DiscordLiveConfig(
+                guild_id="555", text_channel_ids=("222",),
+                voice_channel_id="222", consent_role_id="333",
+                adult_role_id="444"),
+            on_event=lambda event: None)
+        adapter._client = SimpleNamespace(
+            user=SimpleNamespace(id=999),
+            get_channel=lambda channel_id: channel,
+            get_guild=lambda guild_id: guild)
+        result = adapter.preflight()
+        self.assertTrue(result["checks"]["consent_role_exists"])
+        self.assertFalse(result["checks"]["adult_role_exists"])
+        self.assertFalse(result["ok"])
 
     def test_no_channels_is_not_ok(self):
         result = evaluate_permissions({}, None)
@@ -168,7 +209,13 @@ class TransportTests(unittest.TestCase):
     def _allowed_mentions_dict(self, kwargs):
         value = kwargs["allowed_mentions"]
         # discord.py導入時はAllowedMentions、未導入時はpayload dict。
-        return value.to_dict() if hasattr(value, "to_dict") else value
+        # discord.py 2.7.1のto_dict()はreplied_user=Falseを省略する
+        # ため、属性から補って抑制状態そのものをassertする。
+        if hasattr(value, "to_dict"):
+            result = value.to_dict()
+            result.setdefault("replied_user", value.replied_user)
+            return result
+        return value
 
     def test_send_suppresses_mentions_by_default(self):
         # 生成文に全体・ロール・ユーザーメンションが混入しても

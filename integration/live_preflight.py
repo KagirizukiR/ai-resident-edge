@@ -88,6 +88,11 @@ def offline_preflight(config: dict,
             _is_snowflake(c) for c in text_ids),
         "voice_channel_snowflake": _is_snowflake(voice_id),
         "consent_role_snowflake": _is_snowflake(consent_role_id),
+        # 成人ロールは必須。未設定・不正IDのままreadyにすると、
+        # VC拝聴が全員fail-closedで無言破棄になる状態を「開始可能」
+        # と誤表示する。検証サーバーに成人ロールが無い間は
+        # ready_for_live=False のまま止める（ロール作成は運用者作業）。
+        "adult_role_snowflake": _is_snowflake(adult_role_id),
         "channel_ids_unique": len(all_channel_ids)
         == len(set(all_channel_ids)),
         # 同意案内は明示操作だけを受ける面であり、通常text応答の
@@ -106,11 +111,13 @@ def offline_preflight(config: dict,
     }
     warnings = []
     if not adult_role_id:
-        warnings.append("adult_role_missing: VC同意者の拝聴は"
-                        "fail-closedで全員破棄になる（同意外破棄の"
-                        "確認は可能、同意者経路は未確認）")
+        warnings.append("adult_role_missing: 成人ロール未設定のため"
+                        "ready_for_live=False（VC同意者の拝聴は"
+                        "fail-closedで全員破棄。サーバーに成人確認"
+                        "ロールを作成しadult_role_idへ設定すること）")
     elif not _is_snowflake(adult_role_id):
-        warnings.append("adult_role_id_not_snowflake")
+        warnings.append("adult_role_id_not_snowflake: "
+                        "ready_for_live=False")
     if not has_voice_recv:
         warnings.append("discord_ext_voice_recv_not_installed: "
                         "VC参加は不可（text経路は可）")
@@ -143,6 +150,7 @@ def offline_preflight(config: dict,
         "voice_channel_id": voice_id or None,
         "consent_role_id": consent_role_id or None,
         "adult_role_id": adult_role_id or None,
+        "adult_role_configured": bool(adult_role_id),
         "consent_guide_channel_id": guide_id or None,
         "discord_token_env": token_env or None,
         "discord_token_present": token_present,
@@ -360,8 +368,15 @@ async def live_round(
             "consent_role_id": vconfig.consent_role_id,
             "exists": bool(checks.get("consent_role_exists")),
             "manage_roles": checks.get("manage_roles")}
+        # 成人ロールも実在必須。設定値がサーバーに無いIDだと
+        # 同意判定が全員fail-closedになるため、送信・VC前に止める。
+        stages["adult_role"] = {
+            "ok": bool(checks.get("adult_role_exists")),
+            "adult_role_id": vconfig.adult_role_id or None,
+            "exists": bool(checks.get("adult_role_exists"))}
         if not stages["preflight"]["ok"] \
-                or not stages["consent_role"]["ok"]:
+                or not stages["consent_role"]["ok"] \
+                or not stages["adult_role"]["ok"]:
             result["exit_code"] = 3
             return result
 

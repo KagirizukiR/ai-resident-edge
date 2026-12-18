@@ -462,6 +462,7 @@ def evaluate_permissions(
         text_permissions: Mapping[str, set[str]],
         voice_permissions: set[str] | None = None,
         *, consent_role_exists: bool = False,
+        adult_role_exists: bool | None = None,
         token_valid: bool = False,
         guild_permissions: set[str] | None = None) -> dict:
     """権限preflightの判定。403を踏む前に不足を可視化する。
@@ -486,6 +487,10 @@ def evaluate_permissions(
         "vc_connect": voice_permissions is not None and not voice_missing,
         "consent_role_exists": bool(consent_role_exists),
     }
+    if adult_role_exists is not None:
+        # 成人ロール実在（設定時のみ判定）。サーバーに無いIDは
+        # Falseでpreflight不合格（無言fail-closedを可視化）。
+        checks["adult_role_exists"] = bool(adult_role_exists)
     if guild_permissions is not None:
         # 同意ロールの付与/剥奪には Manage Roles が要る。未指定の
         # 旧呼び出しでは判定に含めない（後方互換）。
@@ -1450,6 +1455,12 @@ class DiscordLiveAdapter:
             voice_permissions = permissions_from_discord(perms) \
                 if perms else set()
         consent_role_exists = False
+        # 未設定時は判定に含めない（必須化はoffline_preflightと
+        # VerificationConfig.missing_fieldsが所有。text専用常駐を
+        # permission_missingにしない）。設定済みで実在しないIDは
+        # Falseで不合格にする。
+        adult_role_exists: bool | None = \
+            False if self.config.adult_role_id else None
         guild_permissions: set[str] | None = None
         if self.config.guild_id:
             guild = client.get_guild(int(self.config.guild_id))
@@ -1457,6 +1468,12 @@ class DiscordLiveAdapter:
                 if self.config.consent_role_id:
                     consent_role_exists = guild.get_role(
                         int(self.config.consent_role_id)) is not None
+                if self.config.adult_role_id:
+                    try:
+                        adult_role_exists = guild.get_role(
+                            int(self.config.adult_role_id)) is not None
+                    except (TypeError, ValueError):
+                        adult_role_exists = False
                 me = getattr(guild, "me", None)
                 perms = getattr(me, "guild_permissions", None) \
                     if me else None
@@ -1466,5 +1483,6 @@ class DiscordLiveAdapter:
                             perms, "manage_roles", False) else set()
         return evaluate_permissions(
             text_permissions, voice_permissions,
-            consent_role_exists=consent_role_exists, token_valid=True,
+            consent_role_exists=consent_role_exists,
+            adult_role_exists=adult_role_exists, token_valid=True,
             guild_permissions=guild_permissions)

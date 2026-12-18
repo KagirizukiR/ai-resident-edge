@@ -14,7 +14,7 @@ FEATURE_REQUIREMENTS: dict[str, tuple[str, ...]] = {
     "text_posting": ("bot_token_valid", "send_messages",
                      "target_channels_registered"),
     "vc_listening": ("vc_connect", "consent_role_exists",
-                     "transcription_quota"),
+                     "adult_role_exists", "transcription_quota"),
     "memory": ("sql_writable",),
     "core_generation": ("core_reachable", "tenant_token_valid"),
 }
