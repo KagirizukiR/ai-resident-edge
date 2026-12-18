@@ -99,7 +99,14 @@ outbox照合が通常配送と同じ正本で効く。ack/nackは通常経路と
 （Discord接続境界。トークン未設定時はモックsink）へ渡す。撤回は
 同意記録へ保存し、溜まっている音声を即座に消してからロール剥奪を
 要求する。案内チャンネル未設定時は導線を無効化し理由を明示ログに
-出す（同意記録の入口API自体は残る）。
+出す（同意記録の入口API自体は残る）。同意案内文そのものと付与直後
+の初回案内もこの入口が配送する（第290波）: 案内文は決定的な定型文
+であり生成物ではないためCore署名指示には乗せず、同じDiscord接続
+境界（mock時はモックsink、shadow時は影武者sinkで実投稿なし）へ
+定型通知として渡す。案内文の配送済みマーカー（チャンネル＋本文
+hash）をedge.dbへ永続化し、再起動で再投稿せず、文面・宛先が変わ
+った時だけ再配送する。未接続等で失敗した場合は周期タスクが再試行
+し、kill switch中は配送しない。
 
 顧客向け状態表示（``edge.status``）は loopback 限定のローカル
 HTTP/JSON（GET /status.json）で、稼働状態・使用量（生成回数／
@@ -171,10 +178,13 @@ from edge.consent_flow import (DEFAULT_GRANT_COMMAND,
                                DEFAULT_GRANT_EMOJI,
                                DEFAULT_REVOKE_COMMAND,
                                DEFAULT_REVOKE_CUSTOM_ID,
-                               DEFAULT_REVOKE_EMOJI, ConsentFlow)
+                               DEFAULT_REVOKE_EMOJI, ConsentFlow,
+                               build_consent_guide_payload,
+                               build_onboarding_text)
 from edge.customer_status import (LOOPBACK_HOSTS, CustomerStatusServer,
                                   build_customer_status_payload)
-from edge.discord_adapter import MentionPolicy, make_sender
+from edge.discord_adapter import (DiscordSendRequest, MentionPolicy,
+                                  make_sender)
 from edge.discord_live import (HAS_DISCORD, ConsentVoiceBuffer,
                                DiscordLiveAdapter, DiscordLiveConfig,
                                DiscordRestClient,
@@ -206,6 +216,8 @@ from integration.worker import (AckOutbox, EdgeEscalationReporter,
                                 PendingWorker)
 from shared.config import ConfigError, load_config, require, load_env_file
 from shared.signing import key_fingerprint, normalize_public_keys
+from shared.storage import connect as _storage_connect
+from shared.storage import migrate as _storage_migrate
 from shared.wire import GenerationKind, QuotaExceededError
 
 LogFn = Callable[[dict], None]
@@ -921,6 +933,77 @@ class _MockSink:
                 fh.write(json.dumps(record, ensure_ascii=False) + "\n")
         return message_id
 
+    def send_notice(self, *, channel_id: str, text: str, action: str,
+                    idempotency_key: str) -> str:
+        """定型通知（同意案内・初回案内）のモック配送。メタデータのみ。"""
+        with self._lock:
+            self.sent += 1
+            message_id = f"mock-{self.sent}"
+        record = {
+            "message_id": message_id,
+            "channel_id": channel_id,
+            "action": action,
+            "idempotency_key": idempotency_key,
+            "text_chars": len(text),
+            "text_sha256": hashlib.sha256(
+                text.encode("utf-8")).hexdigest(),
+            "model": "system-notice",
+            "at": time.time(),
+        }
+        with self._lock:
+            with self.path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        return message_id
+
+
+class _ConsentGuideNoticeStore:
+    """同意案内文の配送済みマーカー（再起動で再投稿しない）。
+
+    所有stateはこの表だけ（チャンネル・本文hash・配送先ID・時刻）。
+    本文そのものは保持しない。
+    """
+
+    _MIGRATIONS = [(1, [
+        "CREATE TABLE IF NOT EXISTS consent_guide_notice ("
+        " id INTEGER PRIMARY KEY CHECK (id = 1),"
+        " channel_id TEXT NOT NULL,"
+        " content_sha256 TEXT NOT NULL,"
+        " message_id TEXT NOT NULL DEFAULT '',"
+        " delivered_at REAL NOT NULL DEFAULT 0)",
+    ])]
+
+    def __init__(self, db_path: str) -> None:
+        self._conn = _storage_connect(db_path)
+        self._lock = threading.Lock()
+        with self._lock:
+            _storage_migrate(self._conn, self._MIGRATIONS,
+                             namespace="edge.consent_guide_notice")
+
+    def delivered(self, channel_id: str, content_sha256: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT channel_id, content_sha256"
+                " FROM consent_guide_notice WHERE id = 1").fetchone()
+        return bool(row) and row[0] == channel_id \
+            and row[1] == content_sha256
+
+    def record(self, channel_id: str, content_sha256: str,
+               message_id: str, at: float) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO consent_guide_notice VALUES (1, ?, ?, ?, ?)"
+                " ON CONFLICT(id) DO UPDATE SET"
+                " channel_id=excluded.channel_id,"
+                " content_sha256=excluded.content_sha256,"
+                " message_id=excluded.message_id,"
+                " delivered_at=excluded.delivered_at",
+                (channel_id, content_sha256, message_id, float(at)))
+            self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
 
 class _MockRoleEgress:
     """トークン未設定時の同意ロール要求先（モック）。
@@ -1146,6 +1229,7 @@ class EdgeService:
                     token_env=self.egress_settings["discord_token_env"]),
                 on_event=self._on_discord_event,
                 on_consent_event=self._on_consent_event)
+            self._notice_transport = None
             if self.egress_mode == "shadow":
                 # 実transportを注入しない。生成結果は永続化sink
                 # （edge.db shadow_sink_records＋snapshot書出し）
@@ -1153,22 +1237,26 @@ class EdgeService:
                 # 注入しない。transport()取得時点で復元と破損・
                 # 巻き戻し検証が走り、異常なら組み立てを拒否する。
                 self._shadow_sink = self._live_adapter.transport()
+                self._notice_transport = self._shadow_sink
                 sender = make_sender(
                     self._shadow_sink,
                     mention_policy=self.mention_policy)
             elif self.rest_egress is not None:
+                self._notice_transport = self.rest_egress
                 # REST送信egress（暫定実装）。単一egress・guard・
                 # 冪等キー・dead letter整理は既存経路のまま。
                 sender = make_sender(self.rest_egress,
                                  mention_policy=self.mention_policy)
             else:
+                self._notice_transport = self._live_adapter.transport()
                 sender = make_sender(
-                    self._live_adapter.transport(),
+                    self._notice_transport,
                     mention_policy=self.mention_policy)
         else:
             sink_path = self.egress_settings["mock_sink_path"] or str(
                 db_dir / "mock-egress.jsonl")
             self._mock_sink = _MockSink(sink_path)
+            self._notice_transport = None
             sender = self._mock_sink
         self.mock_sink_path = str(self._mock_sink.path) \
             if self._mock_sink else ""
@@ -1359,6 +1447,9 @@ class EdgeService:
             revoke_emoji=self.consent_settings["revoke_emoji"],
             grant_command=self.consent_settings["grant_command"],
             revoke_command=self.consent_settings["revoke_command"])
+        self._guide_notice_store = _ConsentGuideNoticeStore(self.db_path)
+        self._guide_notice_counts = {"delivered": 0, "skipped": 0,
+                                     "failed": 0}
         # REST polling取り込み層（暫定実装・判断10未承認）。有効時の
         # み組み立て、sinkはGateway経路と同じ _route_event へ寄せる
         # （候補抽出・機械検知・guard・egress・SQL記憶を共有し、
@@ -1421,6 +1512,10 @@ class EdgeService:
                 self._notes_tick)
         if self.egress_mode == "mock":
             self.worker.add_task("mock_inbox", 0.5, self._poll_mock_inbox)
+        # 同意案内文の配送（第290波）。初回即時＋失敗時は周期再試行。
+        # 配送済みマーカー一致時は送信しないため定常負荷は照会のみ。
+        self.worker.add_task("consent_guide", 30.0,
+                             self._consent_guide_tick)
         if self.rest_poller is not None:
             self.worker.add_task(
                 "rest_polling",
@@ -1807,10 +1902,115 @@ class EdgeService:
     # -- 同意導線 --------------------------------------------------------
     def handle_consent_event(self, event: dict,
                              now: float | None = None) -> dict:
-        """同意案内チャンネルの明示操作を同意導線へ渡す。"""
+        """同意案内チャンネルの明示操作を同意導線へ渡す。
+
+        付与が記録された直後だけ初回案内を案内チャンネルへ配送する
+        （第290波）。配送失敗で同意記録は巻き戻さず、結果とログへ
+        可視化する。再配送イベント（duplicate）では案内を重ねない。
+        """
         if self.consent_flow is None:
             return {"handled": False, "reason": "consent_flow_missing"}
-        return self.consent_flow.handle(event, now=now)
+        result = self.consent_flow.handle(event, now=now)
+        if result.get("status") in ("granted", "granted_role_failed"):
+            text = build_onboarding_text(
+                result,
+                grant_emoji=self.consent_settings["grant_emoji"],
+                revoke_emoji=self.consent_settings["revoke_emoji"],
+                revoke_command=self.consent_settings["revoke_command"])
+            if text:
+                at = time.time() if now is None else float(now)
+                result["onboarding_delivery"] = self._send_notice(
+                    channel_id=self.consent_settings["guide_channel_id"],
+                    text=text, action="onboarding",
+                    idempotency_key=(
+                        "onboarding:"
+                        + str(event.get("event_id", "") or "")),
+                    at=at)
+        return result
+
+    def _send_notice(self, *, channel_id: str, text: str, action: str,
+                     idempotency_key: str, at: float) -> dict:
+        """定型通知をDiscord接続境界へ渡す（生成物ではない定型文）。
+
+        kill switch中は配送しない。mockはモックsink、shadowは影武者
+        sink（実投稿なし）、discordは実transport（REST送信有効時は
+        同じREST transport）へ、メンション通知全抑制で渡す。
+        """
+        if self.guard.is_stopped():
+            self._log({"event": "edge.notice.skipped",
+                       "action": action, "reason": "kill_switch",
+                       "channel_id": channel_id, "at": at})
+            return {"status": "skipped", "reason": "kill_switch"}
+        try:
+            if self._mock_sink is not None:
+                message_id = self._mock_sink.send_notice(
+                    channel_id=channel_id, text=text, action=action,
+                    idempotency_key=idempotency_key)
+            elif self._notice_transport is not None:
+                result = self._notice_transport.send_message(
+                    DiscordSendRequest(
+                        channel_id=channel_id, content=text,
+                        nonce=idempotency_key,
+                        mention_policy=self.mention_policy))
+                message_id = str(
+                    getattr(result, "message_id", "") or "")
+            else:
+                return {"status": "failed",
+                        "reason": "notice_transport_missing"}
+        except Exception as exc:
+            reason = str(getattr(exc, "reason_code", "") or
+                         type(exc).__name__)
+            self._log({"event": "edge.notice.failed", "action": action,
+                       "reason": reason, "channel_id": channel_id,
+                       "at": at})
+            return {"status": "failed", "reason": reason}
+        self._log({"event": "edge.notice.delivered", "action": action,
+                   "channel_id": channel_id,
+                   "message_id": message_id,
+                   "text_chars": len(text),
+                   "text_sha256": hashlib.sha256(
+                       text.encode("utf-8")).hexdigest(),
+                   "at": at})
+        return {"status": "delivered", "message_id": message_id}
+
+    def _consent_guide_tick(self, now: float) -> dict:
+        """同意案内文を案内チャンネルへ1回だけ配送する周期判定。
+
+        宛先・文面が配送済みマーカーと一致すれば送信しない。未接続
+        等の失敗はマーカーを残さず次周期（30秒）で再試行する。
+        """
+        if self.consent_flow is None or not self.consent_flow.enabled:
+            return {"status": "disabled"}
+        settings = self.consent_settings
+        payload = build_consent_guide_payload(
+            settings["guide_channel_id"],
+            grant_custom_id=settings["grant_custom_id"],
+            revoke_custom_id=settings["revoke_custom_id"],
+            grant_emoji=settings["grant_emoji"],
+            revoke_emoji=settings["revoke_emoji"],
+            grant_command=settings["grant_command"],
+            revoke_command=settings["revoke_command"])
+        content_sha256 = hashlib.sha256(
+            payload["content"].encode("utf-8")).hexdigest()
+        if self._guide_notice_store.delivered(
+                payload["channel_id"], content_sha256):
+            self._guide_notice_counts["skipped"] += 1
+            return {"status": "already_delivered"}
+        delivery = self._send_notice(
+            channel_id=payload["channel_id"], text=payload["content"],
+            action="consent_guide",
+            idempotency_key=(
+                f"consent-guide:{payload['channel_id']}:"
+                f"{content_sha256[:16]}"),
+            at=float(now))
+        if delivery["status"] == "delivered":
+            self._guide_notice_store.record(
+                payload["channel_id"], content_sha256,
+                delivery.get("message_id", ""), float(now))
+            self._guide_notice_counts["delivered"] += 1
+        elif delivery["status"] == "failed":
+            self._guide_notice_counts["failed"] += 1
+        return delivery
 
     def _on_consent_event(self, event: dict) -> dict:
         return self.handle_consent_event(event)
@@ -2953,6 +3153,7 @@ class EdgeService:
                    self.pinned_delivery.close_db]
         if self.consent_flow is not None:
             closers.append(self.consent_flow.close)
+        closers.append(self._guide_notice_store.close)
         if self.periodic_generator is not None:
             closers.append(self.periodic_generator.close)
         if self.rest_poller is not None:
