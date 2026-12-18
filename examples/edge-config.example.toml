@@ -116,6 +116,11 @@ mode = "discord"
 # shadow_quality_enabled = true   # 影武者品質verdict機械分類器（shadow時のみ実効、既定有効）
 # shadow_quality_sink_path = "data/shadow-quality-verdicts.jsonl"  # 省略時はDB隣
 # mock_inbox_path = "data/mock-inbox.jsonl"    # 省略時はDB隣
+# shadow_sink_snapshot_path = "data/shadow-sink-snapshot.json"
+#   影武者（mode="shadow"）の日次入口snapshot書出し先。省略時は
+#   DB隣の shadow-sink-snapshot.json。sink記録自体はedge.dbの
+#   shadow_sink_recordsへ永続化され、再起動後もrecords_totalは
+#   単調に保たれる（破損・巻き戻し時は起動を拒否する）。
 
 
 # 常駐ワーカー周期（秒）。省略時は pending=30 / heartbeat=60。

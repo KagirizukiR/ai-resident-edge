@@ -31,16 +31,22 @@ egress送信先は設定 ``edge.egress.mode`` で切り替える:
   JSONL（1行1イベント、候補抽出の入力形）を常駐ワーカーが読む。
   合成イベントでの1周実測・導入前確認用であり、外部へは何も出ない。
 - ``shadow``（影武者）: Gateway受信は実接続で行い候補抽出・生成・
-  判断記録まで通常どおり回すが、送信先はモックsinkだけであり
-  Discordへ投稿・DM・ロール付与/剥奪・同意確認返信・VC接続を
-  一切行わない。最終判断ごとの品質verdictは機械分類器
-  （edge.shadow_quality、既定有効）が生成しappend-only sink
-  （既定はDB隣の shadow-quality-verdicts.jsonl）へ残す。
-  入口が実transportを注入しないことに加え、
+  判断記録まで通常どおり回すが、送信先は影武者sink
+  （ShadowSinkTransport）だけでありDiscordへ投稿・DM・ロール
+  付与/剥奪・同意確認返信・VC接続を一切行わない。最終判断ごとの
+  品質verdictは機械分類器（edge.shadow_quality、既定有効）が生成し
+  append-only sink（既定はDB隣の shadow-quality-verdicts.jsonl）へ
+  残す。入口が実transportを注入しないことに加え、
   DiscordLiveAdapter自体も shadow_mode で書き込み経路を持たない
-  （二重の構造担保）。Botトークン未設定・guild_id未設定では
-  黙ってモックへ倒さず起動を拒否する（観測していない影武者を
-  稼働中と偽らない）。VC経路は egress_mode_shadow で無効化する。
+  （二重の構造担保）。sink記録は既存edge.dbの shadow_sink_records
+  へ時刻付きで永続化し再起動時に復元する（records_total単調。
+  破損・巻き戻しは起動拒否で可視化し、期間リセット扱いにしない）。
+  日次入口契約の snapshot（shadow-sink-snapshot/1、既定はDB隣の
+  shadow-sink-snapshot.json、edge.egress.shadow_sink_snapshot_path
+  で変更可）は起動時・記録時・heartbeat周期に原子的に書出す。
+  Botトークン未設定・guild_id未設定では黙ってモックへ倒さず
+  起動を拒否する（観測していない影武者を稼働中と偽らない）。
+  VC経路は egress_mode_shadow で無効化する。
 
 kill switchは ``edge.kill_switch_file``（既定: DBと同じディレクトリの
 ``KILL_SWITCH``）の有無を1秒間隔でguardへ反映する。ファイルを作れば
@@ -171,7 +177,9 @@ from edge.customer_status import (LOOPBACK_HOSTS, CustomerStatusServer,
 from edge.discord_adapter import MentionPolicy, make_sender
 from edge.discord_live import (HAS_DISCORD, ConsentVoiceBuffer,
                                DiscordLiveAdapter, DiscordLiveConfig,
-                               DiscordRestClient)
+                               DiscordRestClient,
+                               ShadowSinkPersistenceError,
+                               validate_shadow_sink_persistence)
 from edge.rest_polling import (PROVISIONAL, PROVISIONAL_DECISION,
                                RestEgressTransport, RestPollingConfig,
                                RestPollingIngestor, RestSessionGate)
@@ -335,6 +343,11 @@ def _egress_settings(config: dict,
             "edge.egress.shadow_quality_sink_path must be a string")
     guild_id = str(discord_cfg.get("guild_id", "") or "")
     application_id = str(discord_cfg.get("application_id", "") or "")
+    shadow_sink_snapshot_path = egress_cfg.get(
+        "shadow_sink_snapshot_path", "")
+    if not isinstance(shadow_sink_snapshot_path, str):
+        raise ConfigError(
+            "edge.egress.shadow_sink_snapshot_path must be a string")
     if requested == "shadow":
         # 影武者は実受信が前提。トークン・対象guildが無ければ
         # 観測ゼロのまま「影武者稼働中」になるため起動を拒否する。
@@ -365,6 +378,7 @@ def _egress_settings(config: dict,
         "mock_inbox_path": str(egress_cfg.get("mock_inbox_path", "") or ""),
         "shadow_quality_enabled": shadow_quality_enabled,
         "shadow_quality_sink_path": shadow_quality_sink_path,
+        "shadow_sink_snapshot_path": shadow_sink_snapshot_path,
     }
 
 
@@ -729,6 +743,14 @@ def _rest_egress_decision(rest_polling: dict, egress: dict) -> dict:
                 auto_requested}
 
 
+def _shadow_sink_snapshot_path(config: dict, egress: dict) -> str:
+    """影武者snapshotの配置。既定はedge.db隣、設定で変更可。"""
+    if egress.get("shadow_sink_snapshot_path"):
+        return str(egress["shadow_sink_snapshot_path"])
+    db_dir = Path(str(require(config, "edge.db_path"))).expanduser().parent
+    return str(db_dir / "shadow-sink-snapshot.json")
+
+
 def check_service(role: str, config: dict,
                   environ: Mapping[str, str] | None = None) -> dict:
     """Edge起動前チェック。秘密の実値は結果へ含めない。"""
@@ -750,6 +772,20 @@ def check_service(role: str, config: dict,
         config, egress, _text_channels(config),
         consent_guide["guide_channel_id"])
     conn_cfg = (config.get("edge") or {}).get("core_connection") or {}
+    # 影武者sink永続化の起動前検証（読取り専用）。破損・巻き戻しは
+    # 起動前に拒否し、総数を黙ってリセットしない。
+    shadow_sink = {"enabled": egress["mode"] == "shadow",
+                   "persistent": egress["mode"] == "shadow",
+                   "snapshot_path": _shadow_sink_snapshot_path(
+                       config, egress)
+                   if egress["mode"] == "shadow" else "",
+                   "records_total": 0, "snapshot_records_total": None}
+    if egress["mode"] == "shadow":
+        try:
+            shadow_sink.update(validate_shadow_sink_persistence(
+                db_path, shadow_sink["snapshot_path"]))
+        except ShadowSinkPersistenceError as exc:
+            raise ConfigError(str(exc)) from exc
     result = {
         "core_host": str(conn_cfg.get("host", DEFAULT_CORE_HOST)),
         "core_port": int(conn_cfg.get("port", DEFAULT_CORE_PORT)),
@@ -777,6 +813,12 @@ def check_service(role: str, config: dict,
         "shadow_quality_sink_path": (
             egress["shadow_quality_sink_path"]
             if egress["mode"] == "shadow" else ""),
+        "shadow_sink_enabled": shadow_sink["enabled"],
+        "shadow_sink_persistent": shadow_sink["persistent"],
+        "shadow_sink_snapshot_path": shadow_sink["snapshot_path"],
+        "shadow_sink_records_total": shadow_sink["records_total"],
+        "shadow_sink_snapshot_records_total":
+            shadow_sink["snapshot_records_total"],
         # メンション通知方針（既定全抑制。両経路共通）。
         "egress_mention_everyone": egress["mention_everyone"],
         "egress_mention_roles": egress["mention_roles"],
@@ -1067,6 +1109,10 @@ class EdgeService:
         # sinkだけへ書く。
         self._live_adapter: DiscordLiveAdapter | None = None
         self._mock_sink: _MockSink | None = None
+        self._shadow_sink = None
+        self.shadow_sink_snapshot_path = (
+            _shadow_sink_snapshot_path(config, self.egress_settings)
+            if self.egress_mode == "shadow" else "")
         self._pipeline: EventPipeline | None = None
         if self.egress_mode in ("discord", "shadow"):
             if self.egress_mode == "discord" and not HAS_DISCORD:
@@ -1089,18 +1135,26 @@ class EdgeService:
                     consent_guide_channel_id=self.consent_settings[
                         "guide_channel_id"],
                     shadow_mode=self.egress_mode == "shadow",
+                    shadow_sink_db_path=(
+                        self.db_path
+                        if self.egress_mode == "shadow" else ""),
+                    shadow_sink_snapshot_path=(
+                        self.shadow_sink_snapshot_path),
                     application_id=self.egress_settings[
                         "application_id"],
                     token_env=self.egress_settings["discord_token_env"]),
                 on_event=self._on_discord_event,
                 on_consent_event=self._on_consent_event)
             if self.egress_mode == "shadow":
-                # 実transportを注入しない。生成結果はsink記録だけ。
-                # REST polling有効でもREST送信は注入しない。
-                sink_path = self.egress_settings["mock_sink_path"] \
-                    or str(db_dir / "mock-egress.jsonl")
-                self._mock_sink = _MockSink(sink_path)
-                sender = self._mock_sink
+                # 実transportを注入しない。生成結果は永続化sink
+                # （edge.db shadow_sink_records＋snapshot書出し）
+                # への記録だけ。REST polling有効でもREST送信は
+                # 注入しない。transport()取得時点で復元と破損・
+                # 巻き戻し検証が走り、異常なら組み立てを拒否する。
+                self._shadow_sink = self._live_adapter.transport()
+                sender = make_sender(
+                    self._shadow_sink,
+                    mention_policy=self.mention_policy)
             elif self.rest_egress is not None:
                 # REST送信egress（暫定実装）。単一egress・guard・
                 # 冪等キー・dead letter整理は既存経路のまま。
@@ -1390,6 +1444,12 @@ class EdgeService:
                 self.shadow_quality_sink.failures
                 + self.adapter.shadow_quality_failures
                 if self.shadow_quality_sink is not None else 0),
+            "shadow_sink_records_total": (
+                len(self._shadow_sink.records)
+                if self._shadow_sink is not None else 0),
+            "shadow_sink_snapshot_error": bool(
+                self._shadow_sink is not None
+                and self._shadow_sink.snapshot_error),
             "voice_enabled": self.voice_enabled,
             "voice_transcribed": self._voice_counts["transcribed"],
             "voice_quarantined": self._voice_counts["quarantined"],
@@ -1482,8 +1542,17 @@ class EdgeService:
             "kill_switch": self.guard.is_stopped(),
             "adapter_pending": self.adapter.pending_count,
             "ack_pending": self.ack_outbox.pending_count(),
-            "mock_sent": self._mock_sink.sent if self._mock_sink else 0,
+            # shadowではmock sinkは無く、永続化sinkの総数を出す
+            # （再起動を跨いでも単調。従来の件数表示互換）。
+            "mock_sent": (self._mock_sink.sent if self._mock_sink
+                          else len(self._shadow_sink.records)
+                          if self._shadow_sink is not None else 0),
             "egress_shadow": self.egress_mode == "shadow",
+            "shadow_sink": {
+                **(self._live_adapter.shadow_sink_status()
+                   if self._live_adapter is not None
+                   else {"enabled": False}),
+                "snapshot_path": self.shadow_sink_snapshot_path},
             # メンション通知方針（既定全抑制。Gateway・REST両経路
             # 共通で、実効transportも併記する）。
             "mention_policy": {
@@ -2471,6 +2540,16 @@ class EdgeService:
             pass  # 観測・報告失敗で常駐周期を止めない
 
     def _heartbeat_tick(self, now: float) -> dict:
+        if self._shadow_sink is not None:
+            # 周期snapshot書出し。記録時の書出し失敗もここで
+            # 再試行し、失敗は理由コードで可視化する（常駐は続ける
+            # が、古いsnapshotは日次入口で不一致として落ちる）。
+            try:
+                self._shadow_sink.export_snapshot(now)
+            except ShadowSinkPersistenceError as exc:
+                self._log({
+                    "event": "edge.shadow_sink.snapshot_error",
+                    "reason_code": exc.reason_code, "at": now})
         self.heartbeat_sender.tick(now)
         self._observe_edge_escalations(now)
         payload = {
@@ -2480,6 +2559,12 @@ class EdgeService:
             "kill_switch": self.guard.is_stopped(),
             "adapter_pending": self.adapter.pending_count,
             "ack_pending": self.ack_outbox.pending_count(),
+            "shadow_sink_records_total": (
+                len(self._shadow_sink.records)
+                if self._shadow_sink is not None else 0),
+            "shadow_sink_snapshot_error": (
+                self._shadow_sink.snapshot_error
+                if self._shadow_sink is not None else ""),
         }
         write_heartbeat(self._heartbeat_file, payload)
         return payload
@@ -2614,6 +2699,11 @@ class EdgeService:
                 "discord_guild_id": self.egress_settings["guild_id"],
                 "discord_application_id":
                     self.egress_settings["application_id"],
+                "shadow_sink_records_total": (
+                    len(self._shadow_sink.records)
+                    if self._shadow_sink is not None else 0),
+                "shadow_sink_snapshot_path":
+                    self.shadow_sink_snapshot_path,
                 "at": time.time()})
         self._started_at = time.time()
         if self.egress_settings["fallback_reason"]:
@@ -2835,6 +2925,8 @@ class EdgeService:
             closers.append(self.rest_poller.close)
         if self._rest_gate is not None:
             closers.append(self._rest_gate.close)
+        if self._shadow_sink is not None:
+            closers.append(self._shadow_sink.close)
         for closer in closers:
             try:
                 closer()
