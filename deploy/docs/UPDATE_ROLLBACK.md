@@ -63,6 +63,25 @@ systemd unit は監督入口経由で起動する。EnvironmentFile
    ければ、ファイルは旧版へ自動復旧され、旧版の子プロセスが
    再起動してheartbeatまで確認される。運用者がリンクを
    張り替えたり旧版ファイルを手で戻したりする手順は無い。
+3. **更新途中死の起動時回復**: 適用開始前に旧ファイル一式の
+   スナップショットと適用中ジャーナル（既定は設置先直下
+   `.update-journal.json` / `.update-backup/`、
+   `AI_RESIDENT_UPDATE_JOURNAL_FILE` /
+   `AI_RESIDENT_UPDATE_BACKUP_DIR` で移設可）が永続化される。
+   監督プロセスが適用・health確認の途中で死んだ場合、次回起動
+   時にジャーナルと実ファイルhashで判定し、新版一式が揃って
+   いればhealth実起動で新版へ確定（不成立なら旧版へ復旧）、
+   旧版一式なら旧版へ確定、旧・新混在ならスナップショットから
+   旧版へ復旧して確定する。どちらでもない状態（`VERSION` や
+   ファイルhashが旧・新どちらとも一致しない、ジャーナルや
+   スナップショットが壊れている）では設置ファイルへ触れず子も
+   起動せず `manual_required` で終了するため、下の障害時手順で
+   手動判断する。未確定ジャーナルが残る間は次の更新も拒否
+   される（回復材料を上書きしない）。なお、この保護は
+   ジャーナル対応版が適用を実行する更新から効く。対応前の版
+   から対応版への最初の更新は、適用する側が旧コードのため
+   ジャーナルは残らず、更新前バックアップ（下節）が復旧材料
+   になる。
 
 次は成立しないため行わないこと:
 
@@ -100,6 +119,93 @@ systemd unit は監督入口経由で起動する。EnvironmentFile
    拒否（改ざん・署名不一致・非カナリア・期限切れ）では
    稼働中プロセスと設置ファイルに触れていないため、
    原因を直したパッケージを配布し直す。
+
+## manual_required からの回復（明示選択）
+
+どちらでもない状態では監督入口が設置ファイルへ触れず
+`manual_required` で終了し続け、次の更新も拒否される。回復は
+配布物同梱の回復運用入口 `tools.manual_recovery` で、診断→
+明示選択→health確認の順に行う。選択・確認記録なしでは設置
+ファイルは一切変更されない。
+
+```bash
+# 1. 診断（読み取り専用）: ファイルごとの旧/新/どちらでもない/
+#    欠落、VERSION、ジャーナル、スナップショット検証、選択肢可否
+python3 -m tools.manual_recovery diagnose --install-dir /opt/ai-resident
+
+# 2a. スナップショットから旧版復旧（--confirm は --choice と
+#     同じ文字列、実施者・理由必須。実行後は常駐入口を実起動
+#     して heartbeat health まで確認する）
+python3 -m tools.manual_recovery execute --install-dir /opt/ai-resident \
+    --config /etc/ai-resident/edge-config.toml \
+    --heartbeat-file /var/lib/ai-resident/edge-heartbeat.json \
+    --choice restore_old --confirm restore_old \
+    --actor <実施者> --reason <理由>
+
+# 2b. 新版再適用（ジャーナルと版・署名が一致する同一パッケージ
+#     のみ。health失敗時は旧版へ戻して旧版healthまで確認する）
+python3 -m tools.manual_recovery execute --install-dir /opt/ai-resident \
+    --config /etc/ai-resident/edge-config.toml \
+    --heartbeat-file /var/lib/ai-resident/edge-heartbeat.json \
+    --choice reapply_new --confirm reapply_new \
+    --actor <実施者> --reason <理由> \
+    --package-dir <パッケージdir> \
+    --verify-public-key-env AI_RESIDENT_UPDATE_VERIFY_PUBLIC_KEY
+
+# 2c. 手動判断継続（設置ファイル無変更、記録だけ残る）
+python3 -m tools.manual_recovery execute --install-dir /opt/ai-resident \
+    --choice continue_manual --confirm continue_manual \
+    --actor <実施者> --reason <理由>
+```
+
+意図（選択・実施者・理由・診断digest）と結果（health・確定
+phase）は設置先直下 `.update-recovery-log.jsonl` へ記録される。
+記録を書けない場合は実行前に拒否される。health不成立では
+確定せず `manual_required` のまま残るため、原因を直してから
+再診断する。回復成立後は通常どおり
+`sudo systemctl start ai-resident-edge` で再開する。設置先
+ファイルの手作業置換で manual_required を解消しないこと
+（ジャーナル・VERSION・実ファイルの食い違いが増える）。
+
+## manual_required の通知接続
+
+発生・回復完了・保持整理は、最小payload（状態区分・版・時刻・
+診断参照hashだけ。本文・秘密値・実施者・理由は含めない）で
+設置先直下 `.update-notification-pending.jsonl` へ保留記録
+される。webhook宛先・署名秘密は顧客VMへ置かず、常駐子の
+次回起動・稼働時に既存のEdge事象報告経由でCoreの通知経路
+（webhook配送・第二連絡先routing）へ渡る。
+
+- 発生は重大通知として追跡され、未確認のまま段階が上がると
+  第一連絡先から第二連絡先へescalationする。回復完了で
+  追跡は止まり、完了の注意通知が出る。保持整理は注意通知
+  （集約digest）になる。
+- 同一状態の再記録は再通知間隔（既定3600秒、
+  `AI_RESIDENT_MANUAL_NOTIFY_INTERVAL_SECONDS` で変更可）の
+  間は抑制される。監督の再起動ループで通知は連打しない。
+- 保留件数は診断出力の `notification.held` と常駐状態表示の
+  `manual_notification.held` で確認できる。Core側で宛先が
+  未設定の間は配送されず held として保留・可視化される。
+- 継続中の即時検知はCore側heartbeat途絶通知が担い、本通知は
+  原因区分と回復・整理の帰属を運ぶ（子が起動できない間は
+  保留がEdge内に留まる）。
+
+## スナップショット保持管理
+
+保持期間の既定は **30日**（`AI_RESIDENT_SNAPSHOT_RETENTION_DAYS`
+で変更可）。次回更新で置き換えられる確定済み世代は
+`.update-backup.archive/` へ退避され、保持期間を過ぎた旧世代
+だけが整理対象になる。現行回復に必要なスナップショット
+（未確定ジャーナルが指す現行材料）と確定済み最新世代は、期間
+を過ぎても削除が拒否される。
+
+```bash
+# 一覧（読み取り専用。削除可否と拒否理由つき）
+python3 -m tools.manual_recovery snapshots --install-dir /opt/ai-resident
+# 整理（明示確認＋実施者・理由必須、削除前後を回復ログへ記録）
+python3 -m tools.manual_recovery cleanup --install-dir /opt/ai-resident \
+    --confirm cleanup_expired --actor <実施者> --reason <理由>
+```
 
 ## 障害時（ロールバック相当）
 

@@ -34,6 +34,19 @@ CLI（systemd等から呼ばれる監督入口）:
 だけを行う。--once は更新フロー後に子プロセスを止めて結果JSONを
 出して終了する（導入確認・実測用）。
 
+更新途中死ジャーナル（edge.update_journal）: 適用開始前に旧一式
+スナップショットと適用中ジャーナルが永続化される。監督入口は子
+プロセス起動前に未確定ジャーナルを判定し、新版一式が揃っていれば
+health実起動で新版確定（不成立なら旧版へ復旧）、旧版一式なら旧版
+確定、旧・新混在ならスナップショットから旧版へ復旧する。どちら
+でもない状態（VERSION・ファイルhashが旧・新どちらとも一致しない、
+ジャーナル/スナップショット破損）では設置ファイルへ触れず子も
+起動せず manual_required で非0終了する。その際、通知接続入口
+（edge.manual_notify、第319波）へ最小payload（状態区分・版・
+時刻・診断参照hashだけ）の保留記録を残す。常駐子の次回起動時に
+既存Edge事象報告経由でCoreの通知経路（webhook配送・第二連絡先
+routing）へ渡り、同一状態の再記録は再通知間隔で抑制される。
+
 配布経路（tools.update_distribution）: --distribution-source-dir
 または環境変数 AI_RESIDENT_UPDATE_SOURCE_DIR を設定すると、起動時
 と --update-poll-seconds 周期で配布元を確認し、新しい署名付き
@@ -53,8 +66,14 @@ import time
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
+import edge.manual_notify as manual_notify
 from edge.update import UpdateManager
 from edge.update_apply import apply_package, load_package
+from edge.update_journal import (JournalError, classify_install,
+                                 journal_paths, pending_journal,
+                                 read_journal, reserved_package_paths,
+                                 restore_snapshot, settle_journal,
+                                 verify_snapshot)
 
 LogFn = object  # Callable[[dict], None]（型注釈の簡略化）
 
@@ -103,13 +122,14 @@ class ServiceProcess:
 
     def __init__(self, argv: list[str], *, cwd: str = "",
                  environ: Mapping[str, str] | None = None,
-                 log=None) -> None:
+                 log=None, stdout=None) -> None:
         if not argv:
             raise ValueError("argv must not be empty")
         self.argv = [str(a) for a in argv]
         self.cwd = cwd or None
         self._environ = dict(environ) if environ is not None else None
         self._log = log or _stdout_log
+        self._stdout = stdout
         self._proc: subprocess.Popen | None = None
         self.started_at = 0.0
         self.last_exit_code: int | None = None
@@ -143,7 +163,7 @@ class ServiceProcess:
         self.started_at = time.time()
         self._proc = subprocess.Popen(
             self.argv, cwd=self.cwd, env=child_environ(self._environ),
-            stdin=subprocess.DEVNULL)
+            stdin=subprocess.DEVNULL, stdout=self._stdout)
         self._log({"event": "update_restart.child_start",
                    "pid": self._proc.pid, "at": self.started_at})
         return self._proc.pid
@@ -215,7 +235,8 @@ def apply_update_and_restart(
         files: dict[str, bytes], manager: UpdateManager, now: float,
         heartbeat_file: str = "",
         health_timeout_seconds: float = DEFAULT_HEALTH_TIMEOUT_SECONDS,
-        stop_timeout_seconds: float = 10.0) -> dict:
+        stop_timeout_seconds: float = 10.0,
+        journal_file: str = "", backup_dir: str = "") -> dict:
     """更新適用と実プロセス再起動を一連で実行する。
 
     戻り値 action: applied（新版子プロセス稼働中）/
@@ -231,6 +252,27 @@ def apply_update_and_restart(
     verdict = manager.verify_package(manifest, files, now)
     if not verdict.ok:
         return {"action": "refused", "reason": verdict.reason,
+                "tenant_id": tenant_id,
+                "version": manager.current_version,
+                "child_pid": service.pid, "child_touched": False}
+    # 予約パスと未確定ジャーナルは子プロセスを止める前に拒否する
+    # （稼働中サービスを止めず、回復材料も上書きしない）。
+    reserved = reserved_package_paths(files)
+    if reserved:
+        return {"action": "refused",
+                "reason": f"reserved_package_path:{reserved[0]}",
+                "tenant_id": tenant_id,
+                "version": manager.current_version,
+                "child_pid": service.pid, "child_touched": False}
+    journal_path, backup_path = journal_paths(
+        install_dir, journal_file, backup_dir)
+    try:
+        pending = pending_journal(journal_path)
+    except JournalError:
+        pending = {"phase": "unreadable"}
+    if pending is not None:
+        return {"action": "refused",
+                "reason": "journal_recovery_pending",
                 "tenant_id": tenant_id,
                 "version": manager.current_version,
                 "child_pid": service.pid, "child_touched": False}
@@ -253,7 +295,9 @@ def apply_update_and_restart(
         result = apply_package(
             install_dir, tenant_id=tenant_id, canary_tenants=canary,
             manifest=manifest, files=files, manager=manager, now=now,
-            health_check=_health_check)
+            health_check=_health_check,
+            journal_file=str(journal_path),
+            backup_dir=str(backup_path))
     except Exception:
         # apply_packageは例外時もファイルを復旧済み。旧版で再起動
         # してから例外を伝える（サービスを止めたままにしない）。
@@ -278,6 +322,169 @@ def apply_update_and_restart(
     result["new_child_pid"] = service.pid
     result["child_running"] = service.running
     result["old_version_restarted_healthy"] = restarted_healthy
+    return result
+
+
+def recover_pending_update(
+        service: ServiceProcess, install_dir: str, *,
+        journal_file: str = "", backup_dir: str = "",
+        heartbeat_file: str = "",
+        health_timeout_seconds: float = DEFAULT_HEALTH_TIMEOUT_SECONDS,
+        stop_timeout_seconds: float = 10.0, log=None) -> dict:
+    """起動時回復: 未確定ジャーナルを旧/新どちらか一方へ確定する。
+
+    子プロセス起動前に呼ぶこと。戻り値 action:
+    - noop_no_journal / noop_journal_settled: 回復不要（子は未起動。
+      呼び出し側が通常起動する）。
+    - confirmed_new_recovered: 新版一式＋health成立で新版確定
+      （子は新版で稼働中）。
+    - confirmed_old_recovered: 旧版一式で旧版確定（子は旧版で
+      起動済み。healthy はそのhealth結果）。
+    - recovered_old_from_backup: 新版health不成立または旧・新
+      混在からスナップショットで旧版へ復旧し旧版確定（子は旧版で
+      起動済み）。
+    - manual_required: 旧・新どちらでもない状態。設置ファイルへ
+      一切触れず子も起動していない。運用者の手動判断が要る。
+    """
+    log = log or _stdout_log
+    journal_path, backup_path = journal_paths(
+        install_dir, journal_file, backup_dir)
+
+    def _notify_manual(reason: str, journal: dict | None,
+                       classified_state: str = "") -> dict:
+        """manual_required発生を通知保留へ記録する（第319波）。
+
+        最小payload（状態区分・版・時刻・診断参照hashだけ）を
+        設置先へ残し、常駐子の次回起動時に既存Edge事象報告
+        経由でCoreの通知経路へ渡す。同一状態の再記録は再通知
+        間隔で抑制される。記録失敗でmanual_required自体は
+        変えず、失敗を結果へ可視化する。
+        """
+        try:
+            ref = manual_notify.diagnosis_hash({
+                "reason": reason,
+                "from_version": (journal or {}).get(
+                    "from_version", ""),
+                "to_version": (journal or {}).get("to_version", ""),
+                "install_state": classified_state,
+                "manifest_signature": (journal or {}).get(
+                    "manifest_signature", "")})
+            return manual_notify.record_event(
+                install_dir, "manual_required",
+                from_version=str((journal or {}).get(
+                    "from_version", "")),
+                to_version=str((journal or {}).get("to_version", "")),
+                diagnosis_ref=ref, journal_file=journal_file)
+        except Exception as exc:  # 記録失敗で回復判定を変えない
+            return {"recorded": False, "suppressed": False,
+                    "error": type(exc).__name__}
+
+    try:
+        journal = read_journal(journal_path)
+    except JournalError as exc:
+        result = {"action": "manual_required", "reason": exc.reason,
+                  "journal_file": str(journal_path),
+                  "child_started": False, "files_touched": False,
+                  "notification": _notify_manual(exc.reason, None)}
+        log({"event": "update_restart.journal_recovery", **result})
+        return result
+    if journal is None:
+        return {"action": "noop_no_journal",
+                "journal_file": str(journal_path)}
+    if journal["phase"] not in ("applying", "manual_required"):
+        return {"action": "noop_journal_settled",
+                "journal_phase": journal["phase"],
+                "version": journal["to_version"]
+                if journal["phase"] in (
+                    "confirmed_new", "confirmed_new_recovered",
+                    "manual_recovered_new")
+                else journal["from_version"],
+                "journal_file": str(journal_path)}
+    # ジャーナル記載のbackup_dirは記録時点の置き場。引数・環境変数
+    # で明示された置き場があればそちらを正とし、無ければ記録を
+    # 使う（設置先を移設しても回復材料を追える）。
+    if (not backup_dir
+            and not os.environ.get("AI_RESIDENT_UPDATE_BACKUP_DIR")
+            and journal.get("backup_dir")):
+        backup_path = Path(str(journal["backup_dir"])).expanduser()
+    classified = classify_install(install_dir, journal)
+    base = {"from_version": journal["from_version"],
+            "to_version": journal["to_version"],
+            "journal_file": str(journal_path),
+            "install_state": classified["state"]}
+    if classified["state"] == "manual":
+        settle_journal(journal_path, journal, "manual_required",
+                       outcome=classified["reason"])
+        result = {**base, "action": "manual_required",
+                  "reason": classified["reason"],
+                  "version": classified["version"],
+                  "child_started": False, "files_touched": False,
+                  "notification": _notify_manual(
+                      classified["reason"], journal,
+                      classified["state"])}
+        log({"event": "update_restart.journal_recovery", **result})
+        return result
+    snapshot_reason = verify_snapshot(backup_path, journal)
+    if snapshot_reason and classified["state"] != "old_complete":
+        # 旧版へ戻す材料が壊れている状態で新版を起動・混在を
+        # 触らない。旧版一式が揃っている場合だけは復旧材料なしで
+        # 旧版確定できる。
+        settle_journal(journal_path, journal, "manual_required",
+                       outcome=snapshot_reason)
+        result = {**base, "action": "manual_required",
+                  "reason": snapshot_reason,
+                  "version": classified["version"],
+                  "child_started": False, "files_touched": False,
+                  "notification": _notify_manual(
+                      snapshot_reason, journal, classified["state"])}
+        log({"event": "update_restart.journal_recovery", **result})
+        return result
+
+    def _start_and_probe() -> bool:
+        service.start()
+        return service.wait_healthy(
+            heartbeat_file, timeout_seconds=health_timeout_seconds)
+
+    if classified["state"] == "new_complete":
+        healthy = _start_and_probe()
+        if healthy:
+            settle_journal(journal_path, journal,
+                           "confirmed_new_recovered",
+                           outcome="health_ok")
+            result = {**base, "action": "confirmed_new_recovered",
+                      "version": journal["to_version"],
+                      "healthy": True, "child_started": True,
+                      "child_pid": service.pid,
+                      "files_touched": False}
+            log({"event": "update_restart.journal_recovery",
+                 **result})
+            return result
+        service.stop(timeout_seconds=stop_timeout_seconds)
+    if classified["state"] == "old_complete":
+        healthy = _start_and_probe()
+        settle_journal(journal_path, journal,
+                       "confirmed_old_recovered",
+                       outcome="health_ok" if healthy
+                       else "health_failed_old_state")
+        result = {**base, "action": "confirmed_old_recovered",
+                  "version": journal["from_version"],
+                  "healthy": healthy, "child_started": True,
+                  "child_pid": service.pid, "files_touched": False}
+        log({"event": "update_restart.journal_recovery", **result})
+        return result
+    # partial（置換途中死）または新版health不成立: 検証済み
+    # スナップショットから旧版へ戻して確定する。
+    restore_snapshot(install_dir, journal, backup_path)
+    healthy = _start_and_probe()
+    settle_journal(journal_path, journal,
+                   "recovered_old_from_backup",
+                   outcome="health_ok" if healthy
+                   else "health_failed_after_restore")
+    result = {**base, "action": "recovered_old_from_backup",
+              "version": journal["from_version"],
+              "healthy": healthy, "child_started": True,
+              "child_pid": service.pid, "files_touched": True}
+    log({"event": "update_restart.journal_recovery", **result})
     return result
 
 
@@ -335,6 +542,16 @@ def main(argv: list[str] | None = None) -> int:
                         help="検証用公開鍵を持つ環境変数名（値は出さない）")
     parser.add_argument("--heartbeat-file", default="")
     parser.add_argument(
+        "--update-journal-file", default="",
+        help="更新途中死ジャーナルの置き場。省略時は環境変数"
+             " AI_RESIDENT_UPDATE_JOURNAL_FILE、無ければ設置先直下"
+             " .update-journal.json")
+    parser.add_argument(
+        "--update-backup-dir", default="",
+        help="更新前スナップショットの置き場。省略時は環境変数"
+             " AI_RESIDENT_UPDATE_BACKUP_DIR、無ければ設置先直下"
+             " .update-backup")
+    parser.add_argument(
         "--health-timeout-seconds", type=float,
         default=DEFAULT_HEALTH_TIMEOUT_SECONDS,
         help="新版子プロセスのheartbeat health確認待ち（秒）。"
@@ -345,6 +562,11 @@ def main(argv: list[str] | None = None) -> int:
                         help="更新フロー後に子プロセスを止めて結果を出す")
     args = parser.parse_args(argv)
 
+    # 通知保留の置き場を子へ明示する（第319波）。子は起動・稼働
+    # 時に保留分を既存Edge事象報告へ預ける。
+    os.environ[manual_notify.ENV_NOTIFICATION_FILE] = str(
+        manual_notify.notification_path(
+            args.install_dir, args.update_journal_file))
     service = ServiceProcess(
         edge_service_argv(args.config, args.heartbeat_file),
         cwd=args.install_dir)
@@ -359,7 +581,28 @@ def main(argv: list[str] | None = None) -> int:
 
     signal.signal(signal.SIGTERM, _forward)
     signal.signal(signal.SIGINT, _forward)
-    service.start()
+    # 起動時回復は子プロセス起動より前に行う。未確定ジャーナルが
+    # あれば旧/新どちらか一方へ確定してから通常監督へ進み、
+    # どちらでもなければ触れずに可視失敗する（手動判断）。
+    recovery = recover_pending_update(
+        service, args.install_dir,
+        journal_file=args.update_journal_file,
+        backup_dir=args.update_backup_dir,
+        heartbeat_file=args.heartbeat_file,
+        health_timeout_seconds=args.health_timeout_seconds,
+        stop_timeout_seconds=args.stop_timeout_seconds,
+        log=_stdout_log)
+    if recovery["action"] == "manual_required":
+        _stdout_log({"ok": False,
+                     "error": "update_journal_manual_required",
+                     "reason": recovery.get("reason", ""),
+                     "journal_file": recovery.get("journal_file", ""),
+                     "next_step": "python3 -m tools.manual_recovery "
+                                  "diagnose --install-dir "
+                                  + args.install_dir})
+        return 1
+    if not service.running:
+        service.start()
     try:
         if args.package_dir:
             # 旧版が実際に常駐（heartbeat・シグナルハンドラ設置済み）
@@ -387,7 +630,9 @@ def main(argv: list[str] | None = None) -> int:
                 files=files, manager=manager, now=time.time(),
                 heartbeat_file=args.heartbeat_file,
                 health_timeout_seconds=args.health_timeout_seconds,
-                stop_timeout_seconds=args.stop_timeout_seconds)
+                stop_timeout_seconds=args.stop_timeout_seconds,
+                journal_file=args.update_journal_file,
+                backup_dir=args.update_backup_dir)
             _stdout_log({"event": "update_restart.result", **result})
         # 配布経路: 設定があれば起動時に1回確認する。拒否・
         # パッケージ無しでは子プロセスへ触らず監督を続ける
@@ -404,6 +649,8 @@ def main(argv: list[str] | None = None) -> int:
             heartbeat_file=args.heartbeat_file,
             health_timeout_seconds=args.health_timeout_seconds,
             stop_timeout_seconds=args.stop_timeout_seconds,
+            journal_file=args.update_journal_file,
+            backup_dir=args.update_backup_dir,
             log=_stdout_log)
         poll_seconds = args.update_poll_seconds or float(
             os.environ.get("AI_RESIDENT_UPDATE_POLL_SECONDS", "")

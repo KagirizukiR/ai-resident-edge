@@ -43,6 +43,7 @@ from typing import Protocol
 
 from edge.update import UpdateManager
 from edge.update_apply import VERSION_MARKER, load_package, save_package
+from edge.update_journal import journal_paths, read_journal
 from tools.update_restart import (DEFAULT_HEALTH_TIMEOUT_SECONDS,
                                   ServiceProcess,
                                   apply_update_and_restart)
@@ -254,7 +255,9 @@ class DistributionUpdater:
                  current_version_fallback: str = "",
                  heartbeat_file: str = "",
                  health_timeout_seconds: float = DEFAULT_HEALTH_TIMEOUT_SECONDS,
-                 stop_timeout_seconds: float = 10.0, log=None) -> None:
+                 stop_timeout_seconds: float = 10.0,
+                 journal_file: str = "", backup_dir: str = "",
+                 log=None) -> None:
         self.service = service
         self.install_dir = install_dir
         self.source = source
@@ -266,6 +269,8 @@ class DistributionUpdater:
         self.heartbeat_file = heartbeat_file
         self.health_timeout_seconds = health_timeout_seconds
         self.stop_timeout_seconds = stop_timeout_seconds
+        self.journal_file = journal_file
+        self.backup_dir = backup_dir
         self._log = log or (lambda payload: print(
             json.dumps(payload, ensure_ascii=False), flush=True))
         self._attempted: set[tuple[str, str]] = set()
@@ -314,6 +319,27 @@ class DistributionUpdater:
         if attempt_key in self._attempted:
             return {**base, "action": "already_attempted",
                     "candidate_version": version}
+        # ジャーナルに「この版+署名はロールバック/途中死回復で
+        # 旧版へ確定済み」と残っていれば、監督再起動後も同じ
+        # パッケージを再適用しない（health失敗版の再起動ループ
+        # 防止。プロセス内 attempted は再起動で消えるため）。
+        journal_path, _backup = journal_paths(
+            self.install_dir, self.journal_file, self.backup_dir)
+        try:
+            journal = read_journal(journal_path)
+        except Exception:  # noqa: BLE001 - 読めないジャーナルは
+            journal = None  # 起動時回復側が manual_required にする
+        if (journal is not None
+                and journal["phase"] in (
+                    "rolled_back_old", "recovered_old_from_backup",
+                    "confirmed_old_recovered",
+                    "manual_recovered_old")
+                and journal["to_version"] == version
+                and journal.get("manifest_signature")
+                == attempt_key[1]):
+            return {**base, "action": "already_attempted",
+                    "candidate_version": version,
+                    "reason": "journal_settled_old"}
         self._attempted.add(attempt_key)
         try:
             staged_dir = stage_package(self.staging_dir, manifest, files)
@@ -334,7 +360,9 @@ class DistributionUpdater:
                 manager=manager, now=now,
                 heartbeat_file=self.heartbeat_file,
                 health_timeout_seconds=self.health_timeout_seconds,
-                stop_timeout_seconds=self.stop_timeout_seconds)
+                stop_timeout_seconds=self.stop_timeout_seconds,
+                journal_file=self.journal_file,
+                backup_dir=self.backup_dir)
         except Exception as exc:  # noqa: BLE001 - 監督を殺さない境界
             # 適用例外（設置先書込不可・ディスク不足等）で監督入口
             # ごと落とすと、systemd再起動のたびに同じ適用を再試行
@@ -369,6 +397,7 @@ def updater_from_env(service: ServiceProcess, install_dir: str, *,
                      heartbeat_file: str = "",
                      health_timeout_seconds: float = DEFAULT_HEALTH_TIMEOUT_SECONDS,
                      stop_timeout_seconds: float = 10.0,
+                     journal_file: str = "", backup_dir: str = "",
                      log=None) -> DistributionUpdater | None:
     """設定（引数優先・環境変数次点）から DistributionUpdater を作る。
 
@@ -414,7 +443,12 @@ def updater_from_env(service: ServiceProcess, install_dir: str, *,
         current_version_fallback=fallback,
         heartbeat_file=heartbeat_file,
         health_timeout_seconds=health_timeout_seconds,
-        stop_timeout_seconds=stop_timeout_seconds, log=log)
+        stop_timeout_seconds=stop_timeout_seconds,
+        journal_file=pick(journal_file,
+                          "AI_RESIDENT_UPDATE_JOURNAL_FILE"),
+        backup_dir=pick(backup_dir,
+                        "AI_RESIDENT_UPDATE_BACKUP_DIR"),
+        log=log)
 
 
 __all__ = [

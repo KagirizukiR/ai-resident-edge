@@ -184,6 +184,7 @@ from edge.rest_polling import (PROVISIONAL, PROVISIONAL_DECISION,
                                RestEgressTransport, RestPollingConfig,
                                RestPollingIngestor, RestSessionGate)
 from edge.egress import Egress
+import edge.manual_notify as manual_notify
 from edge.guard import Guard
 from edge.memory import MEMORY_KIND_VOICE_TRANSCRIPT, MemoryStore
 from edge.observe import HeartbeatSender
@@ -1197,6 +1198,14 @@ class EdgeService:
         # へ預ける。記録可否はCore側単一設定が決める。
         self.escalation_reporter = EdgeEscalationReporter(
             self.ack_outbox.enqueue_edge_escalation)
+        # manual_required通知保留（第319波）。監督・回復入口が
+        # 残した最小payload保留を、起動・稼働時に既存Edge事象
+        # 報告へ預ける。置き場は監督がenvで明示し、無ければ
+        # ジャーナルenv／cwd基準の既定を使う。
+        self._manual_notify_path = manual_notify.notification_path(
+            ".")
+        self._manual_notify_flush_failures = 0
+        self._manual_notify_flushed = 0
         # dead letter整理経路（第274波）。pending墓標・整理監査は
         # 同一DBの専用テーブル、整理操作はdead_letter_ops経由
         # （運用者明示操作は整理CLI tools.dead_letter_ops）。
@@ -1569,6 +1578,13 @@ class EdgeService:
             "decision_ledger_failures":
                 self.decision_ledger_failures,
             "edge_escalation": self.escalation_reporter.status(),
+            # manual_required通知保留（第319波）。heldは未送出
+            # 保留件数であり、送出済みと偽らない。
+            "manual_notification": {
+                **manual_notify.status(self._manual_notify_path),
+                "flushed_total": self._manual_notify_flushed,
+                "flush_failures":
+                    self._manual_notify_flush_failures},
             # dead letter滞留要約（種別・件数・最古時刻・理由
             # コードのみ。本文・宛先・対象キーは含めない）。
             "dead_letter": self.dead_letter_ops.summary(time.time()),
@@ -2500,6 +2516,17 @@ class EdgeService:
         観測失敗でheartbeat周期は止めない。
         """
         reporter = self.escalation_reporter
+        # manual_required通知保留の送出（第319波）。失敗しても
+        # 保留に残り次周期で再試行する。常駐周期は止めない。
+        try:
+            flushed = manual_notify.flush_pending(
+                self._manual_notify_path,
+                self.ack_outbox.enqueue_edge_escalation, now)
+            self._manual_notify_flushed += flushed["flushed"]
+            if flushed["failed"]:
+                self._manual_notify_flush_failures += 1
+        except Exception:
+            self._manual_notify_flush_failures += 1
         try:
             failures = self.heartbeat_sender.status()[
                 "consecutive_failures"]

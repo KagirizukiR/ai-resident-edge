@@ -9,10 +9,15 @@ edge.update.UpdateManager（公開鍵のみ）に委ね、署名関数は import
 1. tenantがカナリア集合に無ければ何も触らず拒否する。
 2. UpdateManager.stage() で署名・期限・版・ハッシュを検証する。
 3. 対象ファイルの現状（存在有無と内容）と版マーカーを退避する。
-4. 新ファイルを一時ファイル経由で原子的に置き換える。
-5. health_check() が偽・例外なら退避から完全復旧し、
+4. 旧一式スナップショットと適用中ジャーナルを永続化する
+   （edge.update_journal。途中死しても次回起動時に旧/新どちらか
+   一方へ確定できる。未確定ジャーナル残存時は上書きせず拒否）。
+5. 新ファイルを一時ファイル経由で原子的に置き換える。
+6. health_check() が偽・例外なら退避から完全復旧し、
    confirm_applied(False) のロールバック判定を返す。
-6. healthが通れば confirm_applied(True) で版を確定する。
+7. healthが通れば confirm_applied(True) で版を確定する。
+   確定結果はジャーナルへも記録する（記録失敗時は結果へ
+   journal_settle_error を載せ、次回起動時回復で確定させる）。
 """
 from __future__ import annotations
 
@@ -23,6 +28,8 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 
 from .update import UpdateManager
+from .update_journal import (JournalError, begin_update, journal_paths,
+                             reserved_package_paths, settle_journal)
 
 
 VERSION_MARKER = "VERSION"
@@ -97,16 +104,25 @@ def apply_package(install_dir: str, *, tenant_id: str,
                   canary_tenants: Iterable[str], manifest: dict,
                   files: dict[str, bytes],
                   manager: UpdateManager, now: float,
-                  health_check: Callable[[], bool]) -> dict:
+                  health_check: Callable[[], bool],
+                  journal_file: str = "",
+                  backup_dir: str = "") -> dict:
     """カナリアtenantへだけ署名付きパッケージを実適用する。
 
     戻り値 action: applied / rollback / refused。refusedとrollbackでは
     対象ファイルと版マーカーが適用前の状態へ完全に戻る（refusedでは
-    最初から触らない）。
+    最初から触らない）。適用開始前に途中死ジャーナルと旧一式
+    スナップショットを永続化し、確定結果をジャーナルへ記録する。
     """
     root = Path(install_dir).expanduser()
     if tenant_id not in set(canary_tenants):
         return {"action": "refused", "reason": "not_canary",
+                "tenant_id": tenant_id,
+                "version": manager.current_version}
+    reserved = reserved_package_paths(files)
+    if reserved:
+        return {"action": "refused",
+                "reason": f"reserved_package_path:{reserved[0]}",
                 "tenant_id": tenant_id,
                 "version": manager.current_version}
     verdict = manager.stage(manifest, files, now)
@@ -116,6 +132,21 @@ def apply_package(install_dir: str, *, tenant_id: str,
                 "version": manager.current_version}
     names = list(files) + [VERSION_MARKER]
     before = _snapshot(root, names)
+    journal_path, backup_path = journal_paths(
+        install_dir, journal_file, backup_dir)
+    try:
+        journal = begin_update(
+            install_dir, journal_file=str(journal_path),
+            backup_dir=str(backup_path),
+            from_version=manager.current_version,
+            to_version=str(manifest["version"]),
+            tenant_id=tenant_id, manifest=manifest, files=files)
+    except JournalError as exc:
+        # 未確定ジャーナル残存・復旧材料を作れない場合は、設置
+        # ファイルへ触れる前に拒否する（回復材料を潰さない）。
+        return {"action": "refused", "reason": exc.reason,
+                "tenant_id": tenant_id,
+                "version": manager.current_version}
     try:
         for name, content in files.items():
             _atomic_write(root / _safe_relpath(name), bytes(content))
@@ -132,14 +163,33 @@ def apply_package(install_dir: str, *, tenant_id: str,
     if not healthy:
         _restore_snapshot(root, before)
         decision = manager.confirm_applied(False)
-        return {"action": "rollback", "tenant_id": tenant_id,
-                "version": decision["version"],
-                "rejected_version": decision.get("rejected_version"),
-                "reason": decision.get("reason", "health_check_failed")}
+        result = {"action": "rollback", "tenant_id": tenant_id,
+                  "version": decision["version"],
+                  "rejected_version": decision.get("rejected_version"),
+                  "reason": decision.get("reason",
+                                         "health_check_failed")}
+        return _settle(journal_path, journal, "rolled_back_old",
+                       result)
     decision = manager.confirm_applied(True)
-    return {"action": "applied", "tenant_id": tenant_id,
-            "version": decision["version"],
-            "previous_version": decision.get("previous_version")}
+    result = {"action": "applied", "tenant_id": tenant_id,
+              "version": decision["version"],
+              "previous_version": decision.get("previous_version")}
+    return _settle(journal_path, journal, "confirmed_new", result)
+
+
+def _settle(journal_path: Path, journal: dict, phase: str,
+            result: dict) -> dict:
+    """確定をジャーナルへ記録する。失敗しても適用結果は変えず、
+    未確定ジャーナルを残して次回起動時回復で確定させる。"""
+    try:
+        settle_journal(journal_path, journal, phase,
+                       outcome=result["action"])
+        result["journal_phase"] = phase
+    except OSError as exc:
+        result["journal_phase"] = "applying"
+        result["journal_settle_error"] = type(exc).__name__
+    result["journal_file"] = str(journal_path)
+    return result
 
 
 __all__ = ["VERSION_MARKER", "apply_package", "load_package",
