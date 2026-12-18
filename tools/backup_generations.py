@@ -16,6 +16,20 @@
 - backup.db.enc は ChaCha20-Poly1305（RFC 8439）AEAD暗号文＋
   16バイト認証タグ。AADに label と世代IDを束ね、世代の差し替え・
   改竄・鍵違いは復号時に必ず検出して復元を拒否する。
+- 暗号化・復号は STREAM_CHUNK_BYTES 単位のストリーミングで、
+  平文・暗号文・MAC入力を全量メモリ保持しない（ピークはDBサイズ
+  に比例せず、チャンク数個分に収まる）。認証はチャンクごとの
+  タグではなく、従来どおり全体に対する単一Poly1305タグを
+  ストリーミング計算する。タグはAAD・暗号文全体（順序込み）・
+  両長を束ねるため、改竄・入替・切断・末尾追加の検知強度は
+  全量保持時と同一である。復元は先に暗号文全体のタグと
+  sha256をストリーミング検証し、通った場合だけ復号する
+  （未認証平文をファイルへ書かない）。
+- 保管形式は版1のまま不変である（manifestの format_version=1、
+  暗号文レイアウト・AAD・タグ位置すべて従来同一）。したがって
+  旧版で取得した世代を本版で復元でき、本版で取得した世代も
+  旧版で復元できる（更新失敗時のロールバック復元を壊さない）。
+  未知の format_version は推測復号せず明示的に拒否する。
 - 暗号鍵は env:NAME 参照（またはCLIの --key-env NAME）からだけ
   読む。値は 64桁hex または base64 の32バイト。実値はログ・
   manifest・例外メッセージへ出さない。
@@ -50,6 +64,10 @@ from shared.storage import backup_db, restore_db
 
 FORMAT_VERSION = 1
 DEFAULT_MAX_GENERATIONS = 7
+# ストリーミング暗号化/復号のチャンク幅。メモリピークはこの数倍に
+# 収まりDBサイズに比例しない。64の倍数にしてChaCha20ブロック境界と
+# 揃える（末尾チャンクだけが短くなりうる）。
+STREAM_CHUNK_BYTES = 256 * 1024
 _LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _GEN_RE = re.compile(r"^gen-(\d{6})-(\d{8}T\d{6})$")
 
@@ -91,66 +109,271 @@ def _chacha20_block(key: bytes, counter: int, nonce: bytes) -> bytes:
                   for w, s in zip(working, state)])
 
 
+class _ChaCha20Stream:
+    """ChaCha20キーストリームをチャンク単位で供給するXOR器。
+
+    チャンク境界が64バイトブロック境界と一致しなくても、余った
+    キーストリームを持ち越して従来の一括XORと同一結果を返す。
+    保持するのは最大1チャンク＋63バイトだけである。
+    """
+
+    def __init__(self, key: bytes, nonce: bytes,
+                 initial_counter: int) -> None:
+        self._key = key
+        self._nonce = nonce
+        self._counter = initial_counter
+        self._leftover = b""
+
+    def xor(self, data: bytes) -> bytes:
+        if not data:
+            return b""
+        if len(data) <= len(self._leftover):
+            keystream = self._leftover[:len(data)]
+            self._leftover = self._leftover[len(data):]
+        else:
+            need = len(data) - len(self._leftover)
+            blocks = (need + 63) // 64
+            generated = b"".join(
+                _chacha20_block(self._key, self._counter + i,
+                                self._nonce)
+                for i in range(blocks))
+            self._counter += blocks
+            keystream = self._leftover + generated[:need]
+            self._leftover = generated[need:]
+        # バイト単位ループではなく大きな整数のXORで処理する。
+        return (int.from_bytes(data, "little")
+                ^ int.from_bytes(keystream, "little")) \
+            .to_bytes(len(data), "little")
+
+
 def _chacha20_xor(key: bytes, nonce: bytes, initial_counter: int,
                   data: bytes) -> bytes:
-    out = bytearray(len(data))
-    counter = initial_counter
-    for offset in range(0, len(data), 64):
-        block = _chacha20_block(key, counter, nonce)
-        chunk = data[offset:offset + 64]
-        for i, byte in enumerate(chunk):
-            out[offset + i] = byte ^ block[i]
-        counter += 1
-    return bytes(out)
+    return _ChaCha20Stream(key, nonce, initial_counter).xor(data)
+
+
+class _Poly1305Mac:
+    """Poly1305を任意のチャンク分割で更新できる増分MAC。
+
+    16バイト未満の端数だけを持ち越し、全量入力に対する一括計算と
+    同一タグを返す（末尾の短いブロックの扱いも従来どおり）。
+    """
+
+    def __init__(self, key32: bytes) -> None:
+        self._r = int.from_bytes(key32[:16], "little") \
+            & 0x0ffffffc0ffffffc0ffffffc0fffffff
+        self._s = int.from_bytes(key32[16:], "little")
+        self._acc = 0
+        self._tail = b""
+        self._finalized = False
+
+    def update(self, data: bytes) -> None:
+        if self._finalized:
+            raise ValueError("poly1305 already finalized")
+        if not data:
+            return
+        buf = self._tail + data if self._tail else data
+        full = len(buf) - (len(buf) % 16)
+        acc, r = self._acc, self._r
+        prime = (1 << 130) - 5
+        for offset in range(0, full, 16):
+            n = int.from_bytes(buf[offset:offset + 16], "little") \
+                + (1 << 128)
+            acc = ((acc + n) * r) % prime
+        self._acc = acc
+        self._tail = bytes(buf[full:])
+
+    def final(self) -> bytes:
+        if self._finalized:
+            raise ValueError("poly1305 already finalized")
+        self._finalized = True
+        acc = self._acc
+        if self._tail:
+            n = int.from_bytes(self._tail, "little") \
+                + (1 << (8 * len(self._tail)))
+            acc = ((acc + n) * self._r) % ((1 << 130) - 5)
+            self._tail = b""
+        return ((acc + self._s) % (1 << 128)).to_bytes(16, "little")
 
 
 def _poly1305_mac(key32: bytes, data: bytes) -> bytes:
-    r = int.from_bytes(key32[:16], "little") & 0x0ffffffc0ffffffc0ffffffc0fffffff
-    s = int.from_bytes(key32[16:], "little")
-    prime = (1 << 130) - 5
-    acc = 0
-    for offset in range(0, len(data), 16):
-        chunk = data[offset:offset + 16]
-        n = int.from_bytes(chunk, "little") + (1 << (8 * len(chunk)))
-        acc = ((acc + n) * r) % prime
-    return ((acc + s) % (1 << 128)).to_bytes(16, "little")
+    mac = _Poly1305Mac(key32)
+    mac.update(data)
+    return mac.final()
+
+
+def _pad16_len(length: int) -> bytes:
+    remainder = length % 16
+    return b"" if remainder == 0 else b"\x00" * (16 - remainder)
 
 
 def _pad16(data: bytes) -> bytes:
-    remainder = len(data) % 16
-    return b"" if remainder == 0 else b"\x00" * (16 - remainder)
+    return _pad16_len(len(data))
+
+
+def _check_key_nonce(key: bytes, nonce: bytes) -> None:
+    if len(key) != 32 or len(nonce) != 12:
+        raise ValueError("key must be 32 bytes and nonce 12 bytes")
+
+
+def _mac_start(key: bytes, nonce: bytes, aad: bytes) -> _Poly1305Mac:
+    """RFC 8439のMAC入力先頭（AAD＋パディング）まで進めたMACを返す。
+
+    以降は暗号文を順に update し、_mac_finish で暗号文パディングと
+    両長を束ねる。入力バイト列は一括計算時と完全に同一である。
+    """
+    one_time_key = _chacha20_block(key, 0, nonce)[:32]
+    mac = _Poly1305Mac(one_time_key)
+    mac.update(aad)
+    mac.update(_pad16(aad))
+    return mac
+
+
+def _mac_finish(mac: _Poly1305Mac, aad_len: int,
+                ciphertext_len: int) -> bytes:
+    mac.update(_pad16_len(ciphertext_len))
+    mac.update(struct.pack("<Q", aad_len))
+    mac.update(struct.pack("<Q", ciphertext_len))
+    return mac.final()
 
 
 def aead_encrypt(key: bytes, nonce: bytes, plaintext: bytes,
                  aad: bytes) -> bytes:
-    """ChaCha20-Poly1305暗号化。戻り値は暗号文＋16バイトタグ。"""
-    if len(key) != 32 or len(nonce) != 12:
-        raise ValueError("key must be 32 bytes and nonce 12 bytes")
-    one_time_key = _chacha20_block(key, 0, nonce)[:32]
+    """ChaCha20-Poly1305暗号化。戻り値は暗号文＋16バイトタグ。
+
+    一括APIは互換・小データ用に残す。バックアップ経路は下の
+    ファイルストリーミング関数を使い、全量を保持しない。
+    """
+    _check_key_nonce(key, nonce)
     ciphertext = _chacha20_xor(key, nonce, 1, plaintext)
-    mac_data = (aad + _pad16(aad) + ciphertext + _pad16(ciphertext)
-                + struct.pack("<Q", len(aad))
-                + struct.pack("<Q", len(ciphertext)))
-    return ciphertext + _poly1305_mac(one_time_key, mac_data)
+    mac = _mac_start(key, nonce, aad)
+    mac.update(ciphertext)
+    return ciphertext + _mac_finish(mac, len(aad), len(ciphertext))
 
 
 def aead_decrypt(key: bytes, nonce: bytes, sealed: bytes,
                  aad: bytes) -> bytes:
     """タグ検証を通った場合だけ平文を返す。失敗はValueError。"""
-    if len(key) != 32 or len(nonce) != 12:
-        raise ValueError("key must be 32 bytes and nonce 12 bytes")
+    _check_key_nonce(key, nonce)
     if len(sealed) < 16:
         raise ValueError("sealed data too short")
     ciphertext, tag = sealed[:-16], sealed[-16:]
-    one_time_key = _chacha20_block(key, 0, nonce)[:32]
-    mac_data = (aad + _pad16(aad) + ciphertext + _pad16(ciphertext)
-                + struct.pack("<Q", len(aad))
-                + struct.pack("<Q", len(ciphertext)))
-    expected = _poly1305_mac(one_time_key, mac_data)
+    mac = _mac_start(key, nonce, aad)
+    mac.update(ciphertext)
+    expected = _mac_finish(mac, len(aad), len(ciphertext))
     if not hmac.compare_digest(expected, tag):
         raise ValueError(
             "backup authentication failed (wrong key or tampered data)")
     return _chacha20_xor(key, nonce, 1, ciphertext)
+
+
+# ------------------------------------------------- ファイルストリーミング
+def _encrypt_file(key: bytes, nonce: bytes, aad: bytes,
+                  src_path: Path, dst_path: Path) -> dict:
+    """平文ファイルをチャンク単位で暗号化し、hashとバイト数を返す。
+
+    出力は暗号文＋16バイトタグで従来形式と同一。平文・暗号文とも
+    1チャンク分しか保持しない。
+    """
+    _check_key_nonce(key, nonce)
+    stream = _ChaCha20Stream(key, nonce, 1)
+    mac = _mac_start(key, nonce, aad)
+    plain_sha = hashlib.sha256()
+    cipher_sha = hashlib.sha256()
+    plain_bytes = 0
+    fd = os.open(dst_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as dst, open(src_path, "rb") as src:
+            while True:
+                chunk = src.read(STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                plain_sha.update(chunk)
+                plain_bytes += len(chunk)
+                ciphertext = stream.xor(chunk)
+                mac.update(ciphertext)
+                cipher_sha.update(ciphertext)
+                dst.write(ciphertext)
+            tag = _mac_finish(mac, len(aad), plain_bytes)
+            cipher_sha.update(tag)
+            dst.write(tag)
+    except Exception:
+        dst_path.unlink(missing_ok=True)
+        raise
+    return {"plaintext_sha256": plain_sha.hexdigest(),
+            "plaintext_bytes": plain_bytes,
+            "ciphertext_sha256": cipher_sha.hexdigest(),
+            "ciphertext_bytes": plain_bytes + 16}
+
+
+def _verify_sealed_file(key: bytes, nonce: bytes, aad: bytes,
+                        sealed_path: Path,
+                        expected_ciphertext_sha256: str | None) -> int:
+    """暗号文全体のsha256と全体MACタグをストリーミング検証する。
+
+    復号より先に呼ぶこと。検証を通るまで平文は一切生成しない。
+    戻り値はタグを除く暗号文バイト数。
+    """
+    _check_key_nonce(key, nonce)
+    sealed_bytes = sealed_path.stat().st_size
+    if sealed_bytes < 16:
+        raise ValueError("sealed data too short")
+    ciphertext_bytes = sealed_bytes - 16
+    mac = _mac_start(key, nonce, aad)
+    cipher_sha = hashlib.sha256()
+    remaining = ciphertext_bytes
+    with open(sealed_path, "rb") as src:
+        while remaining > 0:
+            chunk = src.read(min(STREAM_CHUNK_BYTES, remaining))
+            if not chunk:
+                raise ValueError("sealed data truncated")
+            mac.update(chunk)
+            cipher_sha.update(chunk)
+            remaining -= len(chunk)
+        tag = src.read(16)
+        if len(tag) != 16:
+            raise ValueError("sealed data truncated")
+        cipher_sha.update(tag)
+    if expected_ciphertext_sha256 is not None \
+            and cipher_sha.hexdigest() != expected_ciphertext_sha256:
+        raise ValueError(
+            "backup ciphertext sha256 mismatch (tampered data)")
+    expected_tag = _mac_finish(mac, len(aad), ciphertext_bytes)
+    if not hmac.compare_digest(expected_tag, tag):
+        raise ValueError(
+            "backup authentication failed (wrong key or tampered data)")
+    return ciphertext_bytes
+
+
+def _decrypt_file(key: bytes, nonce: bytes, aad: bytes,
+                  sealed_path: Path, dst_path: Path,
+                  ciphertext_bytes: int) -> dict:
+    """検証済み暗号文（タグ除く先頭 ciphertext_bytes）を復号する。
+
+    _verify_sealed_file を通った後にだけ呼ぶこと。平文は
+    チャンク単位で書き、hashとバイト数を返す。
+    """
+    _check_key_nonce(key, nonce)
+    stream = _ChaCha20Stream(key, nonce, 1)
+    plain_sha = hashlib.sha256()
+    plain_bytes = 0
+    remaining = ciphertext_bytes
+    fd = os.open(dst_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as dst, open(sealed_path, "rb") as src:
+            while remaining > 0:
+                chunk = src.read(min(STREAM_CHUNK_BYTES, remaining))
+                if not chunk:
+                    raise ValueError("sealed data truncated")
+                plaintext = stream.xor(chunk)
+                plain_sha.update(plaintext)
+                plain_bytes += len(plaintext)
+                dst.write(plaintext)
+                remaining -= len(chunk)
+    except Exception:
+        dst_path.unlink(missing_ok=True)
+        raise
+    return {"plaintext_sha256": plain_sha.hexdigest(),
+            "plaintext_bytes": plain_bytes}
 
 
 # ------------------------------------------------------------------ 鍵
@@ -281,11 +504,11 @@ class BackupGenerations:
             dir=str(label_dir), prefix=".staging-"))
         try:
             backup_db(db_path, plain_tmp)
-            plaintext = Path(plain_tmp).read_bytes()
             nonce = os.urandom(12)
-            sealed = aead_encrypt(
-                self._key, nonce, plaintext,
-                _aad(label, generation_id))
+            os.chmod(staging, 0o700)
+            sealed_info = _encrypt_file(
+                self._key, nonce, _aad(label, generation_id),
+                Path(plain_tmp), staging / "backup.db.enc")
             manifest = {
                 "format_version": FORMAT_VERSION,
                 "label": label,
@@ -294,15 +517,8 @@ class BackupGenerations:
                 "created_at": created_at,
                 "cipher": "chacha20-poly1305",
                 "nonce_hex": nonce.hex(),
-                "plaintext_sha256":
-                    hashlib.sha256(plaintext).hexdigest(),
-                "plaintext_bytes": len(plaintext),
-                "ciphertext_sha256":
-                    hashlib.sha256(sealed).hexdigest(),
-                "ciphertext_bytes": len(sealed),
+                **sealed_info,
             }
-            os.chmod(staging, 0o700)
-            _write_private(staging / "backup.db.enc", sealed)
             _write_private(
                 staging / "manifest.json",
                 (json.dumps(manifest, ensure_ascii=False, indent=2,
@@ -352,25 +568,33 @@ class BackupGenerations:
         gen_dir = self._label_dir(label) / generation_id
         manifest = json.loads(
             (gen_dir / "manifest.json").read_text(encoding="utf-8"))
-        sealed = (gen_dir / "backup.db.enc").read_bytes()
-        if hashlib.sha256(sealed).hexdigest() \
-                != manifest.get("ciphertext_sha256"):
+        if manifest.get("format_version") != FORMAT_VERSION:
             raise ValueError(
-                "backup ciphertext sha256 mismatch (tampered data)")
-        plaintext = aead_decrypt(
-            self._key, bytes.fromhex(str(manifest["nonce_hex"])),
-            sealed, _aad(label, generation_id))
-        if hashlib.sha256(plaintext).hexdigest() \
-                != manifest.get("plaintext_sha256"):
-            raise ValueError("backup plaintext sha256 mismatch")
+                "unsupported backup format_version: "
+                f"{manifest.get('format_version')!r}")
+        nonce = bytes.fromhex(str(manifest["nonce_hex"]))
+        aad = _aad(label, generation_id)
+        sealed_path = gen_dir / "backup.db.enc"
+        # まず全体MAC＋暗号文sha256を検証し、通った場合だけ復号する。
+        # 未認証平文をファイルへ書かず、失敗時は既存DBに触らない。
+        ciphertext_bytes = _verify_sealed_file(
+            self._key, nonce, aad, sealed_path,
+            manifest.get("ciphertext_sha256"))
         target = Path(db_path).expanduser()
         target.parent.mkdir(parents=True, exist_ok=True)
         fd, plain_tmp = tempfile.mkstemp(
             dir=str(target.parent), suffix=".restore.tmp")
+        os.close(fd)
         try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(plaintext)
             os.chmod(plain_tmp, 0o600)
+            plain_info = _decrypt_file(
+                self._key, nonce, aad, sealed_path, Path(plain_tmp),
+                ciphertext_bytes)
+            if plain_info["plaintext_sha256"] \
+                    != manifest.get("plaintext_sha256") \
+                    or plain_info["plaintext_bytes"] \
+                    != manifest.get("plaintext_bytes"):
+                raise ValueError("backup plaintext sha256 mismatch")
             restore_db(plain_tmp, str(target))
         finally:
             Path(plain_tmp).unlink(missing_ok=True)
