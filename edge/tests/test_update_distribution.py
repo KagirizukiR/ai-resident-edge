@@ -53,7 +53,8 @@ class TestUpdateDistribution(unittest.TestCase):
             [sys.executable, str(install / "app.py"), heartbeat],
             log=lambda _payload: None)
         service.start()
-        self.assertTrue(service.wait_healthy(heartbeat, 5.0))
+        # health期限は本番既定（正本120秒）で検証する（C264/C266）。
+        self.assertTrue(service.wait_healthy(heartbeat))
         return root, install, heartbeat, service
 
     def _updater(self, root, install, heartbeat, service, source_dir,
@@ -65,7 +66,7 @@ class TestUpdateDistribution(unittest.TestCase):
                                         **source_kwargs),
             staging_dir=str(root / "staging"), tenant_id=tenant,
             canary_tenants=list(canary), verify_public_key=public_key,
-            heartbeat_file=heartbeat, health_timeout_seconds=5.0,
+            heartbeat_file=heartbeat,
             stop_timeout_seconds=5.0, log=lambda _payload: None)
 
     def _publish(self, source_dir: Path, version="1.1.0",
@@ -264,7 +265,6 @@ class TestUpdateDistribution(unittest.TestCase):
                             encode_key(PUBLIC_KEY),
                     },
                     heartbeat_file=heartbeat,
-                    health_timeout_seconds=5.0,
                     stop_timeout_seconds=5.0,
                     log=lambda _payload: None)
                 self.assertIsNotNone(updater)
@@ -323,7 +323,6 @@ class TestFetchFailureKeepsSupervising(unittest.TestCase):
                     canary_tenants=["tenant-canary"],
                     verify_public_key=PUBLIC_KEY,
                     heartbeat_file=heartbeat,
-                    health_timeout_seconds=5.0,
                     stop_timeout_seconds=5.0,
                     log=lambda _payload: None)
                 pid = service.pid

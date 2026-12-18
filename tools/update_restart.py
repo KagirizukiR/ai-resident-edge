@@ -167,12 +167,20 @@ class ServiceProcess:
                    "at": time.time()})
         return proc.returncode
 
-    def wait_healthy(self, heartbeat_file: str = "",
-                     timeout_seconds: float = 15.0) -> bool:
+    def wait_healthy(
+            self, heartbeat_file: str = "",
+            timeout_seconds: float = DEFAULT_HEALTH_TIMEOUT_SECONDS,
+    ) -> bool:
         """子プロセス生存＋heartbeat（pid一致・起動後）を待つ。
 
         heartbeat_file が空なら、猶予時間の間プロセスが生きている
         ことだけを確認する。途中でexitしたら即座に偽を返す。
+        期限はポーリング上限であり既定は正本
+        DEFAULT_HEALTH_TIMEOUT_SECONDS（120秒）。条件成立で即座に
+        真、子exitで即座に偽を返すため、期限を延ばしても正常系・
+        真の起動失敗検出は遅くならない。短い固定期限を別に置くと
+        負荷下の遅い起動をhealth失敗と誤判定する（C264真因）ため、
+        呼び出し側も含め数値リテラルで上書きしない。
         """
         deadline = time.time() + timeout_seconds
         grace_until = min(deadline, self.started_at + 0.5)

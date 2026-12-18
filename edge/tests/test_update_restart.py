@@ -53,7 +53,9 @@ class TestUpdateRestart(unittest.TestCase):
             [sys.executable, str(root / "app.py"), heartbeat],
             log=lambda _payload: None)
         service.start()
-        self.assertTrue(service.wait_healthy(heartbeat, 5.0))
+        # health期限は本番既定（正本120秒）で検証する。短い固定
+        # 期限は負荷下で遅い起動を誤判定しフレーク化する（C264）。
+        self.assertTrue(service.wait_healthy(heartbeat))
         return root, heartbeat, service
 
     def _apply(self, root, heartbeat, service, app_v2: bytes,
@@ -66,7 +68,7 @@ class TestUpdateRestart(unittest.TestCase):
             service, str(root), tenant_id=tenant,
             canary_tenants=["tenant-canary"], manifest=manifest,
             files=files, manager=manager, now=NOW,
-            heartbeat_file=heartbeat, health_timeout_seconds=5.0,
+            heartbeat_file=heartbeat,
             stop_timeout_seconds=5.0)
         return result, manager
 
@@ -159,7 +161,6 @@ class TestUpdateRestart(unittest.TestCase):
                     canary_tenants=["tenant-canary"], manifest=manifest,
                     files=files, manager=manager, now=NOW,
                     heartbeat_file=heartbeat,
-                    health_timeout_seconds=5.0,
                     stop_timeout_seconds=5.0)
                 self.assertEqual(result["action"], "refused", result)
                 self.assertFalse(result["child_touched"])
@@ -279,6 +280,17 @@ class TestHealthTimeoutDefault(unittest.TestCase):
             default = inspect.signature(fn).parameters[
                 "health_timeout_seconds"].default
             self.assertEqual(default, 120.0, fn)
+
+    def test_wait_healthy_default_is_canonical(self):
+        # C266: wait_healthy単体の既定引数15秒が同型残存だった。
+        # 本番呼び出しは全て明示期限のため実害は無かったが、既定で
+        # 呼ぶ経路が増えた瞬間にC264と同型の誤判定になるため、
+        # 正本参照であることを固定する。
+        default = inspect.signature(
+            ServiceProcess.wait_healthy).parameters[
+                "timeout_seconds"].default
+        self.assertEqual(default, DEFAULT_HEALTH_TIMEOUT_SECONDS)
+        self.assertEqual(default, 120.0)
 
     def test_unit_template_and_docs_state_120_and_uninstall(self):
         root = Path(__file__).resolve().parents[2]
