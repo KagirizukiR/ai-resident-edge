@@ -105,9 +105,12 @@ def offline_preflight(config: dict,
         # 判断10未承認の暫定経路。Gateway 1周では必ず無効にする
         # （有効だとGateway text取り込みが止まり二重化防止が働く）。
         "rest_polling_disabled": not bool(polling_cfg.get("enabled")),
+        # shadowは影武者入口（integration.shadow_round）の正規mode。
+        # 既知modeとして認めるが、ready_for_liveは下のとおり
+        # discordの時だけであり、影武者設定で実投稿1周は開かない。
         "egress_mode_known": str(
             egress_cfg.get("mode", "discord")).strip().lower()
-        in ("discord", "mock"),
+        in ("discord", "mock", "shadow"),
     }
     warnings = []
     if not adult_role_id:

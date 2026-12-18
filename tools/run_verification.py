@@ -14,6 +14,18 @@
       --confirm-live-probe
       # トークン格納直後の実接続1周: preflight→同意ロール確認→
       # text固定プローブ送受信→VC接続確認を1接続で通して切断する
+  python3 tools/run_verification.py shadow-round --config edge.toml \
+      --confirm-shadow
+      # 影武者開始（トークン格納後1コマンド）: Gateway受信のみ・
+      # 生成はmock既定・投稿/DM/ロール/VCなし・既定7日で自動停止。
+      # 設定は edge.egress.mode = "shadow" が必須。
+  python3 tools/run_verification.py shadow-round --config edge.toml \
+      --synthetic-events events.jsonl
+      # 無接続の合成1周（候補抽出→判定→生成→sink→台帳の実測用）
+  python3 tools/run_verification.py shadow-report --config edge.toml \
+      --day 0   # 運用日の日次集計を台帳へ記録
+  python3 tools/run_verification.py shadow-gate --config edge.toml
+      # 7日判定（満了・日次報告・安全違反・暴走・検知遅れ）
   python3 tools/run_verification.py consent grant --config edge.toml \\
       --user-id <DiscordユーザーID>
   python3 tools/run_verification.py consent revoke --config edge.toml \\
@@ -45,6 +57,9 @@ from edge.retention import RetentionSweeper
 from edge.voice import VOICE_CONSENT_SCOPE
 from integration.live_preflight import (live_round, offline_preflight,
                                         online_preflight)
+from integration.shadow_round import (shadow_daily_report, shadow_gate,
+                                      shadow_offline_preflight,
+                                      shadow_round)
 from integration.verification_runner import (TRANSCRIPTS_FILENAME,
                                              TranscriptSink,
                                              VerificationConfig,
@@ -165,6 +180,31 @@ def main(argv: list[str] | None = None) -> int:
                               default=30.0)
     round_parser.add_argument("--receive-timeout-seconds", type=float,
                               default=30.0)
+    shadow_parser = sub.add_parser(
+        "shadow-round",
+        help="影武者1周/開始（投稿せず生成だけ記録。実開始は"
+             "--confirm-shadow必須・既定7日で自動停止、"
+             "--synthetic-eventsで無接続合成1周）")
+    shadow_parser.add_argument("--config", required=True)
+    shadow_parser.add_argument(
+        "--confirm-shadow", action="store_true",
+        help="実Gateway受信の影武者開始を明示確認する")
+    shadow_parser.add_argument(
+        "--duration-seconds", type=float, default=None,
+        help="影武者の稼働秒数（既定7日）")
+    shadow_parser.add_argument(
+        "--synthetic-events", default="",
+        help="合成イベントJSONL（1行1イベント）。指定時は無接続")
+    shadow_parser.add_argument(
+        "--preflight-only", action="store_true",
+        help="無接続preflightだけを表示する")
+    report_parser = sub.add_parser(
+        "shadow-report", help="影武者の運用日集計を台帳へ記録する")
+    report_parser.add_argument("--config", required=True)
+    report_parser.add_argument("--day", type=int, required=True)
+    gate_parser = sub.add_parser(
+        "shadow-gate", help="影武者7日判定を機械評価する")
+    gate_parser.add_argument("--config", required=True)
     consent_parser = sub.add_parser(
         "consent", help="VC同意の付与/撤回/照会（同意記録の正本へ書く）")
     consent_parser.add_argument("action",
@@ -202,6 +242,51 @@ def main(argv: list[str] | None = None) -> int:
                 text_channel_id=args.text_channel_id,
                 timeout_seconds=args.timeout_seconds,
                 receive_timeout_seconds=args.receive_timeout_seconds))
+            print(json.dumps(result, ensure_ascii=False))
+            return int(result["exit_code"])
+        if args.command == "shadow-round":
+            config = load_config(args.config)
+            if args.preflight_only:
+                result = shadow_offline_preflight(config)
+                print(json.dumps(result, ensure_ascii=False))
+                return 0 if result["ready_for_shadow"] else 2
+            synthetic = None
+            if args.synthetic_events:
+                synthetic = [
+                    json.loads(line) for line in
+                    Path(args.synthetic_events).read_text(
+                        encoding="utf-8").splitlines() if line.strip()]
+            kwargs = {}
+            if args.duration_seconds is not None:
+                if args.duration_seconds <= 0:
+                    parser.error("--duration-seconds must be positive")
+                kwargs["duration_seconds"] = args.duration_seconds
+
+            async def _shadow() -> int:
+                task = asyncio.ensure_future(shadow_round(
+                    config, confirm_shadow=args.confirm_shadow,
+                    synthetic_events=synthetic, **kwargs))
+                loop = asyncio.get_running_loop()
+                for sig in (signal.SIGTERM, signal.SIGINT):
+                    try:
+                        loop.add_signal_handler(sig, task.cancel)
+                    except NotImplementedError:  # pragma: no cover
+                        pass
+                try:
+                    result = await task
+                except asyncio.CancelledError:
+                    return 0
+                print(json.dumps(result, ensure_ascii=False))
+                return int(result["exit_code"])
+
+            return asyncio.run(_shadow())
+        if args.command == "shadow-report":
+            result = shadow_daily_report(
+                load_config(args.config), day=args.day)
+            print(json.dumps(result, ensure_ascii=False))
+            return int(result["exit_code"])
+        if args.command == "shadow-gate":
+            result = shadow_gate(load_config(args.config))
             print(json.dumps(result, ensure_ascii=False))
             return int(result["exit_code"])
         runner = _load_runner(args.config)
