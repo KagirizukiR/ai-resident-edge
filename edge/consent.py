@@ -7,7 +7,7 @@
          （at指定時はその時点で同意中だったかを履歴から判定する。
            区間開始前の同意を、後からの同意で遡って正当化しないため）
          / purge_expired(now, contract_ended_at, grace_seconds)
-         / delete_user(user_id) / count_user(user_id)
+         / delete_user(user_id) / count_user(user_id) / summary()
 """
 from __future__ import annotations
 
@@ -127,6 +127,21 @@ class ConsentStore:
                 "DELETE FROM consent WHERE user_id = ?", (user_id,))
             self._conn.commit()
             return cur.rowcount
+
+    def summary(self) -> dict:
+        """現在の同意状態の集計（件数のみ。user_id・scope名は出さない）。
+
+        (user, scope)ごとの最新記録で判定する。再起動後も台帳から
+        そのまま数えられるため、状態表示の現在値の正本になる。
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT action, COUNT(*) FROM consent WHERE id IN"
+                " (SELECT MAX(id) FROM consent GROUP BY user_id, scope)"
+                " GROUP BY action").fetchall()
+        counts = {str(a): int(n) for a, n in rows}
+        return {"current_granted": counts.get("grant", 0),
+                "current_revoked": counts.get("revoke", 0)}
 
     def count_user(self, user_id: str) -> int:
         with self._lock:

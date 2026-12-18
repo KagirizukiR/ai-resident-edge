@@ -94,8 +94,11 @@ outbox照合が通常配送と同じ正本で効く。ack/nackは通常経路と
 
 顧客向け状態表示（``edge.status``）は loopback 限定のローカル
 HTTP/JSON（GET /status.json）で、稼働状態・使用量（生成回数／
-文字起こし分、Coreの /v1/usage から取得）・上限残・kill switch
-状態を本文・秘密値・内部原価なしで返す。文字起こしは開始前に
+文字起こし分、Coreの /v1/usage から取得）・上限残と接近警告・
+停止状態（kill switch／Core緊急停止・契約状態）・heartbeat
+（Edge送信／Core受信）・同意の現在件数を本文・秘密値・内部原価・
+user_idなしで返す。Core緊急停止中も /v1/usage は本人確認のみで
+停止状態を返すため、表示は degraded でなく stopped になる。文字起こしは開始前に
 音声長（発話分数の上限）を推定分数として Core へ予約し、上限
 超過は開始前に拒否して音声を破棄する（Core到達不可時も上限を
 確認できないため隔離・破棄する fail-closed。音声を保持して
@@ -1807,6 +1810,7 @@ class EdgeService:
         flow_stats = self.consent_flow.stats() \
             if self.consent_flow is not None else {}
         counts = flow_stats.get("counts") or {}
+        consent_current = self.consent.summary()
         return build_customer_status_payload(
             tenant_id=self.tenant_id, at=at,
             operating={
@@ -1838,7 +1842,12 @@ class EdgeService:
                 "granted": counts.get("granted", 0),
                 "revoked": counts.get("revoked", 0),
                 "rejected_adult": counts.get("rejected_adult", 0),
+                "current_granted":
+                    consent_current["current_granted"],
+                "current_revoked":
+                    consent_current["current_revoked"],
             },
+            heartbeat_edge=self.heartbeat_sender.status(),
             delivery={
                 "adapter_pending": self.adapter.pending_count,
                 "ack_pending": self.ack_outbox.pending_count(),
