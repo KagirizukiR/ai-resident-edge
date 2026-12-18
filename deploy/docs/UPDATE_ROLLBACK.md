@@ -167,6 +167,29 @@ phase）は設置先直下 `.update-recovery-log.jsonl` へ記録される。
 ファイルの手作業置換で manual_required を解消しないこと
 （ジャーナル・VERSION・実ファイルの食い違いが増える）。
 
+## manual_required の通知接続
+
+発生・回復完了・保持整理は、最小payload（状態区分・版・時刻・
+診断参照hashだけ。本文・秘密値・実施者・理由は含めない）で
+設置先直下 `.update-notification-pending.jsonl` へ保留記録
+される。webhook宛先・署名秘密は顧客VMへ置かず、常駐子の
+次回起動・稼働時に既存のEdge事象報告経由でCoreの通知経路
+（webhook配送・第二連絡先routing）へ渡る。
+
+- 発生は重大通知として追跡され、未確認のまま段階が上がると
+  第一連絡先から第二連絡先へescalationする。回復完了で
+  追跡は止まり、完了の注意通知が出る。保持整理は注意通知
+  （集約digest）になる。
+- 同一状態の再記録は再通知間隔（既定3600秒、
+  `AI_RESIDENT_MANUAL_NOTIFY_INTERVAL_SECONDS` で変更可）の
+  間は抑制される。監督の再起動ループで通知は連打しない。
+- 保留件数は診断出力の `notification.held` と常駐状態表示の
+  `manual_notification.held` で確認できる。Core側で宛先が
+  未設定の間は配送されず held として保留・可視化される。
+- 継続中の即時検知はCore側heartbeat途絶通知が担い、本通知は
+  原因区分と回復・整理の帰属を運ぶ（子が起動できない間は
+  保留がEdge内に留まる）。
+
 ## スナップショット保持管理
 
 保持期間の既定は **30日**（`AI_RESIDENT_SNAPSHOT_RETENTION_DAYS`

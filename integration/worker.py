@@ -26,6 +26,7 @@ HTTPクライアントは client.http_client が持つ。サーバ側へ直接�
 from __future__ import annotations
 
 import json
+import re
 import threading
 from dataclasses import dataclass
 
@@ -43,6 +44,22 @@ from shared.wire import (DEAD_LETTER_AUDIT_ACK_STATUS,
 __all__ = ["AckFlushResult", "AckOutbox", "AckTransport",
            "EdgeEscalationReporter", "MockAckTransport",
            "PendingWorker"]
+
+
+_VERSION = re.compile(r"^[0-9A-Za-z][0-9A-Za-z.+\-]{0,31}$")
+_DIAGNOSIS_HASH = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _clean_version(value) -> str:
+    """版文字列の形式検証（第319波）。不正・自由文は落とす。"""
+    text = str(value or "").strip()
+    return text if _VERSION.match(text) else ""
+
+
+def _clean_diagnosis_hash(value) -> str:
+    """診断参照hashの形式検証（第319波）。64桁hex以外は落とす。"""
+    text = str(value or "").strip().lower()
+    return text if _DIAGNOSIS_HASH.match(text) else ""
 
 
 @dataclass(frozen=True)
@@ -130,7 +147,10 @@ class AckOutbox:
 
         request_id は "edge-escalation:<事象ID>" とし、配送ack・
         判断報告と主キーで衝突させない。metadata は kind / state /
-        reason_code / event_at だけへ絞る。列挙強制はCore記録
+        reason_code / event_at と、manual_required通知接続
+        （第319波）の最小追加分（from_version / to_version /
+        diagnosis_hash、形式検証を通った分だけ）へ絞る。
+        列挙強制はCore記録
         時点でも行う（ここでは値をそのまま運び、未知kindを
         黙って書き換えない）。記録するか否かはCore側の単一設定
         （core.shadow_probe.enabled）が決める。
@@ -141,6 +161,14 @@ class AckOutbox:
             "reason_code": str(metadata.get("reason_code", "") or ""),
             "event_at": float(metadata.get("event_at", 0.0)),
         }
+        # 追加分は値がある時だけ入れる（既存kindの4字段形を保つ）。
+        for key, cleaner in (("from_version", _clean_version),
+                             ("to_version", _clean_version),
+                             ("diagnosis_hash",
+                              _clean_diagnosis_hash)):
+            value = cleaner(metadata.get(key, ""))
+            if value:
+                clean[key] = value
         with self._lock:
             self._conn.execute(
                 "INSERT OR IGNORE INTO ack_outbox"

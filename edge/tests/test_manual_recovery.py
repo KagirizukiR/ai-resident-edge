@@ -146,8 +146,11 @@ class TestChoiceGate(ManualCase):
             after = self._tree(root)
             changed = {k for k in set(before) | set(after)
                        if before.get(k) != after.get(k)}
-            self.assertEqual(changed,
-                             {".update-recovery-log.jsonl"})
+            # 記録のみ: 回復ログと通知保留（第319波）だけが増える。
+            self.assertEqual(
+                changed,
+                {".update-recovery-log.jsonl",
+                 ".update-notification-pending.jsonl"})
             self.assertEqual(self._phase(root), "manual_required")
 
 

@@ -32,6 +32,10 @@
         --confirm cleanup_expired --actor <実施者> --reason <理由>
 
 選択・確認が無い実行は設置ファイルへ一切触れず非0終了する。
+発生・回復完了・保持整理は通知接続入口（edge.manual_notify、
+第319波）へ最小payload（状態区分・版・時刻・診断参照hashだけ）
+で保留記録され、常駐子の起動・稼働時に既存Edge事象報告経由で
+Coreの通知経路へ渡る。診断には保留件数（held）が出る。
 health確認は常駐入口（tools.run_service）を子プロセスとして
 実際に起動し heartbeat を待つ。確認後は子を止めるため、回復
 成立後は通常どおり systemd unit を起動し直すこと。
@@ -43,6 +47,7 @@ import json
 import os
 import sys
 
+import edge.manual_notify as manual_notify
 from edge.manual_recovery import (CHOICES, ManualRecoveryError,
                                   cleanup_expired_snapshots, diagnose,
                                   execute_choice, snapshot_retention)
@@ -154,6 +159,11 @@ def main(argv: list[str] | None = None) -> int:
             if not args.config:
                 raise ManualRecoveryError("config_required_for_health")
             nonlocal service
+            # health実起動の子が通知保留を送出できるよう置き場を
+            # 明示する（第319波）。
+            os.environ[manual_notify.ENV_NOTIFICATION_FILE] = str(
+                manual_notify.notification_path(
+                    args.install_dir, args.update_journal_file))
             service = ServiceProcess(
                 edge_service_argv(args.config, args.heartbeat_file),
                 cwd=args.install_dir,

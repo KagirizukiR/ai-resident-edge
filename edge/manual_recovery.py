@@ -41,6 +41,7 @@ import uuid
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
+import edge.manual_notify as manual_notify
 from .update import UpdateManager
 from .update_journal import (PENDING_PHASES, RECOVERY_LOG_FILENAME,
                              SETTLED_PHASES, VERSION_MARKER,
@@ -162,7 +163,11 @@ def diagnose(install_dir: str, *, journal_file: str = "",
             "journal_file": str(journal_path),
             "backup_dir": str(backup_path),
             "recovery_log": str(recovery_log_path(
-                install_dir, journal_file, environ))}
+                install_dir, journal_file, environ)),
+            # 通知保留の可視化（第319波、読み取り専用）。
+            "notification": manual_notify.status(
+                manual_notify.notification_path(
+                    install_dir, journal_file, environ))}
     try:
         journal = read_journal(journal_path)
     except JournalError as exc:
@@ -360,6 +365,24 @@ def execute_choice(install_dir: str, *, choice: str, confirm: str,
         except Exception:
             return False
 
+    def _notify(event: str) -> dict:
+        """回復・継続の結果を通知保留へ記録する（第319波）。
+
+        最小payloadだけを残し、実配送は常駐子→Coreの既存通知
+        経路が所有する。記録失敗で回復結果は変えず可視化する。
+        """
+        try:
+            return manual_notify.record_event(
+                install_dir, event,
+                from_version=journal["from_version"],
+                to_version=journal["to_version"],
+                diagnosis_ref=_diagnosis_digest(diagnosis),
+                now=now, journal_file=journal_file,
+                environ=environ)
+        except Exception as exc:
+            return {"recorded": False, "suppressed": False,
+                    "error": type(exc).__name__}
+
     def _finish(result: dict) -> dict:
         record = append_recovery_record(log_path, {
             "event": "manual_recovery.outcome",
@@ -371,6 +394,12 @@ def execute_choice(install_dir: str, *, choice: str, confirm: str,
         result["intent_record_id"] = intent["record_id"]
         result["outcome_record_id"] = record["record_id"]
         result["recovery_log"] = str(log_path)
+        # 回復完了でescalation停止、未回復は発生の再通知対象。
+        # 同一状態の間隔内再記録は保留側で抑制される。
+        result["notification"] = _notify(
+            "manual_recovered"
+            if result.get("journal_phase") in SETTLED_PHASES
+            else "manual_required")
         return result
 
     if choice == CHOICE_CONTINUE_MANUAL:
@@ -621,7 +650,34 @@ def cleanup_expired_snapshots(
         "event": "snapshot_cleanup.outcome",
         "intent_record_id": intent["record_id"],
         "actor": str(actor), "deleted": deleted, "failed": failed})
+    # 保持整理を注意通知として保留へ記録する（第319波）。
+    # 削除が実際に起きた時だけ通知し、空整理では鳴らさない。
+    notification = {"recorded": False, "suppressed": False}
+    if deleted:
+        try:
+            journal = None
+            try:
+                journal = read_journal(
+                    Path(report["journal_file"]))
+            except JournalError:
+                journal = None
+            notification = manual_notify.record_event(
+                install_dir, "snapshot_cleanup",
+                from_version=str((journal or {}).get(
+                    "from_version", "")),
+                to_version=str((journal or {}).get(
+                    "to_version", "")),
+                diagnosis_ref=manual_notify.diagnosis_hash({
+                    "deleted": sorted(
+                        Path(d).name for d in deleted),
+                    "retention_days": report["retention_days"]}),
+                now=now, journal_file=journal_file,
+                environ=environ)
+        except Exception as exc:
+            notification = {"recorded": False, "suppressed": False,
+                            "error": type(exc).__name__}
     return {"action": "cleanup_expired",
+            "notification": notification,
             "retention_days": report["retention_days"],
             "deleted": deleted, "failed": failed,
             "refused": [{"path": e["path"],

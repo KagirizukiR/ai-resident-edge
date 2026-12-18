@@ -41,7 +41,11 @@ health実起動で新版確定（不成立なら旧版へ復旧）、旧版一�
 確定、旧・新混在ならスナップショットから旧版へ復旧する。どちら
 でもない状態（VERSION・ファイルhashが旧・新どちらとも一致しない、
 ジャーナル/スナップショット破損）では設置ファイルへ触れず子も
-起動せず manual_required で非0終了する。
+起動せず manual_required で非0終了する。その際、通知接続入口
+（edge.manual_notify、第319波）へ最小payload（状態区分・版・
+時刻・診断参照hashだけ）の保留記録を残す。常駐子の次回起動時に
+既存Edge事象報告経由でCoreの通知経路（webhook配送・第二連絡先
+routing）へ渡り、同一状態の再記録は再通知間隔で抑制される。
 
 配布経路（tools.update_distribution）: --distribution-source-dir
 または環境変数 AI_RESIDENT_UPDATE_SOURCE_DIR を設定すると、起動時
@@ -62,6 +66,7 @@ import time
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
+import edge.manual_notify as manual_notify
 from edge.update import UpdateManager
 from edge.update_apply import apply_package, load_package
 from edge.update_journal import (JournalError, classify_install,
@@ -344,12 +349,43 @@ def recover_pending_update(
     log = log or _stdout_log
     journal_path, backup_path = journal_paths(
         install_dir, journal_file, backup_dir)
+
+    def _notify_manual(reason: str, journal: dict | None,
+                       classified_state: str = "") -> dict:
+        """manual_required発生を通知保留へ記録する（第319波）。
+
+        最小payload（状態区分・版・時刻・診断参照hashだけ）を
+        設置先へ残し、常駐子の次回起動時に既存Edge事象報告
+        経由でCoreの通知経路へ渡す。同一状態の再記録は再通知
+        間隔で抑制される。記録失敗でmanual_required自体は
+        変えず、失敗を結果へ可視化する。
+        """
+        try:
+            ref = manual_notify.diagnosis_hash({
+                "reason": reason,
+                "from_version": (journal or {}).get(
+                    "from_version", ""),
+                "to_version": (journal or {}).get("to_version", ""),
+                "install_state": classified_state,
+                "manifest_signature": (journal or {}).get(
+                    "manifest_signature", "")})
+            return manual_notify.record_event(
+                install_dir, "manual_required",
+                from_version=str((journal or {}).get(
+                    "from_version", "")),
+                to_version=str((journal or {}).get("to_version", "")),
+                diagnosis_ref=ref, journal_file=journal_file)
+        except Exception as exc:  # 記録失敗で回復判定を変えない
+            return {"recorded": False, "suppressed": False,
+                    "error": type(exc).__name__}
+
     try:
         journal = read_journal(journal_path)
     except JournalError as exc:
         result = {"action": "manual_required", "reason": exc.reason,
                   "journal_file": str(journal_path),
-                  "child_started": False, "files_touched": False}
+                  "child_started": False, "files_touched": False,
+                  "notification": _notify_manual(exc.reason, None)}
         log({"event": "update_restart.journal_recovery", **result})
         return result
     if journal is None:
@@ -382,7 +418,10 @@ def recover_pending_update(
         result = {**base, "action": "manual_required",
                   "reason": classified["reason"],
                   "version": classified["version"],
-                  "child_started": False, "files_touched": False}
+                  "child_started": False, "files_touched": False,
+                  "notification": _notify_manual(
+                      classified["reason"], journal,
+                      classified["state"])}
         log({"event": "update_restart.journal_recovery", **result})
         return result
     snapshot_reason = verify_snapshot(backup_path, journal)
@@ -395,7 +434,9 @@ def recover_pending_update(
         result = {**base, "action": "manual_required",
                   "reason": snapshot_reason,
                   "version": classified["version"],
-                  "child_started": False, "files_touched": False}
+                  "child_started": False, "files_touched": False,
+                  "notification": _notify_manual(
+                      snapshot_reason, journal, classified["state"])}
         log({"event": "update_restart.journal_recovery", **result})
         return result
 
@@ -521,6 +562,11 @@ def main(argv: list[str] | None = None) -> int:
                         help="更新フロー後に子プロセスを止めて結果を出す")
     args = parser.parse_args(argv)
 
+    # 通知保留の置き場を子へ明示する（第319波）。子は起動・稼働
+    # 時に保留分を既存Edge事象報告へ預ける。
+    os.environ[manual_notify.ENV_NOTIFICATION_FILE] = str(
+        manual_notify.notification_path(
+            args.install_dir, args.update_journal_file))
     service = ServiceProcess(
         edge_service_argv(args.config, args.heartbeat_file),
         cwd=args.install_dir)

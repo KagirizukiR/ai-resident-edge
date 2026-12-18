@@ -58,8 +58,11 @@ _ALL_PHASES = PENDING_PHASES | SETTLED_PHASES
 # 更新パッケージが置き換えてはならない予約パス。ジャーナル自体や
 # スナップショットをパッケージで上書きできると途中死回復が壊れる。
 RECOVERY_LOG_FILENAME = ".update-recovery-log.jsonl"
+# manual_required通知の保留記録（edge.manual_notify、第319波）。
+NOTIFICATION_FILENAME = ".update-notification-pending.jsonl"
 ARCHIVE_DIRNAME = BACKUP_DIRNAME + ".archive"
-RESERVED_PATHS = frozenset({JOURNAL_FILENAME, RECOVERY_LOG_FILENAME})
+RESERVED_PATHS = frozenset({JOURNAL_FILENAME, RECOVERY_LOG_FILENAME,
+                            NOTIFICATION_FILENAME})
 RESERVED_PREFIXES = (BACKUP_DIRNAME + "/", ARCHIVE_DIRNAME + "/")
 
 
@@ -484,7 +487,8 @@ __all__ = [
     "ARCHIVE_DIRNAME", "BACKUP_DIRNAME", "ENV_BACKUP_DIR",
     "ENV_JOURNAL_FILE", "JOURNAL_FILENAME", "JournalError",
     "PENDING_PHASES", "PHASE_APPLYING", "PHASE_MANUAL_REQUIRED",
-    "RECOVERY_LOG_FILENAME", "SCHEMA", "SETTLED_PHASES",
+    "NOTIFICATION_FILENAME", "RECOVERY_LOG_FILENAME", "SCHEMA",
+    "SETTLED_PHASES",
     "archive_dir_for", "archive_settled_snapshot", "begin_update",
     "classify_install", "journal_paths",
     "pending_journal", "read_journal", "reserved_package_paths",
