@@ -36,6 +36,15 @@ ALLOWLIST: dict[str, tuple[frozenset[str], str]] = {
                               "Edge側HTTP(S)クライアント境界（配布対象）。"
                               "平文はloopback限定、別ホスト間は証明書検証付き"
                               "TLSをコードで強制する"),
+    "edge/groq_client.py": (
+        frozenset({"urllib"}),
+        "Groq生成の単一HTTP境界（レーンC第274波）。送信先は"
+        "api.groq.com chat completions固定・redirect拒否・キーは"
+        "env参照のみで値は記録しない。影武者生成段からだけ使う"),
+    "edge/tests/test_shadow_round.py": (
+        frozenset({"urllib"}),
+        "Groq境界テストでHTTPError(429)を合成するだけ。"
+        "opener注入で実接続・実キーは使わない"),
     "edge/tests/test_discord_live.py": (
         frozenset({"urllib"}),
         "Botセッション確認テストでHTTPError/URLErrorを合成するだけ。"

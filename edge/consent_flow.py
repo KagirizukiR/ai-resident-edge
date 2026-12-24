@@ -25,8 +25,15 @@
 注入された role_egress（Discord接続境界／トークン未設定時モック）、
 音声バッファの所有は ConsentVoiceBuffer 側であり、ここは公開APIと
 注入関数だけを使う。
-公開API: extract_consent_candidates(event, ...) /
+公開API: build_consent_guide_payload(guide_channel_id, ...) /
+         build_consent_guide_text(...) /
+         build_onboarding_text(result, ...) /
+         extract_consent_candidates(event, ...) /
          ConsentFlow.handle(event, now) / ConsentFlow.stats()
+案内文・初回案内は決定的な文字列生成だけを行い、送信はしない
+（実送信は単一egress境界の所有）。案内文の付与／撤回方法は
+候補抽出の識別子と同一の既定値から組み立て、文面と判定の
+食い違いを構造的に防ぐ。
 """
 from __future__ import annotations
 
@@ -49,6 +56,93 @@ DEFAULT_GRANT_COMMAND = "/consent grant"
 DEFAULT_REVOKE_COMMAND = "/consent revoke"
 
 SOURCE_KINDS = ("button", "reaction", "command")
+
+
+def build_consent_guide_text(
+        *, grant_emoji: str = DEFAULT_GRANT_EMOJI,
+        revoke_emoji: str = DEFAULT_REVOKE_EMOJI,
+        grant_command: str = DEFAULT_GRANT_COMMAND,
+        revoke_command: str = DEFAULT_REVOKE_COMMAND) -> str:
+    """同意案内チャンネルへ置く案内文を生成する（送信はしない）。
+
+    AI明示・18歳以上限定・同意の範囲・付与方法・撤回方法と
+    撤回時の即時停止を必ず含む。方法の表記は候補抽出が受け付ける
+    識別子そのものを使い、案内どおりの操作が必ず候補になる。
+    """
+    return (
+        "【同意のお願い】\n"
+        "このBotはAI（人工知能）です。人間ではありません。\n"
+        "ボイスチャンネルでの拝聴・文字起こしは、18歳以上確認済みで"
+        "同意した方だけが対象です。同意していない方の音声は"
+        "対象になりません。\n"
+        f"同意する: この案内へ {grant_emoji} リアクションを付けるか、"
+        f"このチャンネルで `{grant_command}` と送ってください。"
+        "同意した瞬間が記録され、同意ロールが付与されます。\n"
+        f"撤回する: {revoke_emoji} リアクションを付けるか、"
+        f"{grant_emoji} リアクションを外すか、このチャンネルで "
+        f"`{revoke_command}` と送ってください。撤回は即時に反映され、"
+        "以後の音声は対象にならず、溜まっている音声も消去されます。\n"
+        "同意は任意です。いつでも撤回できます。"
+    )
+
+
+def build_consent_guide_payload(
+        guide_channel_id: str, *,
+        grant_custom_id: str = DEFAULT_GRANT_CUSTOM_ID,
+        revoke_custom_id: str = DEFAULT_REVOKE_CUSTOM_ID,
+        grant_emoji: str = DEFAULT_GRANT_EMOJI,
+        revoke_emoji: str = DEFAULT_REVOKE_EMOJI,
+        grant_command: str = DEFAULT_GRANT_COMMAND,
+        revoke_command: str = DEFAULT_REVOKE_COMMAND) -> dict:
+    """案内文＋ボタン識別子を、送信境界へ渡せる形で返す。
+
+    チャンネル未設定では案内を出せないため ValueError（fail-closed。
+    宛先不明の案内文を生成して流用させない）。
+    """
+    channel_id = str(guide_channel_id or "")
+    if not channel_id:
+        raise ValueError("consent_guide_channel_missing")
+    return {
+        "channel_id": channel_id,
+        "content": build_consent_guide_text(
+            grant_emoji=grant_emoji, revoke_emoji=revoke_emoji,
+            grant_command=grant_command, revoke_command=revoke_command),
+        "grant_custom_id": grant_custom_id,
+        "revoke_custom_id": revoke_custom_id,
+    }
+
+
+def build_onboarding_text(
+        result: dict | None, *,
+        grant_emoji: str = DEFAULT_GRANT_EMOJI,
+        revoke_emoji: str = DEFAULT_REVOKE_EMOJI,
+        revoke_command: str = DEFAULT_REVOKE_COMMAND) -> str:
+    """同意付与直後の初回案内を生成する（送信はしない）。
+
+    同意記録が保存されロール付与要求も通った時だけ初回案内を出す。
+    ロール付与失敗時は「付与済み」と言わず保留を明示する。
+    未成年拒否・撤回・重複・対象外では空文字（案内を出さない）。
+    """
+    status = str((result or {}).get("status", ""))
+    if status == "granted_role_failed":
+        return (
+            "同意を記録しましたが、同意ロールの付与に失敗しました。"
+            "ロールが付くまで音声は対象になりません。"
+            "管理者へ連絡してください。")
+    if status not in ("granted", "already_consented"):
+        return ""
+    if not (result or {}).get("role", {}).get("ok"):
+        return ""
+    return (
+        "同意ありがとうございます。同意ロールを付与しました。\n"
+        "このBotはAI（人工知能）です。18歳以上確認・同意記録・"
+        "同意ロールが揃っている間だけ、ボイスチャンネルでの"
+        "拝聴・文字起こしの対象になります。\n"
+        f"撤回はいつでもできます: 同意案内チャンネルで "
+        f"{revoke_emoji} リアクション、{grant_emoji} リアクションを"
+        f"外す、または `{revoke_command}` のいずれかで、即時に"
+        "停止し、溜まっている音声も消去されます。"
+    )
 
 
 @dataclass(frozen=True)

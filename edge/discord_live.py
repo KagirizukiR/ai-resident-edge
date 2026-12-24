@@ -462,6 +462,7 @@ def evaluate_permissions(
         text_permissions: Mapping[str, set[str]],
         voice_permissions: set[str] | None = None,
         *, consent_role_exists: bool = False,
+        adult_role_exists: bool | None = None,
         token_valid: bool = False,
         guild_permissions: set[str] | None = None) -> dict:
     """権限preflightの判定。403を踏む前に不足を可視化する。
@@ -486,6 +487,10 @@ def evaluate_permissions(
         "vc_connect": voice_permissions is not None and not voice_missing,
         "consent_role_exists": bool(consent_role_exists),
     }
+    if adult_role_exists is not None:
+        # 成人ロール実在（設定時のみ判定）。サーバーに無いIDは
+        # Falseでpreflight不合格（無言fail-closedを可視化）。
+        checks["adult_role_exists"] = bool(adult_role_exists)
     if guild_permissions is not None:
         # 同意ロールの付与/剥奪には Manage Roles が要る。未指定の
         # 旧呼び出しでは判定に含めない（後方互換）。
@@ -720,21 +725,37 @@ def make_voice_sink(buffer: ConsentVoiceBuffer,
 
 
 def _map_send_error(exc: Exception) -> DiscordTransportError:
+    """送信失敗をREST経路（rest_polling）と同じ意味論へ分類する。
+
+    429はRetry-After待ちが要るため即時再試行しない
+    （retryable=Falseでegressが1回でdead letterへ確定させ、
+    再送はdead letter整理経路を通す。第286波でREST経路と統一。
+    従来はretryable=Trueでegressが上限まで即時再試行し、
+    rate limitを叩き続けていた）。理由コードは列挙のみで、
+    dead letter台帳へそのまま残る。
+    """
     status = getattr(exc, "status", None)
     retry_after = float(getattr(exc, "retry_after", 0.0) or 0.0)
     if status == 429:
         return DiscordTransportError(
-            "discord rate limited", retryable=True,
-            retry_after_seconds=retry_after)
+            "discord rate limited", retryable=False,
+            retry_after_seconds=retry_after,
+            reason_code="rate_limited")
     if status in (401, 403, 404):
+        reason = {401: "unauthorized",
+                  403: "missing_permissions",
+                  404: "unknown_channel"}[status]
         return DiscordTransportError(
-            f"discord send rejected status={status}", retryable=False)
+            f"discord send rejected status={status}",
+            retryable=False, reason_code=reason)
     if isinstance(status, int) and status >= 500:
         return DiscordTransportError(
             f"discord server error status={status}", retryable=True,
-            retry_after_seconds=retry_after)
+            retry_after_seconds=retry_after,
+            reason_code=f"http_{status}")
     return DiscordTransportError(
-        f"discord send failed: {type(exc).__name__}", retryable=True)
+        f"discord send failed: {type(exc).__name__}", retryable=True,
+        reason_code="transport_error")
 
 
 class DiscordLiveTransport:
@@ -755,8 +776,9 @@ class DiscordLiveTransport:
             self, request: DiscordSendRequest) -> DiscordSendResult:
         client = self._client_getter()
         if client is None:
-            raise DiscordTransportError("discord client not connected",
-                                        retryable=True)
+            raise DiscordTransportError(
+                "discord client not connected", retryable=True,
+                reason_code="discord_disconnected")
         if str(request.channel_id).startswith("dm:"):
             # 本人DM宛て（第三者申告の確認質問等）。dm:<user_id> を
             # ユーザーのDMチャンネルへ解決する。公開チャンネルへは
@@ -814,8 +836,9 @@ class DiscordLiveTransport:
     def send_message(self, request: DiscordSendRequest) -> DiscordSendResult:
         loop = self._loop_getter()
         if loop is None or not loop.is_running():
-            raise DiscordTransportError("discord gateway loop not running",
-                                        retryable=True)
+            raise DiscordTransportError(
+                "discord gateway loop not running", retryable=True,
+                reason_code="discord_disconnected")
         future = asyncio.run_coroutine_threadsafe(
             self.send_message_async(request), loop)
         try:
@@ -823,7 +846,8 @@ class DiscordLiveTransport:
         except TimeoutError as exc:
             future.cancel()
             raise DiscordTransportError(
-                "discord send timed out", retryable=True) from exc
+                "discord send timed out", retryable=True,
+                reason_code="send_timeout") from exc
 
 
 def consent_reply_text(result: dict | None) -> str:
@@ -1370,8 +1394,9 @@ class DiscordLiveAdapter:
                     "mock": True}
         client = self._client
         if client is None:
-            raise DiscordTransportError("discord client not connected",
-                                        retryable=True)
+            raise DiscordTransportError(
+                "discord client not connected", retryable=True,
+                reason_code="discord_disconnected")
         if not self.config.guild_id:
             raise DiscordTransportError("guild_id is not configured",
                                         retryable=False)
@@ -1450,6 +1475,12 @@ class DiscordLiveAdapter:
             voice_permissions = permissions_from_discord(perms) \
                 if perms else set()
         consent_role_exists = False
+        # 未設定時は判定に含めない（必須化はoffline_preflightと
+        # VerificationConfig.missing_fieldsが所有。text専用常駐を
+        # permission_missingにしない）。設定済みで実在しないIDは
+        # Falseで不合格にする。
+        adult_role_exists: bool | None = \
+            False if self.config.adult_role_id else None
         guild_permissions: set[str] | None = None
         if self.config.guild_id:
             guild = client.get_guild(int(self.config.guild_id))
@@ -1457,6 +1488,12 @@ class DiscordLiveAdapter:
                 if self.config.consent_role_id:
                     consent_role_exists = guild.get_role(
                         int(self.config.consent_role_id)) is not None
+                if self.config.adult_role_id:
+                    try:
+                        adult_role_exists = guild.get_role(
+                            int(self.config.adult_role_id)) is not None
+                    except (TypeError, ValueError):
+                        adult_role_exists = False
                 me = getattr(guild, "me", None)
                 perms = getattr(me, "guild_permissions", None) \
                     if me else None
@@ -1466,5 +1503,6 @@ class DiscordLiveAdapter:
                             perms, "manage_roles", False) else set()
         return evaluate_permissions(
             text_permissions, voice_permissions,
-            consent_role_exists=consent_role_exists, token_valid=True,
+            consent_role_exists=consent_role_exists,
+            adult_role_exists=adult_role_exists, token_valid=True,
             guild_permissions=guild_permissions)

@@ -99,6 +99,12 @@ class VerificationConfig:
     voice_channel_id: str = ""
     consent_role_id: str = ""
     adult_role_id: str = ""
+    # Application（Botユーザー）IDのピン留めと同意案内チャンネル。
+    # run_service経路は既に渡していたが検証runner経路で欠落しており、
+    # セッション確認の別Bot検知と同意案内面の分離が効かなかった
+    # （レーンC第271波で受け渡しを統一）。
+    application_id: str = ""
+    consent_guide_channel_id: str = ""
     verify_public_key: str = ""
     tenant_token_env: str = "AI_RESIDENT_TENANT_TOKEN"
     discord_token_env: str = "AI_RESIDENT_DISCORD_TOKEN"
@@ -119,6 +125,7 @@ class VerificationConfig:
         discord = edge.get("discord") or {}
         core = edge.get("core_connection") or {}
         verification = edge.get("verification") or {}
+        voice = edge.get("voice") or {}
         text_ids: list[str] = []
         voice_id = str(discord.get("voice_channel_id") or "")
         for channel in edge.get("channels") or []:
@@ -148,7 +155,16 @@ class VerificationConfig:
             text_channel_ids=tuple(text_ids),
             voice_channel_id=voice_id,
             consent_role_id=str(edge.get("consent_role_id") or ""),
-            adult_role_id=str(discord.get("adult_role_id") or ""),
+            # 成人ロールは edge.voice 優先・edge.discord 次点。
+            # run_service._voice_settings と同じ優先順位に揃える
+            # （voice側だけに書いた設定が検証経路で無視され、
+            # 設定済みなのに未設定扱いでfail-closedになる穴を閉じる）。
+            adult_role_id=str(voice.get("adult_role_id") or
+                              discord.get("adult_role_id") or "").strip(),
+            application_id=str(discord.get("application_id") or ""),
+            consent_guide_channel_id=str(
+                (edge.get("consent_guide") or {}).get("channel_id")
+                or ""),
             verify_public_key=public_key.strip(),
             tenant_token_env=_env_name(edge.get("tenant_token"),
                                        "AI_RESIDENT_TENANT_TOKEN"),
@@ -175,6 +191,7 @@ class VerificationConfig:
         if not self.consent_role_id:
             missing.append("edge.consent_role_id")
         if not self.adult_role_id:
+            # edge.voice.adult_role_id でも可（from_config_dict参照）。
             missing.append("edge.discord.adult_role_id")
         if not self.verify_public_key:
             missing.append("edge.verify_public_key")
@@ -189,6 +206,8 @@ class VerificationConfig:
             voice_channel_id=self.voice_channel_id,
             consent_role_id=self.consent_role_id,
             adult_role_id=self.adult_role_id,
+            consent_guide_channel_id=self.consent_guide_channel_id,
+            application_id=self.application_id,
             token_env=self.discord_token_env)
 
 
@@ -892,6 +911,28 @@ class VerificationRunner:
                          reason="transcriber_unavailable")
             return
         transcript = self.transcriber.transcribe_request(result.request)
+        # 文字起こし中に同意撤回・同意ロール剥奪・成人ロール剥奪が
+        # あったら、結果を保存せず破棄する（常駐経路と同じ再照会）。
+        member_info = self.member_info or self._member_info
+        roles, adult = member_info(segment.speaker_id)
+        if not self._consent.is_consented(segment.speaker_id,
+                                           VOICE_CONSENT_SCOPE) or \
+                self.config.consent_role_id not in frozenset(roles) or \
+                not adult:
+            reason = (
+                "adult_role_removed_during_transcription"
+                if not adult
+                and self.config.consent_role_id in frozenset(roles)
+                and self._consent.is_consented(
+                    segment.speaker_id, VOICE_CONSENT_SCOPE)
+                else "consent_revoked_during_transcription")
+            with self._lock:
+                self._counts["quarantined"] += 1
+            self._record("voice_quarantined", now,
+                         segment_id=segment.segment_id,
+                         speaker_id=segment.speaker_id,
+                         reason=reason)
+            return
         with self._lock:
             self._counts["transcribed"] += 1
         self._transcripts.append({

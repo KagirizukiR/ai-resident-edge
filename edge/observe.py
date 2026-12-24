@@ -14,7 +14,7 @@ FEATURE_REQUIREMENTS: dict[str, tuple[str, ...]] = {
     "text_posting": ("bot_token_valid", "send_messages",
                      "target_channels_registered"),
     "vc_listening": ("vc_connect", "consent_role_exists",
-                     "transcription_quota"),
+                     "adult_role_exists", "transcription_quota"),
     "memory": ("sql_writable",),
     "core_generation": ("core_reachable", "tenant_token_valid"),
 }
@@ -23,7 +23,15 @@ Checker = Callable[[], bool]
 
 
 class HeartbeatSender:
-    """間隔が来た時だけheartbeatを送る。時刻は呼び出し側が渡す。"""
+    """間隔が来た時だけheartbeatを送る。時刻は呼び出し側が渡す。
+
+    送信失敗時は指数backoff（interval→2倍→…→上限8×interval）
+    で次回試行を遅らせる（第286波）。従来は失敗で最終送信時刻が
+    進まず、常駐の短周期tick（5秒）がCore停止中も叩き続けて
+    いた。成功でbackoffは解消し、通常間隔へ戻る。
+    """
+
+    _MAX_BACKOFF_MULTIPLIER = 8
 
     def __init__(self, tenant_id: str, sender: Callable[[dict], None],
                  interval_seconds: float = 60.0, version: str = "",
@@ -37,15 +45,19 @@ class HeartbeatSender:
         self._metrics = metrics or (lambda: {})
         self._last_sent_at: float | None = None
         self._failures = 0
+        self._next_attempt_at: float | None = None
         self._lock = threading.Lock()
 
     def due(self, now: float) -> bool:
         with self._lock:
+            if self._next_attempt_at is not None and \
+                    now < self._next_attempt_at:
+                return False
             return self._last_sent_at is None or \
                 now - self._last_sent_at >= self._interval
 
     def tick(self, now: float) -> bool:
-        """送信したらTrue。送信失敗は例外にせず次回へ持ち越す。"""
+        """送信したらTrue。送信失敗は例外にせずbackoffして持ち越す。"""
         if not self.due(now):
             return False
         payload = {"tenant_id": self._tenant_id, "at": now,
@@ -56,17 +68,23 @@ class HeartbeatSender:
         except Exception:
             with self._lock:
                 self._failures += 1
+                wait = self._interval * min(
+                    self._MAX_BACKOFF_MULTIPLIER,
+                    2 ** (self._failures - 1))
+                self._next_attempt_at = float(now) + wait
             return False
         with self._lock:
             self._last_sent_at = now
             self._failures = 0
+            self._next_attempt_at = None
         return True
 
     def status(self) -> dict:
         with self._lock:
             return {"last_sent_at": self._last_sent_at,
                     "consecutive_failures": self._failures,
-                    "interval_seconds": self._interval}
+                    "interval_seconds": self._interval,
+                    "next_attempt_at": self._next_attempt_at}
 
 
 class PermissionPreflight:
