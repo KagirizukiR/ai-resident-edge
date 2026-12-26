@@ -33,9 +33,9 @@ def config(tmp, **edge_overrides):
     edge = {
         "db_path": str(Path(tmp) / "edge.db"),
         "consent_role_id": ROLE,
-        "channels": [{"channel_id": TEXT, "kind": "text"},
-                     {"channel_id": NOTE, "kind": "text"},
-                     {"channel_id": VOICE, "kind": "voice"}],
+        "channels": [{"channel_id": TEXT, "kind": "text", "purpose": "general"},
+                     {"channel_id": NOTE, "kind": "text", "purpose": "general"},
+                     {"channel_id": VOICE, "kind": "voice", "purpose": "voice_chat"}],
         "discord": {"guild_id": GUILD, "application_id": APP,
                     "discord_token": "env:AI_RESIDENT_DISCORD_TOKEN"},
         "egress": {"mode": "shadow"},

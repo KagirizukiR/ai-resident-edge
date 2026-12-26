@@ -214,6 +214,7 @@ from integration.pinned_lane import PinnedConfirmationLane
 from integration.resident_worker import ResidentWorker
 from integration.worker import (AckOutbox, EdgeEscalationReporter,
                                 PendingWorker)
+from shared.channel import ChannelPurposeError, channel_purposes
 from shared.config import ConfigError, load_config, require, load_env_file
 from shared.signing import key_fingerprint, normalize_public_keys
 from shared.storage import connect as _storage_connect
@@ -300,7 +301,21 @@ def verify_public_key_fingerprints(
     return [key_fingerprint(key) for key in keys]
 
 
+def _channel_purposes(config: dict) -> dict[str, str]:
+    """チャンネル用途を検証する。人格節の混入も配布境界違反として拒否。"""
+    if "persona" in config:
+        raise ConfigError(
+            "edge config must not contain a persona section "
+            "(persona lives in the core config only)")
+    channels = (config.get("edge") or {}).get("channels") or []
+    try:
+        return channel_purposes(channels)
+    except ChannelPurposeError as exc:
+        raise ConfigError(str(exc)) from None
+
+
 def _text_channels(config: dict) -> list[str]:
+    _channel_purposes(config)
     channels = (config.get("edge") or {}).get("channels") or []
     text = [str(c["channel_id"]) for c in channels
             if isinstance(c, dict) and c.get("channel_id")
@@ -811,6 +826,7 @@ def check_service(role: str, config: dict,
         "signing_public_key_fingerprints":
             verify_public_key_fingerprints(config, env),
         "text_channels": _text_channels(config),
+        "channel_purposes": _channel_purposes(config),
         "egress_mode": egress["mode"],
         "egress_requested_mode": egress["requested_mode"],
         "egress_fallback_reason": egress["fallback_reason"],

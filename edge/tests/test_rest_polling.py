@@ -824,7 +824,7 @@ def make_service_config(workdir, **edge_over):
         "consent_role_id": "000000000000000001",
         "tenant_token": "env:AI_RESIDENT_TENANT_TOKEN",
         "verify_public_key": "env:AI_RESIDENT_VERIFY_PUBLIC_KEY",
-        "channels": [{"channel_id": C1, "kind": "text"}],
+        "channels": [{"channel_id": C1, "kind": "text", "purpose": "general"}],
         "core_connection": {"host": "127.0.0.1", "port": 9},
         "discord": {"guild_id": "333333333333333333",
                     "discord_token": "env:AI_RESIDENT_DISCORD_TOKEN"},

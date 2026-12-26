@@ -29,9 +29,9 @@ def config(**overrides):
         "consent_role_id": ROLE,
         "tenant_token": "env:AI_RESIDENT_TENANT_TOKEN",
         "verify_public_key": "env:AI_RESIDENT_VERIFY_PUBLIC_KEY",
-        "channels": [{"channel_id": TEXT, "kind": "text"},
-                     {"channel_id": NOTE, "kind": "text"},
-                     {"channel_id": VOICE, "kind": "voice"}],
+        "channels": [{"channel_id": TEXT, "kind": "text", "purpose": "general"},
+                     {"channel_id": NOTE, "kind": "text", "purpose": "general"},
+                     {"channel_id": VOICE, "kind": "voice", "purpose": "voice_chat"}],
         "core_connection": {"host": "127.0.0.1", "port": 8443},
         "discord": {"guild_id": GUILD,
                     "application_id": "1583139543392194843",
@@ -106,9 +106,9 @@ class OfflineTest(unittest.TestCase):
         self.assertFalse(result["structural_ok"])
 
     def test_guide_mixed_into_text_rejected(self):
-        channels = [{"channel_id": TEXT, "kind": "text"},
-                    {"channel_id": GUIDE, "kind": "text"},
-                    {"channel_id": VOICE, "kind": "voice"}]
+        channels = [{"channel_id": TEXT, "kind": "text", "purpose": "general"},
+                    {"channel_id": GUIDE, "kind": "text", "purpose": "general"},
+                    {"channel_id": VOICE, "kind": "voice", "purpose": "voice_chat"}]
         result = offline_preflight(config(channels=channels), ENV,
                                    has_discord=True,
                                    has_voice_recv=True)

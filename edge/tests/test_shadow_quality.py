@@ -205,7 +205,7 @@ def make_config(workdir: str, **egress_over) -> dict:
         "self_author_id": "999999999999999999",
         "tenant_token": "env:AI_RESIDENT_TENANT_TOKEN",
         "verify_public_key": "env:AI_RESIDENT_VERIFY_PUBLIC_KEY",
-        "channels": [{"channel_id": CHANNEL, "kind": "text"}],
+        "channels": [{"channel_id": CHANNEL, "kind": "text", "purpose": "general"}],
         "core_connection": {"host": "127.0.0.1", "port": 9},
         "discord": {"guild_id": GUILD, "application_id": APP,
                     "discord_token": "env:AI_RESIDENT_DISCORD_TOKEN"},

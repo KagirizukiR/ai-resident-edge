@@ -360,7 +360,7 @@ class EntryWiringTests(unittest.TestCase):
                 "self_author_id": SELF,
                 "tenant_token": "env:AI_RESIDENT_TENANT_TOKEN",
                 "verify_public_key": "env:AI_RESIDENT_VERIFY_PUBLIC_KEY",
-                "channels": [{"channel_id": "c1", "kind": "text"}],
+                "channels": [{"channel_id": "c1", "kind": "text", "purpose": "general"}],
                 "core_connection": {"host": "127.0.0.1", "port": 9},
                 "egress": {"mode": "mock"},
                 "worker": {"pending_interval_seconds": 0.5,

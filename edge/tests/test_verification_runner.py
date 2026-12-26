@@ -187,8 +187,8 @@ class VerificationRunnerTest(unittest.TestCase):
                 "tenant_token": "env:AI_RESIDENT_TENANT_TOKEN",
                 "verify_public_key": "env:AI_RESIDENT_VERIFY_PUBLIC_KEY",
                 "channels": [
-                    {"channel_id": TEXT_CHANNEL, "kind": "text"},
-                    {"channel_id": VOICE_CHANNEL, "kind": "voice"}],
+                    {"channel_id": TEXT_CHANNEL, "kind": "text", "purpose": "general"},
+                    {"channel_id": VOICE_CHANNEL, "kind": "voice", "purpose": "voice_chat"}],
                 "core_connection": {"host": "core.example.jp",
                                     "port": 8443, "use_tls": True},
                 "discord": {"guild_id": "555",
@@ -210,8 +210,8 @@ class VerificationRunnerTest(unittest.TestCase):
     def test_config_adult_role_voice_section_precedence(self):
         base = {"tenant_id": "tenant-a", "edge": {
             "db_path": "data/edge.db", "consent_role_id": CONSENT_ROLE,
-            "channels": [{"channel_id": TEXT_CHANNEL, "kind": "text"},
-                         {"channel_id": VOICE_CHANNEL, "kind": "voice"}],
+            "channels": [{"channel_id": TEXT_CHANNEL, "kind": "text", "purpose": "general"},
+                         {"channel_id": VOICE_CHANNEL, "kind": "voice", "purpose": "voice_chat"}],
             "core_connection": {"port": 8443},
             "discord": {"guild_id": "555"},
             "voice": {"adult_role_id": ADULT_ROLE}}}

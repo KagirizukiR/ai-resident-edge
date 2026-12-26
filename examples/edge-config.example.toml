@@ -15,13 +15,18 @@ verify_public_key = "env:AI_RESIDENT_VERIFY_PUBLIC_KEY"
 # 省略時は db_path と同じディレクトリの KILL_SWITCH。
 # kill_switch_file = "data/KILL_SWITCH"
 
+# purpose はチャンネル用途（必須）。許容値: fan_chat / announcements /
+# onboarding / voice_chat / event_guide / support / general。
+# 人格文はEdge設定へ書かない（Core設定の [persona] が単一正本）。
 [[edge.channels]]
 channel_id = "111111111111111111"
 kind = "text"
+purpose = "fan_chat"
 
 [[edge.channels]]
 channel_id = "222222222222222222"
 kind = "voice"
+purpose = "voice_chat"
 
 # Core接続。別ホスト間はTLS必須（平文はloopback限定でコードが拒否する）。
 # 方式A（公開ドメイン確定時）: 公開CA証明書。渡すのはホスト名と
